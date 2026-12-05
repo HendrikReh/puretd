@@ -58,3 +58,6 @@ rust/target/
 rust/**/target/
 local-exports/
 
+# macOS Finder metadata
+.DS_Store
+
