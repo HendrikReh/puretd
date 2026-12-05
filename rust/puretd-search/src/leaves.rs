@@ -20,7 +20,10 @@ use puretd_sys::{
 };
 
 use crate::bearoff_api::{BearoffLookup, BearoffScratch, BearoffTier};
-use crate::types::{persp_to_c, CubeState, EngineMode, SearchConfig};
+use crate::types::{persp_to_c, CubeLevels, CubeState, EngineMode, SearchConfig};
+
+/// Maximum simultaneous money-game cube contexts (`Centered`, `Mine`, `Theirs`).
+pub const MAX_MONEY_CTXS: usize = 3;
 
 /// Reusable scratch buffers for batched leaf evaluation (zero allocations after warm-up).
 pub struct LeafScratch {
@@ -44,7 +47,7 @@ impl LeafScratch {
     pub fn new() -> Self {
         Self {
             raw_out: Vec::with_capacity(4096 * 5),
-            vals: Vec::with_capacity(4096 * 2),
+            vals: Vec::with_capacity(4096 * MAX_MONEY_CTXS),
             jan_leaves: Vec::with_capacity(4096),
             is_exact: Vec::with_capacity(4096),
         }
@@ -73,8 +76,8 @@ impl JanBranch {
 /// Evaluated leaf for `Prob5Jan` (leaf-player's view), matching `puretd_janowski.c:567`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct JanLeaf {
-    /// Cubeful money equity per branch (`v[0]` for primary cube, `v[1]` for optional after-take).
-    pub v: [f64; 2],
+    /// Cubeful money equity per branch (`v[0..nb]`, up to `MAX_MONEY_CTXS = 3`).
+    pub v: [f64; MAX_MONEY_CTXS],
     /// Cubeless money equity (gammons counted) for float32 tie-breaking.
     pub sec: f64,
     /// 5-outcome probabilities `[P(w), P(wg), P(wbg), P(lg), P(lbg)]` used for this leaf.
@@ -137,7 +140,7 @@ pub fn jan_terminal_leaf(branches: &[JanBranch], gr: i32) -> JanLeaf {
         if gr >= 2 { 1.0 } else { 0.0 },
         if gr >= 3 { 1.0 } else { 0.0 },
     ];
-    let mut v = [0.0; 2];
+    let mut v = [0.0; MAX_MONEY_CTXS];
     for (b, br) in branches.iter().enumerate() {
         v[b] = -(if br.gammons_count { gr as f64 } else { 1.0 });
     }
@@ -163,6 +166,26 @@ pub fn jan_pick_better_opp(
     let fv = v as f32;
     let fs = sec as f32;
     if have && !(fv < *best_v || (fv == *best_v && fs < *best_sec)) {
+        return false;
+    }
+    *best_v = fv;
+    *best_sec = fs;
+    true
+}
+
+/// Mover-view counterpart of [`jan_pick_better_opp`]: maximizes `(v as f32, sec as f32)`
+/// lexicographically, keeping the first on exact ties.
+#[inline]
+pub fn jan_pick_better_mover(
+    v: f64,
+    sec: f64,
+    have: bool,
+    best_v: &mut f32,
+    best_sec: &mut f32,
+) -> bool {
+    let fv = v as f32;
+    let fs = sec as f32;
+    if have && !(fv > *best_v || (fv == *best_v && fs > *best_sec)) {
         return false;
     }
     *best_v = fv;
@@ -368,16 +391,20 @@ pub fn leaf_pre_cube_single(
         EngineMode::Cubeful => {
             let cube = cube.expect("Cubeful leaf requires CubeState");
             let persp = cube.persp_for(board.turn);
+            let allow_fold = config.cube_levels != CubeLevels::None;
             if let Some(bo) = bearoff {
                 if let Some(v) =
-                    bo.race_equity(board, persp, true, config.bearoff_hazard, bo_scratch)
+                    bo.race_equity(board, persp, allow_fold, config.bearoff_hazard, bo_scratch)
                 {
                     return v;
                 }
             }
             let mut feat = [0.0f32; NUM_FEATURES_196];
             encode_state(board, &mut feat);
-            let ctx = [CubeContext::new(persp, cube.can_offer(board.turn))];
+            let ctx = [CubeContext::new(
+                persp,
+                allow_fold && cube.can_offer(board.turn),
+            )];
             let mut out = [0.0f32; 1];
             model.forward_cubeful_contexts(&feat, &ctx, &mut out, eval_scratch);
             let val = out[0] as f64;
@@ -390,7 +417,7 @@ pub fn leaf_pre_cube_single(
         EngineMode::Prob5Jan => {
             let cube = cube.expect("Prob5Jan leaf requires CubeState");
             let persp = cube.persp_for(board.turn);
-            let fold = config.cube_fold;
+            let fold = config.cube_fold && config.cube_levels != CubeLevels::None;
             if let Some(bo) = bearoff {
                 let tier = bo.exact_tier(board, config.bearoff_hazard);
                 if tier != BearoffTier::None {
@@ -524,22 +551,24 @@ pub fn leaf_scalar_batch(
         EngineMode::Cubeful => {
             let n_ctx = cubes.len();
             assert!(
-                n_ctx == 1 || n_ctx == 2,
-                "Cubeful batch expects 1 or 2 cube contexts"
+                (1..=MAX_MONEY_CTXS).contains(&n_ctx),
+                "Cubeful batch expects 1..={MAX_MONEY_CTXS} cube contexts, got {n_ctx}"
             );
             let leaf_player = boards[0].turn;
             debug_assert!(boards.iter().all(|b| b.turn == leaf_player));
 
+            let effective_pre_cube = pre_cube && config.cube_levels != CubeLevels::None;
+
             leaf_scratch.vals.resize(n * n_ctx, 0.0);
             leaf_scratch.is_exact.resize(n, false);
 
-            let mut persps = [CubePerspective::Centered; 2];
-            let mut ctxs = [CubeContext::new(CubePerspective::Centered, false); 2];
-            let mut gcs = [true; 2];
+            let mut persps = [CubePerspective::Centered; MAX_MONEY_CTXS];
+            let mut ctxs = [CubeContext::new(CubePerspective::Centered, false); MAX_MONEY_CTXS];
+            let mut gcs = [true; MAX_MONEY_CTXS];
             for (c_idx, &cube) in cubes.iter().enumerate() {
                 let p = cube.persp_for(leaf_player);
                 persps[c_idx] = p;
-                let ica = pre_cube && cube.can_offer(leaf_player);
+                let ica = effective_pre_cube && cube.can_offer(leaf_player);
                 ctxs[c_idx] = CubeContext::new(p, ica);
                 gcs[c_idx] = cube.gammons_count();
             }
@@ -557,7 +586,7 @@ pub fn leaf_scalar_batch(
                                     .race_equity(
                                         b,
                                         persps[c_idx],
-                                        pre_cube,
+                                        effective_pre_cube,
                                         config.bearoff_hazard,
                                         bo_scratch,
                                     )
@@ -628,7 +657,12 @@ pub fn leaf_jan_batch(
 ) {
     let n = boards.len();
     let nb = branches.len();
-    assert!(nb == 1 || nb == 2, "Prob5Jan batch expects 1 or 2 branches");
+    assert!(
+        (1..=MAX_MONEY_CTXS).contains(&nb),
+        "Prob5Jan batch expects 1..={MAX_MONEY_CTXS} branches, got {nb}"
+    );
+    let fold = fold && config.cube_levels != CubeLevels::None;
+    let exact_fold = exact_fold && config.cube_levels != CubeLevels::None;
     leaf_scratch.jan_leaves.clear();
     if n == 0 {
         return;
@@ -647,7 +681,7 @@ pub fn leaf_jan_batch(
             let tier = bo.exact_tier(b, config.bearoff_hazard);
             match tier {
                 BearoffTier::TwoSided => {
-                    let mut v = [0.0; 2];
+                    let mut v = [0.0; MAX_MONEY_CTXS];
                     for (k, br) in branches.iter().enumerate() {
                         v[k] = bo
                             .race_equity(b, br.persp, exact_fold, config.bearoff_hazard, bo_scratch)
@@ -667,7 +701,7 @@ pub fn leaf_jan_batch(
                     leaf_scratch.is_exact[i] = true;
                 }
                 BearoffTier::Hazard => {
-                    let mut v = [0.0; 2];
+                    let mut v = [0.0; MAX_MONEY_CTXS];
                     for (k, br) in branches.iter().enumerate() {
                         v[k] = bo
                             .race_equity(b, br.persp, exact_fold, config.bearoff_hazard, bo_scratch)
@@ -689,7 +723,7 @@ pub fn leaf_jan_batch(
                 BearoffTier::None => {
                     if let Some(p) = bo.exact_probs5(b) {
                         // Gammon-possible bearoff: exact probabilities through Janowski, NOT exact_tier.
-                        let mut v = [0.0; 2];
+                        let mut v = [0.0; MAX_MONEY_CTXS];
                         for (k, br) in branches.iter().enumerate() {
                             v[k] = jan_eval_probs(&p, br.persp, config.janowski_x, br.jacoby, fold);
                         }
@@ -748,7 +782,7 @@ pub fn leaf_jan_batch(
             clamped[3] as f64,
             clamped[4] as f64,
         ];
-        let mut v = [0.0; 2];
+        let mut v = [0.0; MAX_MONEY_CTXS];
         for (k, br) in branches.iter().enumerate() {
             v[k] = jan_eval_probs(&p, br.persp, config.janowski_x, br.jacoby, fold);
         }

@@ -7,6 +7,9 @@ use puretd_sys::{
     BgcCube, Play, SysError, BLACK, CUBE_OWNER_BLACK, CUBE_OWNER_CENTERED, CUBE_OWNER_WHITE, WHITE,
 };
 
+use crate::cache::DEFAULT_CACHE_MB;
+use crate::parallel::default_pcore_threads;
+
 /// Default Janowski cube-life index (`janowski.DEFAULT_X` / `JAN_DEFAULT_X`).
 pub const DEFAULT_JANOWSKI_X: f64 = 0.76;
 
@@ -329,6 +332,36 @@ impl MoveFilter {
         }
     }
 
+    /// Preset for 2-ply play root screening (`min 1, max 5, thresh 0.12`).
+    #[inline]
+    pub const fn play_2ply_root() -> Self {
+        Self {
+            min_keep: 1,
+            max_keep: 5,
+            thresh: 0.12,
+        }
+    }
+
+    /// Preset for 2-ply play level-1 screening (`min 1, max 2, thresh 0.06`).
+    #[inline]
+    pub const fn play_2ply_l1() -> Self {
+        Self {
+            min_keep: 1,
+            max_keep: 2,
+            thresh: 0.06,
+        }
+    }
+
+    /// Fixed top-`k` non-terminal move filter (matching `bg_nply.c` / `TDAgent` `twoply_k`).
+    #[inline]
+    pub const fn top_k(k: u8) -> Self {
+        Self {
+            min_keep: k,
+            max_keep: k,
+            thresh: f32::INFINITY,
+        }
+    }
+
     /// Construct a `MoveFilter` matching `bgc_set_search`'s `root_thresh`
     /// (`<= 0.0` means full width `MoveFilter::ALL`).
     #[inline]
@@ -430,6 +463,127 @@ impl Default for MoveFilter {
     }
 }
 
+/// Controls whether internal cube decisions are folded during search (`V` vs dead-cube mode).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum CubeLevels {
+    /// Full cubeful recursion (default): fold cube decisions whenever legal.
+    #[default]
+    Full,
+    /// Dead-cube mode: suppress all cube folding in `V` and at 0-ply leaves
+    /// (used for money Janowski dead-cube parity against cubeless `prob5`).
+    None,
+}
+
+/// Standard interactive and match-play analysis presets from `PLAN.md`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AnalysisPreset {
+    /// Instant 1-ply preview (`root: min 1, max all, thresh 0.16`).
+    Analysis1Ply,
+    /// Default interactive 2-ply analysis (`root: min 2, max 8, thresh 0.16`;
+    /// `L1: min 1, max 3, thresh 0.08`).
+    Analysis2Ply,
+    /// Faster 2-ply play preset (`root: min 1, max 5, thresh 0.12`;
+    /// `L1: min 1, max 2, thresh 0.06`).
+    Play2Ply,
+    /// Full-width exact 2-ply search (`ALL` at root and L1).
+    Exact,
+}
+
+impl AnalysisPreset {
+    /// Maximum search depth (`plies`) for this preset.
+    #[inline]
+    pub const fn max_depth(self) -> u8 {
+        match self {
+            Self::Analysis1Ply => 1,
+            Self::Analysis2Ply | Self::Play2Ply | Self::Exact => 2,
+        }
+    }
+
+    /// Root 0-ply (or prior-depth) move filter for this preset.
+    #[inline]
+    pub const fn root_filter(self) -> MoveFilter {
+        match self {
+            Self::Analysis1Ply => MoveFilter::analysis_1ply(),
+            Self::Analysis2Ply => MoveFilter::analysis_2ply_root(),
+            Self::Play2Ply => MoveFilter::play_2ply_root(),
+            Self::Exact => MoveFilter::ALL,
+        }
+    }
+
+    /// Level-1 (`d = 2`) move filter for this preset.
+    #[inline]
+    pub const fn level1_filter(self) -> MoveFilter {
+        match self {
+            Self::Analysis1Ply | Self::Exact => MoveFilter::ALL,
+            Self::Analysis2Ply => MoveFilter::analysis_2ply_l1(),
+            Self::Play2Ply => MoveFilter::play_2ply_l1(),
+        }
+    }
+}
+
+/// Progressive depth update emitted by streaming analysis APIs on the calling thread.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DepthUpdate {
+    pub depth: u8,
+    pub moves: Vec<ScoredMove>,
+    pub cube: Option<CubeDecision>,
+}
+
+/// SplitMix64 mixing step for deterministic configuration & filter hashes.
+#[inline]
+const fn mix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Canonicalize an `f32` to bit pattern (`-0.0` -> `+0.0`).
+#[inline]
+fn f32_canonical_bits(x: f32) -> u32 {
+    if x == 0.0 {
+        0.0f32.to_bits()
+    } else {
+        x.to_bits()
+    }
+}
+
+/// Canonicalize an `f64` to bit pattern (`-0.0` -> `+0.0`).
+#[inline]
+fn f64_canonical_bits(x: f64) -> u64 {
+    if x == 0.0 {
+        0.0f64.to_bits()
+    } else {
+        x.to_bits()
+    }
+}
+
+/// Compute a deterministic hash of the inner move filters active at and below `depth`.
+///
+/// - At `depth <= 1`, no inner filter is applied (full-width leaf evaluation), so the hash
+///   is always `0` regardless of `filters`.
+/// - At `depth >= 2`, hashes `filters[..min(filters.len(), (depth - 1) as usize)]` where
+///   `filters[0]` is the `d = 2` (`level1_filter`) filter, `filters[1]` is `d = 3`, etc.
+///   Any filter with `is_all() == true` maps to a canonical full-width tag.
+pub fn filter_hash(depth: u8, filters: &[MoveFilter]) -> u64 {
+    if depth <= 1 {
+        return 0;
+    }
+    let active = ((depth - 1) as usize).min(filters.len());
+    let mut h = mix64(0x517C_C1B7_2722_0A95 ^ (depth as u64));
+    for f in &filters[..active] {
+        let word = if f.is_all() {
+            u64::MAX
+        } else {
+            (f.min_keep as u64)
+                | ((f.max_keep as u64) << 8)
+                | ((f32_canonical_bits(f.thresh) as u64) << 16)
+        };
+        h = mix64(h ^ word);
+    }
+    h
+}
+
 /// Evaluation / search mode for [`crate::Engine`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EngineMode {
@@ -482,6 +636,17 @@ impl EngineMode {
 pub struct SearchConfig {
     /// Root 0-ply move filter applied before 1-ply/deep expansion.
     pub root_filter: MoveFilter,
+    /// Level-1 (`d = 2`) move filter applied to non-terminal replies inside `W(pos, 2)`.
+    pub level1_filter: MoveFilter,
+    /// Controls whether cube decisions are folded (`Full` default; `None` for dead-cube mode).
+    pub cube_levels: CubeLevels,
+    /// When `true`, `d >= 2` internal cubeful folds use `max(v_nd, min(2 * v_take, 1.0))`
+    /// matching `td_agent.py:1786` / `bg_nply.c:599`. When `false` (default), respects
+    /// `_money_cube_decision` Jacoby cash.
+    pub parity_internal_fold: bool,
+    /// When `true`, disables bearoff short-circuiting above `d = 0` so `d >= 1` search
+    /// expands down to `d = 0` bearoff leaves (for two-sided bearoff recurrence verification).
+    pub bearoff_leaves_only: bool,
     /// When `true`, reproduces `puretd.c:1106-1122`'s `select1_root` (single survivor keeps
     /// its 0-ply score, threshold measured against max over ALL moves including terminals)
     /// and `puretd_janowski.c:834` (`n == 1` keeps 0-ply score).
@@ -507,6 +672,10 @@ pub struct SearchConfig {
     /// Clamp unbounded cubeful MLP leaf outputs to legal payoff bounds via
     /// `prob5_impossible_mask` (default `false` in parity mode).
     pub clamp_cubeful_leaves: bool,
+    /// Worker thread count for parallel expectimax search (defaults to P-core count).
+    pub threads: usize,
+    /// Transposition cache budget in MiB (`0` disables caching; default `DEFAULT_CACHE_MB = 32`).
+    pub cache_mb: usize,
 }
 
 impl Default for SearchConfig {
@@ -514,6 +683,10 @@ impl Default for SearchConfig {
     fn default() -> Self {
         Self {
             root_filter: MoveFilter::ALL,
+            level1_filter: MoveFilter::ALL,
+            cube_levels: CubeLevels::Full,
+            parity_internal_fold: false,
+            bearoff_leaves_only: false,
             parity_select1_root: false,
             board_sanity: false,
             janowski_x: DEFAULT_JANOWSKI_X,
@@ -522,6 +695,8 @@ impl Default for SearchConfig {
             bearoff_hazard: true,
             prob5_bearoff: false,
             clamp_cubeful_leaves: false,
+            threads: default_pcore_threads(),
+            cache_mb: DEFAULT_CACHE_MB,
         }
     }
 }
@@ -536,6 +711,26 @@ impl SearchConfig {
         }
     }
 
+    /// Deterministic hash of all evaluator/search settings that affect internal `W`/`V` node values
+    /// (excludes `root_filter`, `parity_select1_root`, `threads`, and `cache_mb`).
+    pub fn config_hash(&self, mode: EngineMode, has_bearoff: bool) -> u64 {
+        let mut flags = 0u64;
+        flags |= (mode as u64) & 0xFF;
+        flags |= (has_bearoff as u64) << 8;
+        flags |= (self.board_sanity as u64) << 9;
+        flags |= (self.cube_fold as u64) << 10;
+        flags |= (self.fold_0ply as u64) << 11;
+        flags |= (self.bearoff_hazard as u64) << 12;
+        flags |= (self.prob5_bearoff as u64) << 13;
+        flags |= (self.clamp_cubeful_leaves as u64) << 14;
+        flags |= ((self.cube_levels as u64) & 0x3) << 15;
+        flags |= (self.parity_internal_fold as u64) << 17;
+        flags |= (self.bearoff_leaves_only as u64) << 18;
+
+        let h = mix64(0x243F_6A88_85A3_08D3 ^ flags);
+        mix64(h ^ f64_canonical_bits(self.janowski_x))
+    }
+
     /// Validate configuration invariants.
     pub fn validate(&self, mode: EngineMode) -> Result<(), SearchError> {
         if !self.janowski_x.is_finite() {
@@ -548,6 +743,12 @@ impl SearchConfig {
             return Err(SearchError::InvalidArguments(format!(
                 "root_filter.thresh must be >= 0.0, got {}",
                 self.root_filter.thresh
+            )));
+        }
+        if self.level1_filter.thresh.is_nan() || self.level1_filter.thresh < 0.0 {
+            return Err(SearchError::InvalidArguments(format!(
+                "level1_filter.thresh must be >= 0.0, got {}",
+                self.level1_filter.thresh
             )));
         }
         if self.parity_select1_root && mode == EngineMode::Prob5Jan && !self.root_filter.is_all() {
@@ -666,6 +867,7 @@ pub enum SearchError {
     MissingCube,
     UnsupportedDepth(u8),
     TerminalPosition,
+    Cancelled,
 }
 
 impl fmt::Display for SearchError {
@@ -678,6 +880,7 @@ impl fmt::Display for SearchError {
             Self::MissingCube => write!(f, "cube state is required for cubeful evaluation"),
             Self::UnsupportedDepth(d) => write!(f, "unsupported search depth: {d}"),
             Self::TerminalPosition => write!(f, "position is already terminal (game over)"),
+            Self::Cancelled => write!(f, "search cancelled"),
         }
     }
 }

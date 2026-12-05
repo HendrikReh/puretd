@@ -8,9 +8,9 @@ license.workspace = true
 libc.workspace = true
 puretd-nn = { path = "../puretd-nn" }
 puretd-sys = { path = "../puretd-sys" }
+rayon.workspace = true
 
 [dev-dependencies]
 puretd-sys = { path = "../puretd-sys", features = ["oracle"] }
-rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
