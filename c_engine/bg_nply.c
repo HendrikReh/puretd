@@ -19,8 +19,15 @@
 #include <string.h>
 #include <math.h>
 
-/* sgemm for the batched layer matmuls, declared here to avoid a cblas.h
- * dependency; resolved at link (see build_nply.sh). Forced single-thread. */
+/* sgemm for the batched layer matmuls; resolved at link (see build_nply.sh).
+ * Forced single-thread. */
+#ifdef __APPLE__
+#define ACCELERATE_NEW_LAPACK
+#include <Accelerate/Accelerate.h>
+#define CBLAS_ROW_MAJOR CblasRowMajor
+#define CBLAS_NO_TRANS  CblasNoTrans
+#define CBLAS_TRANS     CblasTrans
+#else
 extern void cblas_sgemm(int Order, int TransA, int TransB,
                         int M, int N, int K, float alpha,
                         const float *A, int lda, const float *B, int ldb,
@@ -29,6 +36,7 @@ extern void openblas_set_num_threads(int n);
 #define CBLAS_ROW_MAJOR 101
 #define CBLAS_NO_TRANS  111
 #define CBLAS_TRANS     112
+#endif
 
 /* ── Global model + scratch ────────────────────────────────────────── */
 
@@ -221,7 +229,11 @@ int bgn_load(const char *path) {
     if (!g_feats || !g_reply_gr || !g_in || !g_bufA || !g_bufB || !g_val || !g_plays)
         return -3;
 
+#ifdef __APPLE__
+    BLASSetThreading(BLAS_THREADING_SINGLE_THREADED);   /* never oversubscribe */
+#else
     openblas_set_num_threads(1);   /* never oversubscribe */
+#endif
     init_probs();
     g_loaded = 1;
     return 0;

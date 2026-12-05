@@ -52,3 +52,9 @@ c_api/*.bin
 c_api/.build.lock
 third_party_opponents/opensage/opensage_mobile_build/
 third_party_opponents/opensage/opensage_bench/build/
+
+# Rust workspace build artifacts and exported BGNV weights
+rust/target/
+rust/**/target/
+local-exports/
+

@@ -1,0 +1,14 @@
+[package]
+name = "puretd-nn"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+libc.workspace = true
+puretd-sys = { path = "../puretd-sys", features = ["oracle"] }
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true

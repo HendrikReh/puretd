@@ -1,0 +1,754 @@
+//! Format-2 `"BGNV"` neural network loader, encoder/kind resolution, and
+//! 128-byte-aligned paneled weight storage for Apple Silicon NEON.
+
+use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
+use std::fmt;
+use std::fs;
+use std::ops::{Deref, DerefMut};
+use std::path::Path;
+use std::ptr::NonNull;
+use std::slice;
+
+/// Apple Silicon cache-line alignment in bytes (M-series P-cores: 128 B).
+pub const CACHE_LINE_BYTES: usize = 128;
+
+/// Panel width in `f32` outputs for hidden layers: 32 floats = 128 bytes = 1 cache line per `k`.
+pub const PANEL_WIDTH: usize = 32;
+
+/// Maximum number of hidden layers supported by the BGNV format (`NN_MAX_LAYERS`).
+pub const MAX_HIDDEN_LAYERS: usize = 8;
+
+/// Fixed byte length of the `encoder_name` field in BGNV v2 headers.
+pub const ENCODER_NAME_MAX: usize = 64;
+
+/// Format-2 magic bytes.
+pub const BGNV_MAGIC: &[u8; 4] = b"BGNV";
+
+/// Legacy format-1 magic bytes (rejected with a descriptive message).
+pub const LEGACY_BGNN_MAGIC: &[u8; 4] = b"BGNN";
+
+/// Supported BGNV format version.
+pub const BGNV_FORMAT_VERSION: i32 = 2;
+
+/// Number of base features for `perspective196`.
+pub const BASE_FEATURES_196: usize = 196;
+
+/// Number of cube features appended by `cubeful_`.
+pub const CUBE_FEATURES: usize = 4;
+
+/// Number of outputs for `prob5` networks.
+pub const PROB5_OUTPUTS: usize = 5;
+
+/// Hidden-layer activation function encoded in BGNV headers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(i32)]
+pub enum Activation {
+    Relu = 0,
+    Sigmoid = 1,
+    Tanh = 2,
+    LeakyRelu = 3,
+    Hardsigmoid = 4,
+}
+
+impl Activation {
+    fn from_i32(v: i32) -> Result<Self, BgnvError> {
+        match v {
+            0 => Ok(Self::Relu),
+            1 => Ok(Self::Sigmoid),
+            2 => Ok(Self::Tanh),
+            3 => Ok(Self::LeakyRelu),
+            4 => Ok(Self::Hardsigmoid),
+            other => Err(BgnvError::InvalidHeader(format!(
+                "unknown activation id {other} (expected 0..=4)"
+            ))),
+        }
+    }
+}
+
+/// Output head mode encoded in BGNV headers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(i32)]
+pub enum OutputMode {
+    /// Single sigmoid output `P(win)` in `[0, 1]`.
+    Probability = 0,
+    /// Single unbounded linear equity output.
+    Equity = 1,
+    /// Five sigmoid outputs `[P(w), P(wg), P(wbg), P(lg), P(lbg)]`.
+    Prob5 = 2,
+}
+
+impl OutputMode {
+    fn from_i32(v: i32) -> Result<Self, BgnvError> {
+        match v {
+            0 => Ok(Self::Probability),
+            1 => Ok(Self::Equity),
+            2 => Ok(Self::Prob5),
+            other => Err(BgnvError::InvalidHeader(format!(
+                "unknown output_mode {other} (expected 0=probability, 1=equity, 2=prob5)"
+            ))),
+        }
+    }
+
+    #[inline]
+    pub const fn output_dim(self) -> usize {
+        match self {
+            Self::Prob5 => 5,
+            Self::Probability | Self::Equity => 1,
+        }
+    }
+}
+
+/// Engine kind derived from `(encoder_name, output_mode, output_dim)`, matching
+/// `bgc_open` (`c_api/puretd.c`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EngineKind {
+    /// Cubeless DMP probability net (`BGC_KIND_PROB = 0`).
+    Prob = 0,
+    /// Cubeless money equity net (`BGC_KIND_EQUITY = 1`).
+    Equity = 1,
+    /// Cubeful money equity net (`BGC_KIND_CUBEFUL = 2`).
+    Cubeful = 2,
+    /// Cubeless 5-outcome probability net (`BGC_KIND_PROB5 = 3`).
+    Prob5 = 3,
+}
+
+/// Errors returned while loading or validating a BGNV v2 model file.
+#[derive(Debug)]
+pub enum BgnvError {
+    Io(std::io::Error),
+    InvalidHeader(String),
+    TruncatedData(String),
+    UnsupportedModel(String),
+}
+
+impl fmt::Display for BgnvError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "BGNV I/O error: {e}"),
+            Self::InvalidHeader(msg) => write!(f, "BGNV invalid header: {msg}"),
+            Self::TruncatedData(msg) => write!(f, "BGNV truncated data: {msg}"),
+            Self::UnsupportedModel(msg) => write!(f, "BGNV unsupported model: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for BgnvError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for BgnvError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+/// A heap-allocated `f32` buffer guaranteed to be aligned to `CACHE_LINE_BYTES` (128 B).
+pub struct AlignedF32Buf {
+    ptr: NonNull<f32>,
+    len: usize,
+    layout: Layout,
+}
+
+// Safety: `AlignedF32Buf` exclusively owns its heap allocation of plain `f32` values.
+unsafe impl Send for AlignedF32Buf {}
+unsafe impl Sync for AlignedF32Buf {}
+
+impl AlignedF32Buf {
+    /// Allocates a zero-initialized `f32` buffer of length `len`, 128-byte aligned.
+    pub fn zeroed(len: usize) -> Self {
+        if len == 0 {
+            return Self {
+                ptr: NonNull::dangling(),
+                len: 0,
+                layout: Layout::from_size_align(0, CACHE_LINE_BYTES).unwrap(),
+            };
+        }
+        let bytes = len
+            .checked_mul(std::mem::size_of::<f32>())
+            .expect("AlignedF32Buf size overflow");
+        // Round up allocation size to a multiple of CACHE_LINE_BYTES.
+        let aligned_bytes = (bytes + CACHE_LINE_BYTES - 1) & !(CACHE_LINE_BYTES - 1);
+        let layout = Layout::from_size_align(aligned_bytes, CACHE_LINE_BYTES)
+            .expect("invalid AlignedF32Buf layout");
+        // Safety: `aligned_bytes > 0` and alignment is a power of two.
+        let raw = unsafe { alloc_zeroed(layout) };
+        let Some(ptr) = NonNull::new(raw.cast::<f32>()) else {
+            handle_alloc_error(layout);
+        };
+        Self { ptr, len, layout }
+    }
+
+    #[inline]
+    pub fn as_ptr(&self) -> *const f32 {
+        self.ptr.as_ptr()
+    }
+
+    #[inline]
+    pub fn as_mut_ptr(&mut self) -> *mut f32 {
+        self.ptr.as_ptr()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[f32] {
+        self
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [f32] {
+        self
+    }
+}
+
+impl Deref for AlignedF32Buf {
+    type Target = [f32];
+
+    #[inline]
+    fn deref(&self) -> &[f32] {
+        if self.len == 0 {
+            &[]
+        } else {
+            // Safety: valid for `self.len` initialized `f32` elements.
+            unsafe { slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+        }
+    }
+}
+
+impl DerefMut for AlignedF32Buf {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [f32] {
+        if self.len == 0 {
+            &mut []
+        } else {
+            // Safety: uniquely owned and valid for `self.len` initialized `f32` elements.
+            unsafe { slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+        }
+    }
+}
+
+impl Drop for AlignedF32Buf {
+    fn drop(&mut self) {
+        if self.layout.size() > 0 {
+            // Safety: allocated with `alloc_zeroed(self.layout)`.
+            unsafe { dealloc(self.ptr.as_ptr().cast::<u8>(), self.layout) };
+        }
+    }
+}
+
+impl fmt::Debug for AlignedF32Buf {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AlignedF32Buf")
+            .field("len", &self.len)
+            .field("align", &self.layout.align())
+            .finish()
+    }
+}
+
+/// One dense linear layer stored in 128-byte-aligned cache-friendly layouts.
+#[derive(Debug)]
+pub struct Layer {
+    pub in_dim: usize,
+    pub out_dim: usize,
+    /// `out_dim` rounded up to a multiple of `PANEL_WIDTH` (32).
+    pub out_dim_padded: usize,
+    /// Number of `PANEL_WIDTH`-wide output panels (`out_dim_padded / PANEL_WIDTH`).
+    pub num_panels: usize,
+    /// Transposed full weight matrix `W_T[k * out_dim_padded + j]` (128-byte aligned).
+    /// Useful for full-width streaming (e.g. cube-column updates and small output layers).
+    pub w_t: AlignedF32Buf,
+    /// Column-paneled weight matrix `W_panels[p * in_dim * PANEL_WIDTH + k * PANEL_WIDTH + j_in_panel]`
+    /// (128-byte aligned). Each `(p, k)` slice is 32 `f32`s = 128 bytes = 1 Apple Silicon cache line.
+    pub w_panels: AlignedF32Buf,
+    /// Compact transposed weights for narrow output layers (`out_dim <= 8`):
+    /// stride 1 when `out_dim == 1`, stride 8 when `out_dim <= 8`, empty otherwise.
+    pub w_compact: AlignedF32Buf,
+    /// Stride of `w_compact` (`1` for `out_dim == 1`, `8` for `2..=8`, `0` otherwise).
+    pub compact_stride: usize,
+    /// Output bias padded with zeros to `out_dim_padded` (128-byte aligned).
+    pub bias: AlignedF32Buf,
+}
+
+impl Layer {
+    /// Constructs a `Layer` from row-major weights `W[out_dim][in_dim]` and `bias[out_dim]`.
+    pub fn from_row_major(in_dim: usize, out_dim: usize, w_rm: &[f32], bias_in: &[f32]) -> Self {
+        assert_eq!(w_rm.len(), out_dim * in_dim);
+        assert_eq!(bias_in.len(), out_dim);
+
+        let num_panels = out_dim.div_ceil(PANEL_WIDTH);
+        let out_dim_padded = num_panels * PANEL_WIDTH;
+
+        let mut w_t = AlignedF32Buf::zeroed(in_dim * out_dim_padded);
+        let mut w_panels = AlignedF32Buf::zeroed(num_panels * in_dim * PANEL_WIDTH);
+        let mut bias = AlignedF32Buf::zeroed(out_dim_padded);
+
+        let compact_stride = if out_dim == 1 {
+            1
+        } else if out_dim <= 8 {
+            8
+        } else {
+            0
+        };
+        let mut w_compact = AlignedF32Buf::zeroed(in_dim * compact_stride);
+
+        for j in 0..out_dim {
+            bias[j] = bias_in[j];
+            let p = j / PANEL_WIDTH;
+            let jp = j % PANEL_WIDTH;
+            let src_row = &w_rm[j * in_dim..(j + 1) * in_dim];
+            let panel_base = p * in_dim * PANEL_WIDTH + jp;
+            for (k, &val) in src_row.iter().enumerate() {
+                w_t[k * out_dim_padded + j] = val;
+                w_panels[panel_base + k * PANEL_WIDTH] = val;
+                if compact_stride > 0 {
+                    w_compact[k * compact_stride + j] = val;
+                }
+            }
+        }
+
+        Self {
+            in_dim,
+            out_dim,
+            out_dim_padded,
+            num_panels,
+            w_t,
+            w_panels,
+            w_compact,
+            compact_stride,
+            bias,
+        }
+    }
+
+    /// Stride in `f32` elements between adjacent output panels (`in_dim * PANEL_WIDTH`).
+    #[inline]
+    pub fn panel_stride(&self) -> usize {
+        self.in_dim * PANEL_WIDTH
+    }
+}
+
+/// Loaded BGNV v2 neural network ready for thread-safe immutable sharing (`Send + Sync`).
+#[derive(Debug)]
+pub struct Model {
+    format_version: i32,
+    encoder_name: String,
+    kind: EngineKind,
+    base_input_size: usize,
+    cube_cols: usize,
+    input_size: usize,
+    activation: Activation,
+    output_mode: OutputMode,
+    hidden_sizes: Vec<usize>,
+    layers: Vec<Layer>,
+    max_dim: usize,
+    max_padded_dim: usize,
+}
+
+impl Model {
+    /// Load a format-2 BGNV model from a `.bin` file on disk.
+    pub fn load<P: AsRef<Path>>(path: P) -> Result<Self, BgnvError> {
+        let bytes = fs::read(path)?;
+        Self::from_bytes(&bytes)
+    }
+
+    /// Parse a format-2 BGNV model from an in-memory byte slice.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, BgnvError> {
+        let mut cur = ByteCursor::new(bytes);
+
+        let magic = cur.read_bytes(4).ok_or_else(|| {
+            BgnvError::InvalidHeader(format!(
+                "file too short ({} bytes, need 4-byte magic)",
+                bytes.len()
+            ))
+        })?;
+        if magic == LEGACY_BGNN_MAGIC {
+            return Err(BgnvError::InvalidHeader(
+                "legacy format-1 'BGNN' file is unsupported; re-export as format-2 'BGNV'"
+                    .to_string(),
+            ));
+        }
+        if magic != BGNV_MAGIC {
+            let shown: String = magic
+                .iter()
+                .map(|&b| {
+                    if (0x20..=0x7E).contains(&b) {
+                        b as char
+                    } else {
+                        '?'
+                    }
+                })
+                .collect();
+            return Err(BgnvError::InvalidHeader(format!(
+                "not a BGNV file (got magic '{shown}')"
+            )));
+        }
+
+        let format_version = cur
+            .read_i32_le()
+            .ok_or_else(|| BgnvError::InvalidHeader("truncated format version".to_string()))?;
+        if format_version != BGNV_FORMAT_VERSION {
+            return Err(BgnvError::InvalidHeader(format!(
+                "unsupported BGNV format version {format_version} (expected {BGNV_FORMAT_VERSION})"
+            )));
+        }
+
+        let name_field = cur
+            .read_bytes(ENCODER_NAME_MAX)
+            .ok_or_else(|| BgnvError::InvalidHeader("truncated encoder_name field".to_string()))?;
+        let encoder_name = parse_encoder_name_field(name_field)?;
+
+        let num_hidden_i32 = cur
+            .read_i32_le()
+            .ok_or_else(|| BgnvError::InvalidHeader("truncated num_hidden".to_string()))?;
+        let input_size_i32 = cur
+            .read_i32_le()
+            .ok_or_else(|| BgnvError::InvalidHeader("truncated input_size".to_string()))?;
+        let activation_i32 = cur
+            .read_i32_le()
+            .ok_or_else(|| BgnvError::InvalidHeader("truncated activation".to_string()))?;
+        let output_mode_i32 = cur
+            .read_i32_le()
+            .ok_or_else(|| BgnvError::InvalidHeader("truncated output_mode".to_string()))?;
+
+        if !(1..=MAX_HIDDEN_LAYERS as i32).contains(&num_hidden_i32) {
+            return Err(BgnvError::InvalidHeader(format!(
+                "bad num_hidden={num_hidden_i32} (expected 1..={MAX_HIDDEN_LAYERS})"
+            )));
+        }
+        if input_size_i32 <= 0 {
+            return Err(BgnvError::InvalidHeader(format!(
+                "bad input_size={input_size_i32} (must be > 0)"
+            )));
+        }
+        let num_hidden = num_hidden_i32 as usize;
+        let input_size = input_size_i32 as usize;
+        let activation = Activation::from_i32(activation_i32)?;
+        let output_mode = OutputMode::from_i32(output_mode_i32)?;
+        let out_dim = output_mode.output_dim();
+
+        let (base_input_size, cube_cols, kind) =
+            resolve_encoder_and_kind(&encoder_name, input_size, output_mode, out_dim)?;
+
+        let mut hidden_sizes = Vec::with_capacity(num_hidden);
+        for i in 0..num_hidden {
+            let hs = cur.read_i32_le().ok_or_else(|| {
+                BgnvError::InvalidHeader(format!("truncated hidden_sizes at index {i}"))
+            })?;
+            if hs <= 0 {
+                return Err(BgnvError::InvalidHeader(format!(
+                    "bad hidden_sizes[{i}]={hs} (must be > 0)"
+                )));
+            }
+            hidden_sizes.push(hs as usize);
+        }
+
+        let mut layers = Vec::with_capacity(num_hidden + 1);
+        let mut prev_dim = input_size;
+        let mut max_dim = input_size;
+        let mut max_padded_dim = input_size.div_ceil(PANEL_WIDTH) * PANEL_WIDTH;
+
+        for (layer_idx, &layer_out) in hidden_sizes
+            .iter()
+            .chain(std::iter::once(&out_dim))
+            .enumerate()
+        {
+            let w_count = layer_out.checked_mul(prev_dim).ok_or_else(|| {
+                BgnvError::InvalidHeader(format!(
+                    "layer {layer_idx} weight size overflow ({layer_out} x {prev_dim})"
+                ))
+            })?;
+            let w_rm = cur.read_f32_vec(w_count).ok_or_else(|| {
+                BgnvError::TruncatedData(format!(
+                    "truncated weights at layer {layer_idx} (expected {w_count} floats)"
+                ))
+            })?;
+            let bias_in = cur.read_f32_vec(layer_out).ok_or_else(|| {
+                BgnvError::TruncatedData(format!(
+                    "truncated bias at layer {layer_idx} (expected {layer_out} floats)"
+                ))
+            })?;
+
+            let layer = Layer::from_row_major(prev_dim, layer_out, &w_rm, &bias_in);
+            max_dim = max_dim.max(layer_out);
+            max_padded_dim = max_padded_dim.max(layer.out_dim_padded);
+            layers.push(layer);
+            prev_dim = layer_out;
+        }
+
+        Ok(Self {
+            format_version,
+            encoder_name,
+            kind,
+            base_input_size,
+            cube_cols,
+            input_size,
+            activation,
+            output_mode,
+            hidden_sizes,
+            layers,
+            max_dim,
+            max_padded_dim,
+        })
+    }
+
+    /// Construct a `Model` directly in memory (primarily for unit tests and synthetic benchmarks).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts(
+        encoder_name: impl Into<String>,
+        input_size: usize,
+        activation: Activation,
+        output_mode: OutputMode,
+        hidden_sizes: Vec<usize>,
+        weights_rm: &[Vec<f32>],
+        biases: &[Vec<f32>],
+    ) -> Result<Self, BgnvError> {
+        let encoder_name = encoder_name.into();
+        let out_dim = output_mode.output_dim();
+        let (base_input_size, cube_cols, kind) =
+            resolve_encoder_and_kind(&encoder_name, input_size, output_mode, out_dim)?;
+        if hidden_sizes.is_empty() || hidden_sizes.len() > MAX_HIDDEN_LAYERS {
+            return Err(BgnvError::InvalidHeader(format!(
+                "bad num_hidden={} (expected 1..={MAX_HIDDEN_LAYERS})",
+                hidden_sizes.len()
+            )));
+        }
+        let total = hidden_sizes.len() + 1;
+        if weights_rm.len() != total || biases.len() != total {
+            return Err(BgnvError::InvalidHeader(
+                "weight/bias layer count mismatch".to_string(),
+            ));
+        }
+
+        let mut layers = Vec::with_capacity(total);
+        let mut prev_dim = input_size;
+        let mut max_dim = input_size;
+        let mut max_padded_dim = input_size.div_ceil(PANEL_WIDTH) * PANEL_WIDTH;
+
+        for (i, &layer_out) in hidden_sizes
+            .iter()
+            .chain(std::iter::once(&out_dim))
+            .enumerate()
+        {
+            let layer = Layer::from_row_major(prev_dim, layer_out, &weights_rm[i], &biases[i]);
+            max_dim = max_dim.max(layer_out);
+            max_padded_dim = max_padded_dim.max(layer.out_dim_padded);
+            layers.push(layer);
+            prev_dim = layer_out;
+        }
+
+        Ok(Self {
+            format_version: BGNV_FORMAT_VERSION,
+            encoder_name,
+            kind,
+            base_input_size,
+            cube_cols,
+            input_size,
+            activation,
+            output_mode,
+            hidden_sizes,
+            layers,
+            max_dim,
+            max_padded_dim,
+        })
+    }
+
+    #[inline]
+    pub fn format_version(&self) -> i32 {
+        self.format_version
+    }
+
+    #[inline]
+    pub fn encoder_name(&self) -> &str {
+        &self.encoder_name
+    }
+
+    #[inline]
+    pub fn kind(&self) -> EngineKind {
+        self.kind
+    }
+
+    #[inline]
+    pub fn base_input_size(&self) -> usize {
+        self.base_input_size
+    }
+
+    #[inline]
+    pub fn cube_cols(&self) -> usize {
+        self.cube_cols
+    }
+
+    #[inline]
+    pub fn input_size(&self) -> usize {
+        self.input_size
+    }
+
+    #[inline]
+    pub fn activation(&self) -> Activation {
+        self.activation
+    }
+
+    #[inline]
+    pub fn output_mode(&self) -> OutputMode {
+        self.output_mode
+    }
+
+    #[inline]
+    pub fn output_dim(&self) -> usize {
+        self.output_mode.output_dim()
+    }
+
+    #[inline]
+    pub fn hidden_sizes(&self) -> &[usize] {
+        &self.hidden_sizes
+    }
+
+    #[inline]
+    pub fn num_hidden_layers(&self) -> usize {
+        self.hidden_sizes.len()
+    }
+
+    #[inline]
+    pub fn num_layers(&self) -> usize {
+        self.layers.len()
+    }
+
+    #[inline]
+    pub fn layers(&self) -> &[Layer] {
+        &self.layers
+    }
+
+    #[inline]
+    pub fn max_dim(&self) -> usize {
+        self.max_dim
+    }
+
+    #[inline]
+    pub fn max_padded_dim(&self) -> usize {
+        self.max_padded_dim
+    }
+}
+
+/// Validates and parses the 64-byte `encoder_name` field identically to `nn_eval.c:100-112`:
+/// 1..=63 printable non-space ASCII characters (`0x21..=0x7E`), followed solely by NUL bytes.
+fn parse_encoder_name_field(field: &[u8]) -> Result<String, BgnvError> {
+    let len = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    if len == 0 || len >= ENCODER_NAME_MAX {
+        return Err(BgnvError::InvalidHeader(
+            "bad encoder_name field (must be 1..=63 NUL-padded ASCII bytes)".to_string(),
+        ));
+    }
+    if field[..len].iter().any(|&b| !(0x21..=0x7E).contains(&b)) {
+        return Err(BgnvError::InvalidHeader(
+            "bad encoder_name field (contains non-printable or space character)".to_string(),
+        ));
+    }
+    if field[len..].iter().any(|&b| b != 0) {
+        return Err(BgnvError::InvalidHeader(
+            "bad encoder_name field (non-NUL trailing padding byte)".to_string(),
+        ));
+    }
+    // Safety: verified ASCII bytes above.
+    Ok(String::from_utf8(field[..len].to_vec()).unwrap())
+}
+
+/// Resolves `(base_input_size, cube_cols, EngineKind)` using the exact rules in
+/// `c_api/puretd.c:415-563` (`BGC_BASES`, `BGC_CUBE_BLOCKS`, `encoder_kind`).
+fn resolve_encoder_and_kind(
+    name: &str,
+    input_size: usize,
+    output_mode: OutputMode,
+    out_dim: usize,
+) -> Result<(usize, usize, EngineKind), BgnvError> {
+    let (cube_cols, base_name) = if let Some(rest) = name.strip_prefix("cubeful_") {
+        (4usize, rest)
+    } else {
+        (0usize, name)
+    };
+
+    let base_dim = match base_name {
+        "perspective196" => 196usize,
+        _ => {
+            return Err(BgnvError::UnsupportedModel(format!(
+                "unknown encoder '{name}' (known base encoders: perspective196, also as cubeful_perspective196)"
+            )));
+        }
+    };
+
+    let expected_in = base_dim + cube_cols;
+    if input_size != expected_in {
+        return Err(BgnvError::UnsupportedModel(format!(
+            "encoder '{name}' expects {expected_in} inputs ({base_name} {base_dim} + {cube_cols} cube columns), but model header has {input_size}"
+        )));
+    }
+
+    let kind = if cube_cols > 0 {
+        if output_mode == OutputMode::Equity && out_dim == 1 {
+            EngineKind::Cubeful
+        } else {
+            return Err(BgnvError::UnsupportedModel(format!(
+                "cubeful encoder '{name}' requires equity output mode (got {output_mode:?}, {out_dim} outputs)"
+            )));
+        }
+    } else {
+        match (output_mode, out_dim) {
+            (OutputMode::Prob5, 5) => EngineKind::Prob5,
+            (OutputMode::Equity, 1) => EngineKind::Equity,
+            (OutputMode::Probability, 1) => EngineKind::Prob,
+            _ => {
+                return Err(BgnvError::UnsupportedModel(format!(
+                    "cubeless encoder '{name}' unsupported output mode {output_mode:?} with {out_dim} outputs"
+                )));
+            }
+        }
+    };
+
+    Ok((base_dim, cube_cols, kind))
+}
+
+struct ByteCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> ByteCursor<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn read_bytes(&mut self, n: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(n)?;
+        if end > self.bytes.len() {
+            return None;
+        }
+        let slice = &self.bytes[self.pos..end];
+        self.pos = end;
+        Some(slice)
+    }
+
+    fn read_i32_le(&mut self) -> Option<i32> {
+        let b = self.read_bytes(4)?;
+        Some(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_f32_vec(&mut self, count: usize) -> Option<Vec<f32>> {
+        let nbytes = count.checked_mul(4)?;
+        let raw = self.read_bytes(nbytes)?;
+        let mut out = Vec::with_capacity(count);
+        for chunk in raw.as_chunks::<4>().0 {
+            out.push(f32::from_le_bytes(*chunk));
+        }
+        Some(out)
+    }
+}

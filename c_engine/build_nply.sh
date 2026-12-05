@@ -9,9 +9,11 @@
 set -e
 cd "$(dirname "$0")"
 
-# Resolve OpenBLAS: explicit override, then system (apt), then a conda tree.
+# Resolve BLAS: explicit override, macOS Accelerate, then system/conda OpenBLAS.
 if [ -n "${BLAS_LIB:-}" ]; then
     BLAS_LINK="$BLAS_LIB"
+elif [ "$(uname -s)" = "Darwin" ]; then
+    BLAS_LINK="-framework Accelerate"
 elif ldconfig -p 2>/dev/null | grep -q "libopenblas\.so"; then
     BLAS_LINK="-lopenblas"
 elif [ -f /opt/conda/lib/libopenblas.so.0 ]; then
