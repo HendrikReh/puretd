@@ -24,6 +24,8 @@ use crate::leaves::{
     leaf_pre_cube_single, leaf_scalar_batch, terminal_mover_value, terminal_opp_value, JanBranch,
     JanLeaf, LeafScratch, MAX_MONEY_CTXS,
 };
+use crate::match_engine::MatchWorkerScratch;
+use crate::met::MatchEquityTable;
 use crate::parallel::{build_pcore_pool, CancelToken};
 use crate::types::{
     filter_hash, fold_money_cube, persp_to_c, AnalysisPreset, CubeEval, CubeLevels, CubeState,
@@ -286,10 +288,12 @@ pub struct Engine {
     model: Arc<Model>,
     mode: EngineMode,
     bearoff: Option<Arc<dyn BearoffLookup>>,
+    met: Arc<MatchEquityTable>,
     config: SearchConfig,
     cache: Arc<TranspositionCache>,
     pool: Arc<rayon::ThreadPool>,
     scratch_pool: Mutex<Vec<WorkerScratch>>,
+    match_scratch_pool: Mutex<Vec<MatchWorkerScratch>>,
 }
 
 impl Engine {
@@ -330,11 +334,42 @@ impl Engine {
             model,
             mode,
             bearoff: None,
+            met: Arc::new(MatchEquityTable::kazaross_xg2()),
             config,
             cache,
             pool,
             scratch_pool: Mutex::new(Vec::new()),
+            match_scratch_pool: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Return a shallow handle to this engine configured with a custom [`MatchEquityTable`].
+    ///
+    /// Shares the immutable neural-net weights, bearoff tables, thread pool, and transposition
+    /// cache (match cache keys include `met.id_hash()` so distinct tables never collide).
+    pub fn with_met(&self, met: Arc<MatchEquityTable>) -> Self {
+        Self {
+            model: Arc::clone(&self.model),
+            mode: self.mode,
+            bearoff: self.bearoff.as_ref().map(Arc::clone),
+            met,
+            config: self.config,
+            cache: Arc::clone(&self.cache),
+            pool: Arc::clone(&self.pool),
+            scratch_pool: Mutex::new(Vec::new()),
+            match_scratch_pool: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Replace this engine's [`MatchEquityTable`] in place.
+    pub fn set_met(&mut self, met: Arc<MatchEquityTable>) {
+        self.met = met;
+    }
+
+    /// Active [`MatchEquityTable`] used for match-play search (defaults to Kazaross-XG2).
+    #[inline]
+    pub fn met(&self) -> &Arc<MatchEquityTable> {
+        &self.met
     }
 
     /// Attach a read-only bearoff table store (builder pattern).
@@ -440,13 +475,28 @@ impl Engine {
     /// True when parallel execution on `self.pool` should be used (avoids nested oversubscription
     /// when a caller is already running inside an outer `rayon` parallel iterator).
     #[inline]
-    fn use_parallel_pool(&self) -> bool {
+    pub(crate) fn use_parallel_pool(&self) -> bool {
         self.threads() > 1 && rayon::current_thread_index().is_none()
     }
 
     #[inline]
-    fn bearoff_ref(&self) -> Option<&dyn BearoffLookup> {
+    pub(crate) fn bearoff_ref(&self) -> Option<&dyn BearoffLookup> {
         self.bearoff.as_deref()
+    }
+
+    #[inline]
+    pub(crate) fn cache_ref(&self) -> &TranspositionCache {
+        &self.cache
+    }
+
+    #[inline]
+    pub(crate) fn pool_ref(&self) -> &rayon::ThreadPool {
+        &self.pool
+    }
+
+    #[inline]
+    pub(crate) fn match_scratch_pool(&self) -> &Mutex<Vec<MatchWorkerScratch>> {
+        &self.match_scratch_pool
     }
 
     #[inline]

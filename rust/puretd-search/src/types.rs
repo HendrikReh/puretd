@@ -863,6 +863,7 @@ pub enum SearchError {
     Bgnv(BgnvError),
     Sys(SysError),
     IncompatibleModel(String),
+    UnsupportedMode,
     InvalidArguments(String),
     MissingCube,
     UnsupportedDepth(u8),
@@ -876,6 +877,9 @@ impl fmt::Display for SearchError {
             Self::Bgnv(e) => write!(f, "model error: {e}"),
             Self::Sys(e) => write!(f, "sys error: {e}"),
             Self::IncompatibleModel(msg) => write!(f, "incompatible model: {msg}"),
+            Self::UnsupportedMode => {
+                write!(f, "unsupported engine mode for this operation")
+            }
             Self::InvalidArguments(msg) => write!(f, "invalid arguments: {msg}"),
             Self::MissingCube => write!(f, "cube state is required for cubeful evaluation"),
             Self::UnsupportedDepth(d) => write!(f, "unsupported search depth: {d}"),
