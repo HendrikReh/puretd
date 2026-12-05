@@ -1,18 +1,25 @@
 # PureTD: Self-Play Reinforcement Learning for Backgammon
 
-A backgammon AI trained entirely through self-play [reinforcement learning](https://en.wikipedia.org/wiki/Reinforcement_learning). The core method is temporal-difference learning with a neural network over Tesauro's original feature encoding ([TD-Gammon](https://en.wikipedia.org/wiki/TD-Gammon)). Besides sampled Bellman backups, the trainer implements exact Bellman backups (1-ply backups), a step towards AlphaZero-style targets. Training runs multiprocess and on the GPU. Supported games: 1-point matches (DMP) and money games; match play is planned (partial work on the experimental `matchplay` branch).
+[![Paper: arXiv:2608.15146](https://img.shields.io/badge/paper-arXiv%3A2608.15146-B31B1B)](https://arxiv.org/abs/2608.15146)
+[![Upstream: alexstrehl/puretd](https://img.shields.io/badge/upstream-alexstrehl%2Fpuretd-181717?logo=github)](https://github.com/alexstrehl/puretd)
+[![Rust Engine: Apple Silicon](https://img.shields.io/badge/Rust%20engine-Apple%20Silicon%20%28arm64%29-000000?logo=apple&logoColor=white)](#rust-analysis-engine-apple-silicon)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-**Key results:** A 563k-parameter network scores +36.7 mEq/game against gnubg 1-ply¹ (400k luck-adjusted games, 95% CI [+36.0, +37.5]) in cubeful money games. XG++ analysis of 1000 self-play games gives this model a Performance Rating (PR) of 0.72 (95% CI [0.68, 0.76]).
+A backgammon AI trained entirely through self-play [reinforcement learning](https://en.wikipedia.org/wiki/Reinforcement_learning). The core method is temporal-difference learning with a neural network over Tesauro's original feature encoding ([TD-Gammon](https://en.wikipedia.org/wiki/TD-Gammon)). Besides sampled Bellman backups, the trainer implements exact Bellman backups (1-ply backups), a step toward AlphaZero-style targets, with multiprocess and GPU training.
 
-Two findings:
-1. For money games, simple RL techniques produce a base model nearly as good as or better than gnubg's base model.
-2. Cube action for money games can be learned by RL by adding the cube actions (offer double, take, drop) to the agent's action set and learning from self-play as usual. No take-point formulas are used. The same approach is expected to work for match play; that is future work.
+The RL training pipeline covers 1-point matches (DMP) and money games (direct RL match-play training is in progress on the experimental `matchplay` branch). This fork (`HendrikReh/puretd`) also adds a native **Rust analysis engine (`rust/`)** for Apple Silicon Macs delivering bit-exact 0- to 2-ply expectimax for money games, DMP, and full **match play** (via `prob5` + Kazaross-XG2 MET + Janowski).
 
-To our knowledge this is the first open-source backgammon AI trained entirely through self-play RL, with the complete training pipeline included, to reach near-SOTA 0-ply strength in DMP and cubeful money games, and the first open-source implementation to learn cube action directly through self-play RL. The approach is the one described, but not evaluated for money games, by [Andrew Lin](https://ieeexplore.ieee.org/document/9382451/).
+**Key results:** A 563k-parameter network scores **+36.7 mEq/game** against gnubg 1-ply¹ (400k luck-adjusted games, 95% CI [+36.0, +37.5]) in cubeful money games. XG++ analysis of 1,000 self-play games gives this model a Performance Rating (PR) of **0.72** (95% CI [0.68, 0.76]).
 
-[BGBlitz](https://bgblitz.com/) is a closed-source backgammon AI trained with pure RL that is competitive with or ahead of gnubg ([technical presentation](https://bgblitz.com/download/blog/Aachen_BGBlitz.pdf)).
+Two core findings:
+1. For money games, simple self-play RL produces a 0-ply base model nearly as strong as or stronger than gnubg's base model.
+2. Cube action for money games can be learned directly by RL by adding cube actions (offer double, take, drop) to the agent's action set and training from self-play with no take-point formulas. The same approach is expected to extend to match play as future work.
 
-`best_models/experimental/` holds larger cubeful and prob5 models that evaluate better but run slower. The experimental `matchplay` branch holds code and preliminary models for a match-play agent that, like the money-game models, uses no Janowski formulas for cube action and cubeful play.
+To our knowledge this is the first open-source backgammon AI trained entirely through self-play RL, with the complete training pipeline included, to reach near-SOTA 0-ply strength in DMP and cubeful money games, and the first open-source implementation to learn cube action directly through self-play RL. The approach follows the one described, but not evaluated for money games, by [Andrew Lin](https://ieeexplore.ieee.org/document/9382451/). ([BGBlitz](https://bgblitz.com/) is a closed-source backgammon AI trained with pure RL; see its [technical presentation](https://bgblitz.com/download/blog/Aachen_BGBlitz.pdf).)
+
+> **Apple Silicon Rust fork.** This repository ([HendrikReh/puretd](https://github.com/HendrikReh/puretd)) forks [alexstrehl/puretd](https://github.com/alexstrehl/puretd) to add the embeddable Rust crates under [`rust/`](#rust-analysis-engine-apple-silicon) (`puretd-sys`, `puretd-nn`, `puretd-search`), zero-torch `BGNV` weight export (`tools/export_bgnv_stdlib.py`), and native macOS Accelerate support in `c_engine/bg_nply.c` for desktop study apps such as [NeonDojo](https://github.com/HendrikReh/neondojo). All upstream Python training scripts, C APIs, models, and paper reproductions remain intact.
+
+[Models & Results](#current-models-and-results) · [Rust Analysis Engine](#rust-analysis-engine-apple-silicon) · [How It Works](#how-it-works) · [Quick Start](#quick-start) · [File Overview](#file-overview) · [Key Findings](#key-findings) · [Attribution](#attribution) · [License](#license)
 
 ## Current Models and Results
 
@@ -24,60 +31,105 @@ To our knowledge this is the first open-source backgammon AI trained entirely th
 | 4L cubeless prob5 | cubeless-money | prob5 | [512,512,256,256] | 562k | **+48.5 mEq/game** [+48.1, +48.8] | — | `88b03c1c` | `best_models/cubeless_prob5_512_512_256_256.pt` |
 | Wide 5L cubeless prob5 | cubeless-money | prob5 | [768,768,256,256,256] | 1,072k | **+55.6 mEq/game** [+55.1, +56.1] | — | `b8d4306c` | `best_models/experimental/cubeless_prob5_768_768_256_256_256.pt` |
 
-*"vs gnubg 0-ply": 200k games (100k paired-dice pairs) per row (4L cubeful and 4L prob5: 400k games), scored with the luck-adjusted estimator ([variance.py](experiments/head_to_head/variance.py), beta 1, luck reference the former 4L net of the same family, `6afda0f8` or `ac95a983`), 95% CIs over pairs. Cubeful rows are capped at ±128 (no game exceeded the cap) and use Jacoby. All rows play the real gnubg 1.08.003 binary over its external-player socket. XG++ PR is the eXtreme Gammon (XG++) Performance Rating, lower is better, measured at 0-ply on 1000 self-play games with bootstrap 95% CIs. Pooled outputs: [results/gnubg_vr_20261105/](experiments/head_to_head/results/gnubg_vr_20261105/).*
+*"vs gnubg 0-ply": 200k games (100k paired-dice pairs) per row (4L cubeful and 4L prob5: 400k games), scored with the luck-adjusted estimator ([variance.py](experiments/head_to_head/variance.py), beta 1, luck reference the former 4L net of the same family, `6afda0f8` or `ac95a983`), 95% CIs over pairs. Cubeful rows are capped at ±128 (no game exceeded the cap) and use Jacoby. All rows play the real gnubg 1.08.003 binary over its external-player socket. XG++ PR is the eXtreme Gammon (XG++) Performance Rating, lower is better, measured at 0-ply on 1,000 self-play games with bootstrap 95% CIs. Pooled outputs: [results/gnubg_vr_20261105/](experiments/head_to_head/results/gnubg_vr_20261105/).*
+
+`best_models/experimental/` holds larger cubeful and `prob5` checkpoints that evaluate stronger at higher compute cost.
+
+## Rust Analysis Engine (Apple Silicon)
+
+The [`rust/`](rust/Cargo.toml) workspace provides an embeddable, deterministic Rust analysis engine tuned for Apple Silicon (tested on Mac mini M4 Pro, 10 P-cores). Ply numbering in PureTD follows gnubg: **0-ply** is the direct neural-network evaluation and **2-ply** searches two dice rolls ahead.
+
+### Workspace Crates
+
+| Crate | Responsibility |
+|-------|----------------|
+| [`rust/puretd-sys`](rust/puretd-sys/Cargo.toml) | Zero-alloc C FFI bindings to `c_engine/bg_engine.c`, board encoders, Janowski money-cube math, mmapped bearoff tables, and an opt-in `oracle` feature linking `libpuretd` for parity tests |
+| [`rust/puretd-nn`](rust/puretd-nn/Cargo.toml) | Format-2 `"BGNV"` weight loader, 0-ULP batch-invariant sparse k-list NEON forward pass with cube-only layer-0 sharing (`cols 196..199`), reusable `EvalScratch`, and `prob5` post-processing |
+| [`rust/puretd-search`](rust/puretd-search/Cargo.toml) | Pure-Rust 0- to 2-ply expectimax (`W`/`V` recursion, `expand21` cross-roll dedup, GNUbg-style `MoveFilter`), zero-alloc mmap bearoff store (`examples/build_bearoff.rs`), 32 MiB L2/SLC transposition cache, macOS P-core `rayon` pool + `CancelToken`, and full **match play** (`prob5` + built-in 25×25 Kazaross-XG2 MET + recursive match Janowski) |
+
+### Highlights & M4 Pro Performance
+
+- **All money & DMP modes:** `PROB` (DMP), `EQUITY` (cubeless money), `CUBEFUL` (cubeful money), `PROB5`, and `PROB5JAN` (money Janowski), verified against the C `ref` oracle (0/1-ply) and native `libbg_nply.so` (2-ply, max diff ≤ `1.73e-7`).
+- **First-class match play:** Single-forward multi-cube-value match `W`/`V` recursion using `prob5` + Kazaross-XG2 MET (pre- and post-Crawford, arbitrary scores up to 25-away) and match-safe bearoff routing (`ts_win_prob` / `exact_probs5`).
+- **Deterministic across cache & threads:** Fixed `0..21` `f64` roll accumulation and row-exact sparse NEON give 0-ULP cache and 10-thread invariance.
+
+| Workload (M4 Pro, 10 P-cores) | Result |
+|-------------------------------|--------|
+| `puretd-nn` `expand21` sparse NEON forward (4L cubeful) | `2.78 µs/row` (1 P-core) · `3.34M rows/s` (10 P-cores, `9.26×`) |
+| `puretd-search` `analysis-2ply` moves (cubeless / prob5 / Janowski) | `35.5 – 46.1 ms` |
+| `puretd-search` `analysis-2ply` moves (cubeful money) | `94.4 ms` |
+| `puretd-search` `analysis-2ply` cube (money Janowski / cubeful) | `10.8 ms` / `25.0 ms` |
+| `puretd-search` `analysis-2ply` match play (moves / cube) | `53.3 ms` / `9.5 ms` |
+
+### Build, Export & Run the Rust Engine
+
+```bash
+# 1. Export the 7 top-level checkpoints to BGNV v2 binaries in local-exports/ (no PyTorch or NumPy required)
+python3 tools/export_bgnv_stdlib.py
+
+# 2. Build the BGBO v1 one-sided (15-checker) and two-sided (8-checker) bearoff tables (~1.5 s on M4 Pro)
+cargo run --release --manifest-path rust/Cargo.toml -p puretd-search --example build_bearoff
+
+# 3. Run the Rust workspace test suite (including oracle & match-play parity tests)
+cargo test --release --manifest-path rust/Cargo.toml
+
+# 4. Run the Apple Silicon forward-pass and 2-ply expectimax benchmarks
+cargo run --release --manifest-path rust/Cargo.toml -p puretd-nn --example bench_forward
+cargo run --release --manifest-path rust/Cargo.toml -p puretd-search --example bench_2ply
+```
+
+Architecture details, parity gates, and the roadmap for Phase 5 (truncated cubeful VR rollouts) and gated 3-ply expectimax are documented in [experiments/rust_nply/PLAN.md](experiments/rust_nply/PLAN.md).
 
 ## How It Works
 
 ### Training Pipeline
 
-1. **Batch TD(0) self-play**: play N (typically 1000) games with the current network, collecting (position, target) pairs.
-2. **Compute targets**: a sampled Bellman backup (`target = 1 - V(next_state)`, one dice roll) or an exact Bellman backup (`target = E_dice[max_move(1 - V(next))]`, averaged over all 21 dice).
-3. **Train**: one epoch of minibatch SGD (Adam) on the collected data.
+1. **Batch TD(0) self-play:** Play N (typically 1,000) games with the current network, collecting `(position, target)` pairs.
+2. **Compute targets:** Use a sampled Bellman backup (`target = 1 - V(next_state)`, one dice roll) or an exact Bellman backup (`target = E_dice[max_move(1 - V(next))]`, averaged over all 21 dice).
+3. **Train:** Run one epoch of minibatch SGD (Adam) on the collected batch.
 4. **Repeat** with the updated weights.
 
 ### Sampled vs Exact Bellman Backups
 
-Standard TD(0) uses a **sampled Bellman backup**; the target depends on a single dice roll:
-```
-target = 1 - V(next_state)          # high variance: one dice roll
+Standard TD(0) uses a **sampled Bellman backup** whose target depends on a single dice roll:
+
+```text
+target = 1 - V(next_state)              # high variance: one dice roll
 ```
 
-The 1-ply method computes the **exact Bellman backup**, averaging over all 21 dice outcomes:
-```
+The 1-ply method computes the **exact Bellman backup**, averaging over all 21 unordered dice outcomes:
+
+```text
 target = E_dice[max_move(1 - V(next))]  # lower variance: all 21 dice
 ```
 
-This removes the dice variance from the training signal. Terminal states take their exact value (0/1) instead of the network estimate.
+This removes dice variance from the training signal; terminal states take their exact value (0 or 1) instead of the network estimate. The 1-ply value iteration was inspired by and validated against the "1-ply amplified equity estimate" of [jacobhilton/backgammon](https://github.com/jacobhilton/backgammon). Sampled backups (0-ply) are ~5× faster and build a strong base model; exact backups (1-ply) refine it further when initialized from 0-ply weights.
 
-The 1-ply value iteration was inspired by and validated against the "1-ply amplified equity estimate" of [jacobhilton/backgammon](https://github.com/jacobhilton/backgammon). In target quality and cost it sits between TD-Gammon (sampled backups) and AlphaZero (deep search).
+### Cubeful and Cubeless Money Models
 
-Sampled backups (0-ply) are ~5x faster and build a strong base model. Exact backups (1-ply) are slower; initialised from 0-ply-trained weights they usually improve it.
+Money-game models output equity (+1 for winning one point, −1 for losing one; undoubled gammons and backgammons are ±2 and ±3).
 
-### Cubeful and cubeless money models
-
-Money-game models output equity (+1 for winning one point, -1 for losing one). Undoubled gammons and backgammons are worth +2/+3.
-
-Cubeful play adds 4 binary inputs: cube_centered, cube_own and cube_opponent_own form a one-hot of cube ownership; is_cube_action is 1 for a cube decision and 0 for a checker decision. Cube decisions are ordinary state-action-next_state transitions trained with bootstrapped targets.
-
-The network predicts the expected equity for the current cube ownership and board, with the cube value normalised to 1; the equity of a position is the model output times the cube value. Andrew Lin (above) describes a similar normalisation, with published results only on small match-play networks that neither treat cube decisions as state-action transitions nor use an is_cube_action input.
+Cubeful play adds 4 binary inputs: `cube_centered`, `cube_own`, and `cube_opponent_own` form a one-hot cube-ownership encoding, and `is_cube_action` is `1` for a cube decision and `0` for a checker decision. Cube decisions are ordinary state-action-next_state transitions trained with bootstrapped targets. The network predicts expected equity normalized to cube value `1` (true equity is output × cube value).
 
 ## Quick Start
 
+The commands below cover Python training, evaluation, and C API usage. For the Apple Silicon Rust analysis engine, see [Rust Analysis Engine (Apple Silicon)](#rust-analysis-engine-apple-silicon) above.
+
 ### Requirements
 
-- Python 3.10–3.13 (gnubg-nn has no wheels for newer interpreters)
-- PyTorch + NumPy (+ gnubg-nn for evaluation vs GNU Backgammon), pinned in `requirements.txt`
-- GCC (optional): builds the C engine (~20x faster training) and the C API (`c_api/`) that training and `play_models.py` use by default, on demand at first use. Without it they run the Python path after a NOTE; `--python-api` selects that path.
+- Python 3.10–3.13 (`gnubg-nn` has no wheels for newer interpreters)
+- PyTorch + NumPy (+ `gnubg-nn` for evaluation vs GNU Backgammon), pinned in [`requirements.txt`](requirements.txt)
+- C compiler (optional): builds the C engine (~20× faster training) and C API (`c_api/`) on demand at first use; without it, scripts fall back to the Python path (`--python-api`)
 - GNU Backgammon 1.08.003 for the `gnubg-ext` opponent: install per [`experiments/head_to_head/README.md`](experiments/head_to_head/README.md)
 
 ```bash
 # one-time setup; every `python` below is this venv's interpreter
-python3 -m venv .venv        # python3 must be 3.10-3.13
+python3 -m venv .venv        # python3 must be 3.10–3.13
 . .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-### Play the cubeful model against gnubg
+### Play the Cubeful Model Against gnubg
 
 ```bash
 python play_models.py --model1 best_models/cubeful_money_512_512_256_256.pt \
@@ -86,13 +138,11 @@ python play_models.py --model1 best_models/cubeful_money_512_512_256_256.pt \
 
 ### DMP Training
 
-The DMP model is a shared parent of every model. Recipes for training 4L models from scratch are in [`experiments/retraining/README.md`](experiments/retraining/README.md).
-
-Training supports multiprocessing via `--workers` and GPU via `--device cuda`.
+The DMP model is the shared parent of every model. Full recipes for training 4L models from scratch are in [`experiments/retraining/README.md`](experiments/retraining/README.md). Training supports multiprocessing via `--workers` and GPU via `--device cuda`.
 
 ### Cubeless Money Training
 
-Train a cubeless money model from a DMP model. `--warm-start-equity` converts the DMP model's probability output to an equity output (re-initialising the output layer) and keeps the hidden-layer weights:
+Warm-start a cubeless money model from a DMP model. `--warm-start-equity` replaces the probability head with an equity head while keeping the hidden-layer weights:
 
 ```bash
 mkdir -p models
@@ -105,11 +155,11 @@ python train_batch.py --game-mode cubeless-money \
   --device cuda --save models/cubeless_money_512_512_256.pt
 ```
 
-The DMP warm start accelerates cubeless money training considerably. Training from scratch works but can stall on apparent plateaus.
+The DMP warm start accelerates cubeless money training considerably; training from scratch works but can stall on plateaus.
 
-### 5-output probability model (prob5)
+### 5-Output Probability Model (prob5)
 
-Cubeless money can also be trained with a **5-output probability head**: `P(win)`, `P(win gammon)`, `P(win backgammon)`, `P(lose gammon)`, `P(lose backgammon)`. Equity is `2·P(win) + P(wg) + P(wbg) − P(lg) − P(lbg) − 1`. `ProbNetwork` (`model.py`) is the network, `ProbAgent` (`prob_agent.py`) the play-time wrapper. `play_models.py` detects prob5 checkpoints by the saved `model_type` and plays them through the C API's prob5 kind (`ProbAgent` with `--python-api`).
+Cubeless money can also be trained with a **5-output probability head**: `P(win)`, `P(win gammon)`, `P(win backgammon)`, `P(lose gammon)`, `P(lose backgammon)`. Equity is `2·P(win) + P(wg) + P(wbg) − P(lg) − P(lbg) − 1`. `ProbNetwork` (`model.py`) is the network and `ProbAgent` (`prob_agent.py`) is the play-time wrapper. `play_models.py` auto-detects `prob5` checkpoints and plays them through the C API's `prob5` kind (`ProbAgent` with `--python-api`).
 
 ```bash
 # Train a prob5 model (TD(0) self-play; cubeless money), then 1-ply refinement
@@ -126,11 +176,11 @@ python play_models.py --model1 best_models/cubeless_prob5_512_512_256_256.pt \
   --gnubg-nn --game-mode cubeless-money --games 1000
 ```
 
-Prob5 is cubeless-money only (no cube policy).
+`prob5` checkpoints are cubeless-money nets (no learned cube head); combine them with Janowski and a match equity table for money/match cube decisions (as in `janowski_agent.py` and `rust/puretd-search`).
 
 ### Cubeful Money Training
 
-Train a cubeful money model from a cubeless money model. `--warm-start-cubeful` extends the 196-input model to 200 inputs (the 3-way cube-ownership one-hot plus `is_cube_action`):
+Warm-start a cubeful money model from a cubeless money model. `--warm-start-cubeful` extends the 196-input model to 200 inputs (3-way cube ownership one-hot + `is_cube_action`):
 
 ```bash
 mkdir -p models
@@ -151,13 +201,13 @@ python train_batch.py --game-mode cubeful-money \
   --save models/cubeful_512_512_256_1ply.pt
 ```
 
-The full pipeline is **DMP → cubeless money → cubeful money → 1-ply**. Each stage warm-starts from the previous one, so learned checker play carries over. Leg sizes, LR schedules and the closing 1-ply anneal are in [`experiments/retraining/README.md`](experiments/retraining/README.md).
+The full pipeline is **DMP → cubeless money → cubeful money → 1-ply**. Leg sizes, LR schedules, and the closing 1-ply anneal are in [`experiments/retraining/README.md`](experiments/retraining/README.md).
 
 ### Evaluate
 
 Cubeful evaluation plays the real GNU Backgammon 1.08 binary over its external-player socket (`--model2 gnubg-ext`, `third_party_opponents/gnubg/gnubg_external.py`): gnubg picks its own checker plays and makes its native money-cube decisions (Jacoby).
 
-Checkpoint sides play through the C API (simd backend), matching the Python agents' decisions up to float near-ties. 2-ply sides and `--bf16` prob5 sides play on the Python path after a NOTE; `--python-api` selects it, `--c-api` makes the fallback an error.
+Checkpoint sides play through the C API (`simd` backend by default), matching Python agent decisions up to float near-ties. 2-ply sides and `--bf16` prob5 sides fall back to Python with a NOTE (`--python-api` forces Python; `--c-api` turns fallback into an error).
 
 ```bash
 # 1. Best 4L cubeful model vs gnubg (real 1.08 binary, cubeful money, mEq/game)
@@ -173,7 +223,7 @@ python play_models.py \
     --game-mode cubeful-money --jacoby \
     --games 100 --save-games cubeful_selfplay_games
 
-# 3. Same as above but with 1-ply checker and cube play (stronger; ~200x slower per game: 2.2 s vs 11 ms)
+# 3. Same as above with 1-ply checker and cube play (stronger; ~200× slower per game: 2.2 s vs 11 ms)
 python play_models.py \
     --model1 best_models/cubeful_money_512_512_256_256.pt \
     --model2 best_models/cubeful_money_512_512_256_256.pt \
@@ -192,79 +242,81 @@ python play_models.py \
     --gnubg-nn --games 10000 --workers 32
 ```
 
-`--paired-dice` plays each dice sequence twice with the sides swapped; CIs are bootstrapped over pairs. `--games` must be even.
+`--paired-dice` plays each dice sequence twice with sides swapped; CIs are bootstrapped over pairs (`--games` must be even).
 
-### Inspect a model
+### Inspect a Model
 
 ```bash
 python tools/describe_model.py best_models/dmp_512_512_256_256.pt
 ```
 
-Prints architecture, parameter count, encoder and output mode of a saved `.pt` checkpoint.
+Prints architecture, parameter count, encoder, and output mode of a saved `.pt` checkpoint.
 
 ### Tests
 
 ```bash
-pytest           # default tier, ~8 min on 4 threads; no CUDA needed
-pytest --slow    # everything (or BG_TESTS_SLOW=1): training runs, all C-API backends, full sizes
+pytest                                              # Python default tier (~8 min on 4 threads; no CUDA needed)
+pytest --slow                                       # full Python suite (or BG_TESTS_SLOW=1)
+cargo test --release --manifest-path rust/Cargo.toml  # Apple Silicon Rust engine & parity tests
 ```
 
 ## File Overview
 
-| File | Description |
+| Path | Description |
 |------|-------------|
+| `rust/puretd-search/` | Pure-Rust 0–2 ply expectimax engine, mmap bearoff store, 32 MiB cache, P-core rayon, and match play (`prob5` + Kazaross-XG2 MET + Janowski) |
+| `rust/puretd-nn/` | Format-2 `BGNV` loader and 0-ULP batch-invariant sparse k-list NEON forward pass |
+| `rust/puretd-sys/` | C FFI bindings to `bg_engine.c`, encoders, bearoff/Janowski math, and opt-in `oracle` parity bindings |
+| `tools/export_bgnv_stdlib.py` | Pure-stdlib (zero-torch, zero-numpy) `.pt` → `BGNV` v2 binary exporter |
+| `experiments/rust_nply/PLAN.md` | Architecture specification, parity gates, and roadmap for the Apple Silicon Rust analysis engine |
 | `backgammon_engine.py` | Board representation and move generation (Python) |
 | `encoding.py` | Perspective encoding (196 features) |
-| `model.py` | PyTorch network: configurable hidden layers, sigmoid/linear scalar output or a 5-output prob5 head |
-| `train_batch.py` | **Main training script**: batch TD(0) with optional 1-ply value iteration |
+| `model.py` | PyTorch network: configurable hidden layers, sigmoid/linear scalar output, or 5-output `prob5` head |
+| `train_batch.py` | **Main training script:** batch TD(0) with optional 1-ply value iteration |
 | `train_online.py` | Online TD(0) training (simpler, slower) |
-| `train_prob5.py` | Train a 5-output prob5 model (cubeless money, TD(0)) |
+| `train_prob5.py` | Train a 5-output `prob5` model (cubeless money, TD(0) and 1-ply) |
 | `trainer.py` | Trainer class: optimizer, round-based and online training loops |
 | `modes.py` | Game modes (DMP, Money) with terminal handling |
 | `td_agent.py` | Agent wrapper for trained models |
-| `prob_agent.py` | Play-time wrapper for prob5 models |
-| `agents.py` | Agent interface, RandomAgent |
+| `prob_agent.py` | Play-time wrapper for `prob5` models |
+| `agents.py` | Agent interface and `RandomAgent` |
 | `play_models.py` | Head-to-head evaluation with parallel workers |
-| `third_party_opponents/` | Opponent adapters: gnubg (game recording, .mat export, binary preflight), HedgeHog, Open Sage; see `third_party_opponents/README.md` |
-| `tools/describe_model.py` | Print architecture and training info of a saved model |
-| `tools/collect_positions.py` | Self-play position banks (npz) for distillation, via the trainers' episode collectors |
-| `tools/distill.py` | Distil a student net from a teacher's 0-ply labels on those banks (any net type) |
-| `tools/gpu_eval_server_validity.py` | Checks for the prob5 GPU eval server: 1-ply CPU vs GPU targets, silent-corruption paths, dead-server and SIGTERM liveness (needs CUDA) |
-| `c_engine/` | C move generation (~20x faster) |
-| `c_inference/` | C loader and forward pass for exported weights (`nn_eval.c/h`, prob5 included); used by `c_api/` and `c_engine/bg_nply.c` |
-| `c_api/` | PureTD C API (libpuretd): 0/1-ply checker play, money cube, self-play, Python binding; see `c_api/README.md` |
-| `experiments/benchmarks/` | Single-core per-decision compute benchmarks (PureTD vs official gnubg binary vs Open Sage); see `experiments/benchmarks/README.md` |
-| `experiments/gpu_1ply_bench/` | GPU 1-ply training collector: topology/VRAM benchmark, NVIDIA setup; see `experiments/gpu_1ply_bench/README.md` |
+| `third_party_opponents/` | Opponent adapters: gnubg (game recording, `.mat` export, binary preflight), HedgeHog, Open Sage; see [`third_party_opponents/README.md`](third_party_opponents/README.md) |
+| `tools/describe_model.py` | Print architecture and training info of a saved `.pt` model |
+| `tools/collect_positions.py` | Self-play position banks (`.npz`) for distillation via the trainers' episode collectors |
+| `tools/distill.py` | Distil a student net from a teacher's 0-ply labels on collected position banks |
+| `tools/gpu_eval_server_validity.py` | Validity checks for the `prob5` GPU eval server (requires CUDA) |
+| `c_engine/` | C move generation (~20× faster) and `bg_nply.c` 2-ply value reference (with macOS Accelerate support) |
+| `c_inference/` | C loader and forward pass for exported weights (`nn_eval.c/h`, `prob5` included) |
+| `c_api/` | PureTD C API (`libpuretd`): 0/1-ply checker play, money cube, self-play, Python binding; see [`c_api/README.md`](c_api/README.md) |
+| `experiments/benchmarks/` | Single-core per-decision compute benchmarks (PureTD vs official gnubg binary vs Open Sage); see [`experiments/benchmarks/README.md`](experiments/benchmarks/README.md) |
+| `experiments/gpu_1ply_bench/` | GPU 1-ply training collector: topology/VRAM benchmark and NVIDIA setup; see [`experiments/gpu_1ply_bench/README.md`](experiments/gpu_1ply_bench/README.md) |
 | `experiments/retraining/` | Training recipe for the current `best_models/` (chain order, leg sizes, LR schedules) |
 
-Paper tables → code, commands and results: [EXPERIMENTS.md](EXPERIMENTS.md)
+Paper tables → code, commands, and results: [EXPERIMENTS.md](EXPERIMENTS.md).
 
 ## Key Findings
 
-**Exact Bellman backups reduce training noise.** Under sampled backups (0-ply) the loss floor is ~0.004 regardless of network size, the irreducible variance of single-dice-roll targets. Under exact backups (1-ply) it drops to ~0.0001, and the network learns finer positional distinctions.
-
-**Progressive expansion beats training from scratch.** Width and depth expansion (warm-starting larger models from smaller trained ones) is far more efficient than training large models from scratch: an expanded [256,256,128] (149k params) beat a from-scratch [512,256,256] (298k params) at half the size. Both expansions follow [Net2Net](https://arxiv.org/abs/1511.05641) (Chen, Goodfellow & Shlens, 2015) and preserve the network's function at initialisation. Depth expansion appends a square layer only; widen with `--expand`.
-
-**Reusing weights helps across tasks.** Initialising the cubeless money model from DMP weights converges faster with fewer plateaus than training from scratch, despite the different outputs (probability vs equity). Initialising the cubeful money model from a mature cubeless money model helps likewise.
-
-**LR warmup on task transfers.** Warm-starting a new task (DMP → cubeless equity, cubeless → cubeful) puts a freshly initialised head on a trained trunk. `--warmup-cycles 20` ramps the learning rate from 0.1× the scheduled rate to the full rate over the first 20 rounds, on top of any anneal.
-
-**Extra input features do not improve evaluation accuracy.** Extended encodings (pip counts, game-phase gating, gnubg's 25 expert contact features) produced no model stronger than the 196-feature perspective encoding. The bottleneck is training-signal quality, not input features. Expert features may still reduce run time.
+- **Exact Bellman backups reduce training noise.** Under sampled backups (0-ply) the loss floor is ~0.004 regardless of network size — the irreducible variance of single-dice-roll targets. Under exact backups (1-ply) it drops to ~0.0001, letting the network learn finer positional distinctions.
+- **Progressive expansion beats training from scratch.** Width and depth expansion (warm-starting larger models from smaller trained ones via [Net2Net](https://arxiv.org/abs/1511.05641)) is far more efficient than training large models from scratch: an expanded `[256,256,128]` (149k params) beat a from-scratch `[512,256,256]` (298k params) at half the size. Depth expansion appends a square layer only; widen with `--expand`.
+- **Reusing weights helps across tasks.** Initializing cubeless money from DMP weights converges faster with fewer plateaus than training from scratch despite the output change (probability vs equity); initializing cubeful money from a mature cubeless money model helps likewise.
+- **LR warmup on task transfers.** Warm-starting a new task places a fresh head on a trained trunk; `--warmup-cycles 20` ramps the learning rate from `0.1×` to full rate over the first 20 rounds on top of any anneal.
+- **Extra input features do not improve evaluation accuracy.** Extended encodings (pip counts, game-phase gating, gnubg's 25 expert contact features) produced no model stronger than the 196-feature perspective encoding. The bottleneck is training-signal quality, not input features.
 
 ## TODO
 
-- Extend to match play (work in progress on branch `matchplay`)
-- Replace 1-ply targets with deeper lookahead (AlphaZero-style MCTS or Jacob Hilton's "amplified" equity estimator)
-- Evaluate the models inside a full engine with expectimax search
+- Complete Phase 5 of the Rust analysis engine: truncated cubeful VR rollouts for money and match play (and evaluate gated 3-ply expectimax on a contact+cube PR benchmark)
+- Extend direct self-play RL training to match play (work in progress on upstream branch `matchplay`)
+- Replace 1-ply training targets with deeper lookahead (AlphaZero-style MCTS or Jacob Hilton's "amplified" equity estimator)
 
 ## Attribution
 
-Written by Alexander Strehl, with coding assistance from Claude (Anthropic).
+PureTD, its training pipeline, models, and paper were written by **Alexander Strehl** ([alexstrehl/puretd](https://github.com/alexstrehl/puretd)), with coding assistance from Claude (Anthropic). The Apple Silicon Rust analysis engine (`rust/`, `tools/export_bgnv_stdlib.py`, and macOS Accelerate `bg_nply` support) in this fork is maintained by **Hendrik Reh**.
 
 Inspired by and references:
-- **Øystein Schønning-Johansen**: discussions, bugs found in the backgammon engine, and the conceptual bug in the cubeful approach whose fix treats cube actions as state transitions
-- [jacobhilton/backgammon](https://github.com/jacobhilton/backgammon): 1-ply value iteration, OCaml implementation with experience replay
-- [carsten-wenderdel/wildbg](https://github.com/carsten-wenderdel/wildbg): supervised-learning settings, topology and approaches, and extended discussions
+- **Øystein Schønning-Johansen**: discussions, bugs found in the backgammon engine, and the conceptual fix treating cube actions as state transitions
+- [jacobhilton/backgammon](https://github.com/jacobhilton/backgammon): 1-ply value iteration and OCaml implementation with experience replay
+- [carsten-wenderdel/wildbg](https://github.com/carsten-wenderdel/wildbg): supervised-learning settings, topology, and discussions
 - Gerry Tesauro's TD-Gammon and related work
 - GNU Backgammon, in particular as the baseline to compare against
 - The Janowski cube layer (`janowski.py`) implements R. Janowski, "Take-Points in Money Games" (1993), with GNU Backgammon 1.08 as the reference implementation
