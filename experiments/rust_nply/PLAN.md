@@ -1,311 +1,383 @@
-# PureTD: 3- and 4-ply search in Rust (plan)
+# PureTD: Rust Analysis Engine for Apple Silicon (plan)
 
-Approved plan, 4 December 2026, revised the same day after a review against the code (the changes are listed under Review corrections). No code has been written yet. Ply numbering follows gnubg: 0-ply is the static net evaluation.
+Revised plan, 5 December 2026, updated after a two-round technical and adversarial review against the codebase (changes are listed under Review corrections). No code has been written yet. Ply numbering follows gnubg: 0-ply is the static net evaluation.
 
 ## Summary
 
-Build a new Rust crate, `puretd-search`, with one generic n-ply search for analysis on Apple Silicon. It covers 0- to 4-ply for cubeful money nets, prob5 nets and Janowski. The cubeless-money and DMP nets are supported too, because the existing 2-ply references run on them. It is exposed to Python through PyO3/maturin. Move generation stays in the existing portable C code. The net forward pass is new Rust code using NEON and Apple Accelerate, because the existing fast C backends only accelerate x86 (AVX2/AVX-512 or OpenBLAS).
+Build a native Rust analysis engine (`puretd-search` + `puretd-nn`) designed to embed directly as Cargo crates into a **native Rust desktop backgammon study app** on Apple Silicon (Mac mini M4 Pro, 10 P-cores + 4 E-cores, 64 GB RAM).
 
-- **Why Rust and not more C:** today's 2-ply is two levels written out by hand in Python (`td_agent.py:742`, `td_agent.py:1706`). A recursive search with per-level filters, a shared cache and threads is easier to get right in Rust.
-- **Ply numbering stays gnubg's:** 0-ply is the static net eval, and each further ply adds one 21-roll expansion plus a move choice.
-- **Built for analysis:** the defaults favour accuracy on a single position over throughput across many games. Root and level-1 filters are wider, and results report the equity of every candidate (plus win, gammon and backgammon probabilities for prob5).
-- **The main cost driver:** with k = 1 at the deepest levels, one evaluation needs about 420 net forwards at 1-ply, 9.2k at 2-ply, 194k at 3-ply and 4.1M at 4-ply. Cubeful nets pay this once per live cube context (2 or 3). 4-ply is only practical with filters, a cache and every performance core in use.
-- **Validation anchor:** the Rust engine must reproduce the existing 0/1-ply results (C API, `ProbAgent`, `JanowskiAgent`) and the Python 2-ply exactly, at the same k. Then 3- and 4-ply are checked against exact bearoff values and in paired-dice matches.
-- **Go/no-go after 2-ply:** once fast 2-ply passes its parity gates, a 2-ply vs 1-ply match decides whether the deeper phases go ahead.
+The engine delivers two complementary analysis tiers instead of deep `k = 1` expectimax:
+
+1. **Instant interactive tier (`≤ 0.4 s`): bit-exact 0- to 2-ply expectimax** across cubeful money, cubeless money, DMP, cubeless `prob5`, money `Janowski`, and **match play (`prob5` + MET + Janowski)** including Crawford, post-Crawford, and arbitrary match scores.
+2. **Deep analysis tier (`3–60 s`): anytime truncated cubeful VR rollouts** (0-ply playouts with common random dice, 36×36 opening stratification, optional 6–12 ply 1-ply variance reduction, live `±SE` error bars, and instant cancellation) for both money and match play.
+
+Optional **3-ply expectimax** (threshold-gated inner filters, no `k = 1`, clamped cubeful outputs) is strictly gated on a contact+cube position-PR benchmark. **4-ply expectimax is out of scope**: forcing 4-ply into 60 s via `k = 1` strips move optimization from plies 2–3, cannot be validated in money H2H on one Mac (2–9 machine-years), and is dominated by truncated cubeful VR rollouts on the same compute budget.
+
+- **Primary consumer is Rust, not Python:** `puretd-search` and `puretd-nn` are embedded directly as Cargo dependencies. `puretd-capi` is dropped. `puretd-py` (PyO3/maturin, localized under `rust/puretd-py/`) is a thin parity, benchmark, and Python-tooling harness.
+- **Bit-exact determinism across cache and threads:** `puretd-nn` uses a strictly row-exact **sparse k-list NEON** kernel (sharing layer-0 base across same-board cube columns `196..199` only — never parent-dependent `delta0`, never batch-size kernel switching to `cblas_sgemm`). Roll expectations sum in fixed `0..21` `f64` order, and rollouts seed deterministically per trial index.
+- **Move generation and bearoff stay in C:** `puretd-sys` compiles `bg_engine.c` and the bearoff/Janowski lookup core. The C API oracle (`puretd.c`, `puretd_collect.c`, `backend_ref.c`, `nn_eval.c`) sits behind an opt-in `oracle` Cargo feature used only by tests.
+- **Validation anchor:** 0/1-ply matches the `ref` C API oracle, `ProbAgent`, `JanowskiAgent`, and `BearoffTDAgent` 100% outside near-ties; 2-ply matches `TDAgent` and natively built `bg_nply.c` (including 2-ply `prob5`); match play (`prob5` + MET + Janowski) matches GNUbg's match formulas on a diverse score/Crawford suite; deeper tiers (rollouts and optional 3-ply) are judged on a **1,000–2,000-position XG++/deep-rollout contact+cube PR benchmark**, not unvalidatable multi-year H2H matches.
 
 ## Current state
 
-The codebase searches to 2-ply at most, and only the slow Python `TDAgent` reaches it. Every fast path stops at 1-ply.
+The codebase searches to 2-ply at most (slow Python `TDAgent` and Linux-centric `bg_nply.c`). Every fast path stops at 1-ply, and only money play (Jacoby on/off) and DMP are implemented in `main` (`modes.py:59-64`, `README.md:3`).
 
 | Component | Depths | Where | What carries over to Rust |
 | --- | --- | --- | --- |
-| `TDAgent` (Python) | 0, 1, 2 | `td_agent.py:742` (cubeless), `td_agent.py:1706` (cubeful), cube at `td_agent.py:977` | The 2-ply semantics: top-k filter at level 1, opponent cube decision at level 2, terminal handling |
-| `libpuretd` C API | 0, 1 | `c_api/puretd.c:1157` rejects plies > 1 | Move generation, encoders, 1-ply root filter (`bgc_set_search`), bearoff routing |
-| `bg_nply.c` | 0, 1, 2 (values only) | `bgn_value_2ply_cubeful`, `bgn_value_2ply_generic` | A second C reference for 2-ply values, used for training targets |
-| `ProbAgent` (prob5) | 0, 1 | `prob_agent.py:171` | Cubeless prob5 reduction (5 outputs to equity) |
-| Janowski / bearoff agents | 0, 1 | `play_models.py:329` | Cube layer on top of cubeless probabilities |
-| Bearoff tables and Janowski conversion (C) | 0, 1 | `c_api/puretd_janowski.c` (`bgc_bo_*`, `bgc_jan_equity`) | Linked as they are through `puretd-sys` |
+| `TDAgent` (Python) | 0, 1, 2 | `td_agent.py:742` (cubeless), `td_agent.py:1706` (cubeful), cube at `td_agent.py:977` | 2-ply semantics: non-terminal top-`k` filter, post-cube `W(pos, c, 2)`, terminal handling |
+| `libpuretd` C API | 0, 1 | `c_api/puretd.c:1157` rejects plies > 1 | Move generation, encoders, `expand21` cross-roll dedup (`puretd.c:251-272`), bearoff routing, test oracle |
+| `bg_nply.c` | 0, 1, 2 (values only, `k <= 8`) | `c_engine/bg_nply.c:382` (`bgn_value_2ply_generic`), `:509` (`bgn_value_2ply_cubeful`) | Fast C 2-ply value reference for cubeful, cubeless-money, DMP, **and `prob5`** (`bg_nply.py:75`) |
+| `ProbAgent` (`prob5`) | 0, 1 | `prob_agent.py:171` | Cubeless `prob5` reduction, 5-vector flip, clamps |
+| Janowski / bearoff agents | 0, 1 | `janowski.py`, `janowski_agent.py`, `bearoff_td.py`, `play_models.py:498-536` | Money Janowski formulas, bearoff tiering, tie-breaks |
+| Bearoff tables and Janowski (C) | 0, 1 | `c_api/puretd_janowski.c` (`bgc_bo_*`, `bgc_jan_equity`) | Linked through `puretd-sys` (with zero-alloc Rust wrappers for hot paths) |
 
 Facts that shape the design:
 
-- **The net sees the cube.** Cubeful nets take 200 inputs: 196 board inputs plus 4 cube features (centered, mine, theirs, is_cube_action). Each cube state therefore needs its own forward, but they share the board encoding.
-- **The cubeful net folds the leaf player's cube decision.** The fourth cube input is set when the player on roll at the leaf may double (`td_agent.py:1613`). Explicit cube decisions are only needed above the leaves.
-- **Most of a forward is past layer 0.** The 4-layer cubeful net costs about 561k multiply-adds per row, and layer 0 (200 × 512) is under a fifth of that. Rows that share a board but differ in their cube inputs share only layer 0.
-- **Only the cubeless 2-ply has a cache.** The Python transposition table caches 1-ply values by board key (`td_agent.py:243`, capped at 2M entries and cleared all at once when full). The cubeful 2-ply has no cache.
-- **The opponent's cube is handled by hand.** At level 2 the cubeful 2-ply weighs the opponent's double as max(no double, min(2 × after-take, 1)), using 1-ply values (`td_agent.py:1786`).
-- **The 2-ply references run on cubeless-money and DMP nets.** `TDAgent` takes those nets, and DMP values flip as 1 − p (`td_agent.py:297`). prob5 has no 2-ply today: `ProbAgent` accepts plies 0 and 1 only.
-- **`best_models/` holds only `.pt` checkpoints.** The BGNN `.bin` files Rust reads have to be exported first.
-- **What builds on the Mac today:** the C API with the `ref` backend builds as it is (`bash c_api/build.sh ref`, checked 4 December 2026). The `simd` backend does not compile there (x86 intrinsics), so `ref` is the only C backend on the Mac. `bg_nply.c` does not build either, because `build_nply.sh` needs an OpenBLAS found through `ldconfig`.
-- **Measured speed today**, per decision on one Zen 3 core with the simd backend: 0-ply checker play 0.12 ms, 1-ply checker play 39 ms, 1-ply cube 2.4 ms (`c_api/README.md`). That works out to roughly 4.6 µs per evaluated position at 1-ply.
+- **The cubeful net sees the cube.** Cubeful money nets take 200 inputs: 196 board features plus 4 cube features (`centered`, `mine`, `theirs`, `is_cube_action`). Layer 0 (`200 × 512`) is 18.2% of the 561,408 dense MACs (`13.0%` sparse); later layers run per live cube context.
+- **Sparsity is essential on Apple Silicon.** One M4 P-core's 4×128-bit NEON FMA pipes (~72 GMAC/s peak) have a **7.8 µs/pos dense theoretical floor** for 561k MACs. Zen 3 `simd` reaches **~2.0–2.5 µs/row** bare forward (`experiments/benchmarks/results/zen3_5950x_20261014/aggregate.txt:91,95`; `experiments/c_collect/results/baseline.md:82-85`) only via **sparse k-list zero-skipping** (`c_api/backend_simd.c:12-17`: 14% input / 17–28% ReLU density). Dense NEON cannot hit that speed.
+- **`prob5` nets are cubeless and compose directly with match play.** One `prob5` forward produces `[P(win), P(wg), P(wbg), P(lg), P(lbg)]` regardless of match score or cube value, making `prob5` + MET + Janowski the fastest path to full match-score analysis for the desktop app.
+- **Historical 2-ply gain is already known.** In commit `ed68504`, an older 4L cubeful net (`0-ply PR 1.06` vs today's `0.72` at `README.md:21`) dropped to `PR 0.50` at 1-ply and **`PR 0.22` at 2-ply**. At `PR ~ 0.22`, total remaining error from 2-ply to perfection is only **~6.6–8.8 mEq/game**.
+- **PureTD 0-ply is uniquely strong for rollouts.** PureTD 0-ply beats GNUbg 1-ply by `+36.7 mEq/game` (`README.md:5`), costs only **~763 net forwards per full cubeful game** (`experiments/c_collect/results/p5_profile.md:37-39`), and PureTD's luck-adjusted control variate achieves **89.8×–114.5× variance reduction** (`experiments/head_to_head/results/gnubg_vr_20261105/`).
+- **`best_models/` holds 29 `.pt` checkpoints (7 top-level production + 22 in `experimental/` & `history/`).** All 29 use ReLU activations and `perspective196` / `cubeful_perspective196` encoders, and export cleanly with `export_weights.py` into **format 2 (`BGNV`)** binary files (`export_weights.py:6-24`).
+- **Native macOS build status:** `c_api` `ref` builds cleanly on Apple clang arm64. `bg_nply.c` only needs `openblas_set_num_threads(1)` guarded with `#ifdef __APPLE__` (`BLASSetThreading(BLAS_THREADING_SINGLE_THREADED)` + `-framework Accelerate`, ~5 LOC) or Homebrew OpenBLAS via `BLAS_LIB` to build natively on macOS — Linux fixtures are unnecessary.
 
 ## Architecture
 
-One recursive function evaluates a position at depth d for a small set of cube contexts at once. It is the same function for cubeless and cubeful play and for every depth from 0 to 4.
+The engine exposes a pure-Rust library API (`puretd-search`) backed by `puretd-nn` (sparse row-exact NEON) and `puretd-sys` (C movegen + bearoff data). Both the 0–2 ply expectimax engine and the truncated VR rollout engine share the same `MoveGen`, `Evaluator`, `Bearoff`, `MatchEquityTable`, and `CancelToken` primitives.
 
 ```mermaid
 flowchart TD
-    PY["play_models.py and Python agents"] --> PYO["puretd-py: PyO3 + maturin, GIL released"]
-    CC["C or app consumers (if needed)"] -.-> CAPI["puretd-capi: optional, cbindgen"]
-    PYO --> S["puretd-search (pure Rust)<br/>eval(pos, cubes, d) for 0 to 4 ply, per-level MoveFilter<br/>up to 3 cube contexts per node, shared cache, rayon"]
-    CAPI -.-> S
-    S --> SYS["puretd-sys: cc builds bg_engine.c and the C API core, bindgen bindings"]
-    S --> NN["puretd-nn (Rust): NEON + Accelerate forward"]
-    SYS --> BG["bg_engine.c (C): move generation, encoding"]
-    SYS --> BO["puretd_janowski.c (C): bearoff tables, Janowski conversion"]
-    BIN["BGNN .bin weights<br/>export_weights.py from .pt"] --> NN
+    APP["Native Rust desktop app<br/>(Apple Silicon M4 Pro)"] --> S["puretd-search (pure Rust)<br/>W/V expectimax (0-2 ply, opt. 3-ply)<br/>Truncated cubeful VR rollouts<br/>Match play (prob5 + MET + Janowski)<br/>32 MB L2/SLC cache, rayon, CancelToken"]
+    PY["Python parity & bench harness<br/>(play_models.py, variance.py, pytest)"] --> PYO["puretd-py (dev harness)<br/>PyO3 + maturin, GIL released"]
+    PYO --> S
+    S --> SYS["puretd-sys: cc + bindgen<br/>bg_engine.c, bearoff/Janowski math<br/>(oracle feature: puretd.c, backend_ref.c, nn_eval.c)"]
+    S --> NN["puretd-nn (Rust)<br/>Row-exact sparse k-list NEON<br/>cube-only layer-0 sharing, BGNV v2"]
+    BIN["BGNV v2 .bin weights<br/>export_weights.py from .pt"] --> NN
+    MET["MatchEquityTable<br/>(Kazaross-XG2 default + pluggable)"] --> S
 ```
 
-Python calls into Rust through PyO3. The search makes no direct C calls. It goes through traits: `puretd-sys` implements move generation, bearoff lookups and the Janowski conversion with the existing C code, and `puretd-nn` implements the forward pass in Rust for Apple Silicon.
+### Expectimax recursion: explicit `W` (post-cube) and `V` (pre-cube)
 
-### The recursion
+To keep cube decisions, 0-ply leaves, and 2-ply references mathematically clean, the recursion splits into two explicit functions (matching `bearoff.py:271-312`):
+
+- **`eval_post_cube` (`W(pos, ctxs, d)`):** value *after* any cube decision at `pos` has already been made (the mover rolls immediately).
+- **`eval_pre_cube` (`V(pos, ctxs, d)`):** value *before* the mover's cube decision at `pos` (includes the mover's double/no-double option when legal).
 
 ```text
-eval(pos, cubes[1..=3], d) -> value per cube context, mover's view
-  d == 0: leaf evaluator, one row per cube context
-  d >= 1: for each of the 21 rolls (weight 1/36 or 2/36):
-      moves = movegen(pos, roll)                  forced pass: child = pos with turn switched
-      score every move at 0-ply, all cube contexts in one batch
-      d == 1: v[c] = best 0-ply score             no second forward
-      d >= 2: keep[c] = filter[d].apply(scores[c])    top-k within threshold, terminals always kept
-              each kept child, for the contexts that kept it:
-                  flip(eval(child, flip(cubes), d - 1))
-              v[c] = best over terminals and keep[c]
-      sum[c] += weight * v[c]
-  then apply the mover's cube decision to the sums, per context (below)
+V(pos, req_ctxs, d) -> value per context in req_ctxs, mover's view
+  if d == 0:
+      return leaf_pre_cube(pos, req_ctxs)         # cubeful MLP: is_cube_action = can_offer;
+                                                  # Janowski: folded (money or match);
+                                                  # bearoff TIER_TS/HAZ: with_own_fold = true
+  # Context closure: any context where mover can double needs its doubled-after-take context
+  w_ctxs = req_ctxs ∪ { after_take(c) for c in req_ctxs if can_offer(c) }
+  w = W(pos, w_ctxs, d)
+  for c in req_ctxs:
+      if can_offer(c) and cube_levels != None:
+          V[c] = fold_cube(w[c], w[after_take(c)], drop_value(c), c)
+      else:
+          V[c] = w[c]
+  return V
+
+W(pos, ctxs, d) -> value per context in ctxs, mover's view
+  if d == 0:
+      return leaf_post_cube(pos, ctxs)            # cubeful MLP: is_cube_action = false;
+                                                  # Janowski: unfolded (money or match);
+                                                  # bearoff TIER_TS/HAZ: with_own_fold = false
+  if bearoff_short_circuit(pos, ctxs):            # TIER_TS / TIER_HAZ only (money); TIER_TS only (match)
+      return bearoff_post_cube(pos, ctxs)         # NEVER before terminal checks; NEVER for gammon-possible bearoff
+  if cache_hit(W, pos, ctxs, d, filter[d..=2], config_hash):
+      return cached
+  # Phase 2 from day one: expand21 + cross-roll board dedup (~9-10% fewer rows)
+  (rolls, unique_boards, forced_pass_weight) = expand21_dedup(pos)
+  # One batched 0-ply forward for all unique non-terminal boards (typically ~380-420 boards)
+  # Cubeful MLP runs one row per live context (sharing layer-0 base across cols 196..199);
+  # cubeless/prob5/Janowski runs ONE row per unique board for all contexts.
+  scores0 = leaf_pre_cube_batch(unique_boards, flip(ctxs))   # flipped to mover's view
+  # Forced-pass rolls are grouped and evaluated ONCE, weighted by forced_pass_weight
+  for roll in 0..21:                              # parallelized at top levels; summed in fixed 0..21 f64 order
+      if forced_pass(roll):
+          v[c] = flip(V(switch_turn(pos), flip(ctxs), d - 1))
+      elif d == 1:
+          v[c] = best over terminals and scores0[roll][c]
+      else: # d >= 2
+          # Filter applies to NON-TERMINAL moves only; terminals never consume a keep slot
+          keep[c] = filter[d].apply(non_terminal_scores0[roll][c])
+          for child in union_kept(keep):          # expand each child once for the subset of ctxs that kept it
+              child_val = flip(V(child, flip(ctxs_that_kept(child)), d - 1))
+          v[c] = best over terminals and { child_val[c] for child in keep[c] }
+      sum[c] += weight[roll] * v[c]               # fixed 0..21 f64 accumulation
+  store_cache(W, pos, ctxs, d, filter[d..=2], config_hash, sum)
+  return sum
 ```
 
-- **Checker decision at n-ply:** score each root candidate as `flip(eval(child, cubes, n))`, after a root filter. This matches today's meaning: 0-ply scores the children statically, and a 1-ply decision expands the opponent's 21 rolls once.
-- **Cube decision at n-ply:** `eval(pos, {no double, after take}, n)` in one call, then the usual offer/take rule.
-- **Flip:** negation for equities, 1 − p for the DMP nets, and swapping the winner's and loser's entries for a prob5 vector.
+Entry points:
+
+- **Checker decision at `n`-ply:** screen legal root plays at 0-ply (`root_filter`), then score each kept child as `flip(V(child, flip(cube_ctx), n))` (terminals scored directly).
+  - *Note on `TDAgent` 2-ply parity:* `value_twoply_checker_cubeful_filtered` (`td_agent.py:1706`), `bgn_value_2ply_cubeful` (`bg_nply.c:509`), and 2-ply `offer_double` (`td_agent.py:977`) all compute exact `W(pos, c, 2)` — no `OpponentOnly` flag is needed. `TDAgent._choose_checker_twoply_cubeful` (`td_agent.py:1694-1697`) has a quirk that accidentally calls `W(child, ..., 2)` instead of `V(child, ..., 2)` (omitting the opponent's immediate cube decision); parity tests compare `W` directly against `value_twoply_checker_cubeful_filtered` / `bgn_value_2ply_cubeful`, while live play and analysis use the correct `V(child, ...)`.
+- **Cube decision at `n`-ply:** compute `(v_nd, v_dt_raw) = W(pos, {c, after_take(c)}, n)` in one call, then apply the money or match cube rule (for money: `v_dt = 2.0 * v_dt_raw`, `v_dp = 1.0`, using `_money_cube_decision` from `td_agent.py:942-959` / `puretd.c:130-136`; for match: `v_dt = v_dt_raw` at cube `2c`, `v_dp = MET(max(0, my_away - c), opp_away)`).
+- **Flips and terminal values (mover's view):**
+  - Equities (cubeful money, cubeless money, money Janowski): `-v`; terminal = `gammons_count ? game_result : 1.0`.
+  - DMP (`PROB`): `1.0 - p`; terminal = `1.0` (opponent `0.0`).
+  - `prob5`: `[1.0 - p[0], p[3], p[4], p[1], p[2]]` (`puretd.c:930-934`); terminal = `[1, gr >= 2, gr >= 3, 0, 0]`; equity reduction uses `puretd.c:146-154`'s summation order `(((2*p0 - p4) + p1) + p2) - p3 - 1`.
+  - Match MWC (`prob5` + MET + Janowski): `1.0 - mwc`; terminal = `MET(max(0, my_away - gr*c), opp_away)` (no Jacoby in match play).
+- **Jacoby cash-vs-fold & cubeful leaf clamping:**
+  - Root cube decisions and 1-ply money checker folds follow `_money_cube_decision` (`puretd.c:130-136`): when `jacoby && centered && v_dt > 1.0`, force a cash (`1.0`), even if an unbounded cubeful MLP outputs `v_nd > 1.0`.
+  - For 2-ply parity against `td_agent.py:1786` / `bg_nply.c:599`, internal `d >= 2` folds use `max(v_nd, min(2 * v_take, 1.0))` in parity mode; for analysis / optional 3-ply on unbounded cubeful MLPs, clamp leaf outputs to legal payoff bounds (`[-3, +3]`, or `[-1, +1]` where `prob5_impossible_mask` rules out gammons/backgammons).
 
 ### Per-level move filter
 
-`MoveFilter { keep: u8, thresh: f32 }` per depth, in the style of gnubg's move filters. It generalises the two filters we already have:
+Replace the ambiguous `{ keep, thresh }` pair with GNUbg-style threshold-gated filtering:
 
-- the root filter: `bgc_set_search.root_thresh`, with 0.08 in the benchmarks;
-- the inner filter: `twoply_k`. Setting `keep = all` gives exact full-width search, which is the validation mode.
+```rust
+struct MoveFilter {
+    min_keep: u8,    // always keep at least this many non-terminal moves (e.g. 1)
+    max_keep: u8,    // hard cap on non-terminal moves (u8::MAX = all)
+    thresh: f32,     // keep moves beyond min_keep only if within thresh of best 0-ply score
+}
+```
 
-The defaults are analysis presets: wide at the top, narrow at the bottom. The values below are starting points to tune in phase 6.
+- **Terminals never consume a `keep` slot:** best terminal per roll is tracked separately and always included in `v[c]`.
+- **Single-survivor behavior:** in `analysis` mode, even 1 surviving candidate is evaluated at the requested depth (never returning a 0-ply score as `select1_root` does in `puretd.c:1117-1120`); in `bgc_set_search` parity mode, `select1_root`'s exact behavior is reproduced (noting `puretd.c:1147` rejects `root_thresh > 0` for `PROB5JAN`).
+- **Forced pass at root:** `analyze_moves` returns an empty move list (no legal plays) and the position's pass equity if requested.
 
-| Preset | Root | Level 1 | Level 2 | Level 3 |
+| Preset | Root (`0-ply` screen) | Level 1 (`d = 2`) | Level 2 (`d = 3`, optional) | Use |
 | --- | --- | --- | --- | --- |
-| `analysis-2ply` | keep 8, within 0.16 | keep 3 | — | — |
-| `analysis-3ply` | keep 8, within 0.16 | keep 3 | keep 1 | — |
-| `analysis-4ply` | keep 5, within 0.12 | keep 2 | keep 1 | keep 1 |
-| `exact` | all | all | all | all |
+| `analysis-1ply` | `min 1, max all, thresh 0.16` | — | — | Instant preview (~2–5 ms) |
+| `analysis-2ply` | `min 2, max 8, thresh 0.16` | `min 1, max 3, thresh 0.08` | — | Default interactive analysis (`≤ 0.4 s`) |
+| `play-2ply` | `min 1, max 5, thresh 0.12` | `min 1, max 2, thresh 0.06` | — | Match play / H2H validation |
+| `analysis-3ply` *(gated)* | `min 2, max 8` *(from 2-ply)* | `min 1, max 3, thresh 0.06` | `min 1, max 2, thresh 0.04` | Only if Phase 5 position-PR gate passes |
+| `exact` | `all` | `all` | `all` | Full-width validation |
 
-2-ply parity runs use the k the Python reference was called with. The go/no-go match after phase 4 adds a narrower play preset for matches.
+No preset uses bare `k = 1` without a threshold: clear rolls automatically expand 1 move while razor-close contact rolls expand 2–3. When iterative deepening runs (`1 → 2` ply, or `2 → 3` ply), deeper root screening re-uses the previous depth's equities rather than 0-ply scores.
 
-### Cubeful handling without a 2^d blow-up
+### Match play (`prob5` + MET + Janowski)
 
-- **Values are per cube unit.** Then the cube's value never needs its own context. Only the owner (centered, mover, opponent) and whether gammons count are left, so at most 3 contexts per node.
-- **How many contexts are live:** 2 when a player owns the cube. With a centered cube it is 2 at the first level and 3 below it.
-- **The contexts share movegen, encoding and layer 0.** Their rows differ only in the 4 cube inputs, so the layer-0 delta in `puretd-nn` covers layer 0. Every later layer runs in full for every row, and those layers are most of the cost. A cubeful net therefore costs about one forward per live context.
-- **Janowski gets its contexts almost free.** Its net is cubeless, so one forward per position serves every context. Extra cost arises only where contexts keep different moves and their subtrees part.
-- **The leaf rule for cubeful nets:** is_cube_action is set when the player on roll at the leaf may double (cube centered or their own), as in `td_agent.py:1613`. An explicit cube decision at a node replaces the net's folded one there, so nothing is counted twice.
-- **Cube decisions happen at the mover's node:** v = max(v_nd, min(2 × v_take, +1)), applied to the roll sums. This is the rule from the current 2-ply and equals `janowski.fold_cube_decision`. It applies wherever the mover may double.
-- **A compatibility flag keeps 2-ply parity:** `cube_levels = OpponentOnly` restricts cube decisions to the levels today's 2-ply uses. `cube_levels = None` turns them all off, for the dead-cube check in phase 5.
-- **Move choice is made per cube context.** Each context keeps its own top-k and takes its best over that set only. A child kept by several contexts is expanded once, for those contexts. A context's value therefore never depends on which other contexts share the tree, which the cache relies on.
-- **Tie-breaks follow the references:** Janowski breaks float32 ties by the better cubeless equity (`_pick` in `janowski_agent.py`). With bearoff tables on a cubeful net, table-valued candidates win ties.
+Match play is a first-class evaluator in `puretd-search`, powered by the existing cubeless `prob5` net plus a pluggable `MatchEquityTable` (defaulting to Kazaross-XG2, matching GNUbg/XG):
 
-### Leaf evaluators
+- **State representation:** `MatchContext { my_away: u8, opp_away: u8, cube_value: u8, cube_owner: CubeOwner, crawford: bool }`.
+- **Live-cube rule:** mover can offer a double iff `!crawford && cube_owner ∈ {CENTERED, MINE} && my_away > cube_value`. Otherwise the cube is dead for the mover (captures Crawford, 1-away leader, and `cube_value >= my_away`, while preserving post-Crawford trailer auto-doubles such as 2-away vs 1-away).
+- **Cube-context count in match play:** unlike money play, `cube_value` does not factor out because `c`, `2c`, `4c` map to different MET entries. At `d <= 2`, at most 4 `(cube_value, cube_owner)` contexts are reachable (and fewer near 1-away/Crawford), and because `prob5` is cubeless, **all of them share one single neural-net forward per position**.
+- **Leaf conversion (0-ply MWC):**
+  - Compute exact dead-cube MWC `E_dead` from the 5 mutually-exclusive outcome probabilities and MET payoffs `M(max(0, a - k*c), b)` / `M(a, max(0, b - k*c))` (handling Crawford and post-Crawford transitions when either side reaches 1-away; no Jacoby in match play).
+  - When cube is dead, return `E_dead`. Otherwise compute Janowski live-cube MWC `E_live` using the match-normalized take point and cash point for cube `c → 2c` (generalized Janowski / GNUbg `EvalCubeful` match formulation) and blend `E_match = (1 - x) * E_dead + x * E_live` (`x = 0.76` default, configurable).
+  - Pre-cube leaf folds `max(V_nd, min(V_dt, V_dp))` where `V_dp = M(max(0, a - c), b)`.
+- **Bearoff routing in match play:** `TIER_TS` (`<= 8` checkers/side, gammon-free) routes to `bgc_bo_ts_win_prob` returning `[P, 0, 0, 0, 0]`, then converts through `MET + Janowski`. Gammon-possible bearoffs expand above `d = 0` and use `bgc_bo_exact_probs5` at `d = 0` leaves. **Match play never routes to money-only `race_equity` / `TIER_HAZ`.**
+- **Validation:** 0-ply and 2-ply match equities, cube decisions, Crawford, post-Crawford (including 2-away vs 1-away free-drop / auto-double), gammon-go/gammon-save scores, and dead-cube cases are cross-checked against GNUbg (using Kazaross-XG2 MET and the same `prob5` probabilities / board suite).
 
-All of them plug into the same recursion. The search itself doesn't change.
+### Truncated cubeful VR rollouts (deep analysis tier)
 
-- **Cubeful net:** per-unit equity for each cube context, with the leaf rule above.
-- **Cubeless money and DMP:** one scalar per position (equity, or P(win) with the 1 − p flip). They exist because the 2-ply references run on these nets.
-- **prob5, cubeless:** the leaf returns the 5 clamped probabilities. The recursion backs up the probability vector of the move it chose, ranked by cubeless equity. Analysis can then show win, gammon and backgammon chances at any depth, not only equity.
-- **Janowski, cubeful:** the leaf turns prob5 probabilities into per-unit cubeful equity for each cube context, using the formula and settings in `janowski_agent.py` (x = 0.76 by default, `cube_fold` and `fold_0ply`). From there the cube contexts, cube decisions and move choice work exactly as they do for cubeful nets.
-- **Bearoff leaves follow today's routing.** Janowski takes exact cubeful values (`race_equity`) for gammon-free positions and exact probabilities through the conversion otherwise. Cubeful nets take `race_equity` as `BearoffTDAgent` does. Cubeless prob5 has no bearoff routing today. In Rust it can take exact probabilities (`bgc_bo_exact_probs5`) as an option, which stays off in parity runs.
+For deep analysis (`3–60 s`) in the desktop app, `puretd-search` provides a first-class rollout engine alongside 0–2 ply expectimax:
 
-### Transposition cache
+- **Playout policy:** PureTD 0-ply checker & cube decisions (stronger than GNUbg 1-ply, ~763 forwards/full game; optional 1-ply playout mode for highest accuracy) with exact bearoff table short-circuiting (`TIER_TS`/`TIER_HAZ` in money play; `TIER_TS` + `exact_probs5` in match play).
+- **Variance reduction (VR):**
+  1. **Common random dice** across all root candidates in each trial (eliminating shared-dice variance in pairwise candidate differences).
+  2. **Quasi-random stratification** of the first 2 rolls (`36 × 36 = 1,296` balanced trials per full stratum, extensible in multiples of 1,296).
+  3. **Optional 1-ply luck control variate** (`V(r) - E_R[V(R)]`) for the first `T_vr` plies (e.g., 6 or 12 plies), reusing the exact variance-reduction math already proven at `89.8×–114.5×` VR in `experiments/head_to_head/variance.py`.
+  4. **Truncation:** configurable full-game playouts or `T`-ply truncation (`T = 12` default) with cubeful leaf evaluation (`W` or `V` at 0-ply / 1-ply).
+- **Bit-exact parallel determinism:** trial `i` derives its dice stream deterministically from `(seed, trial_index = i)` (e.g. SplitMix64/ChaCha8). Workers execute batches of trials independently across **all 14 M4 Pro cores (10P + 4E)** with zero shared transposition cache and zero lock contention, and reduce statistics in fixed `trial_index` order (`f64` Welford/Kahan sum). Results are bit-identical for 1 vs 14 threads.
+- **Anytime streaming & cancellation:** emits a `RolloutProgress` update after every completed batch (e.g., every 36 or 108 trials) with per-candidate mean equity/MWC, `±SE`, pairwise difference `±SE` vs current leader, win/gammon/bg breakdown, and trial count. Checks `CancelToken` (`Arc<AtomicBool>`) between trials for sub-5 ms cancellation.
 
-- **Key:** 64-bit Zobrist hash of (board, turn) plus cube owner, gammons-count flag, depth and the filter settings below that depth.
-- **Value:** equity, in 16-byte entries. Cubeless prob5 stores the five probabilities, in 32-byte entries.
-- **Store:** a fixed-size table shared by all threads, sharded with 2-way buckets, replacing the shallower entry. The analysis default is 1 GB (about 2^26 equity entries, or 2^25 prob5 entries).
-- **Results stay deterministic.** A cached value is an exact function of its key, because each context chooses only among its own kept moves. Threading changes speed, never results.
-- **Bearoff positions** go to the existing exact tables at any depth and are treated as leaves.
+| Rollout Preset | Playout | Truncation / VR | Trials / cand (5 cands) | Est. M4 Pro time (14 cores) | Est. Pairwise Diff SE |
+| --- | --- | --- | ---: | ---: | ---: |
+| `rollout-fast` | 0-ply cubeful | Full game, 36×36 stratified, common dice | 1,296 | **~2–3 s** | ~6–8 mEq |
+| `rollout-std` | 0-ply cubeful | 12-ply + 1-ply VR, stratified, common dice | 1,296 | **~15–20 s** | **~1.5–2.5 mEq** |
+| `rollout-deep` | 0-ply cubeful | Hybrid: 6-ply 1-ply VR + full game, common dice | 2,592 | **~25–35 s** | **~1.2–2.0 mEq** |
 
-### Parallelism
+### Bearoff routing summary
 
-- `rayon` runs root candidates and first-level rolls in parallel.
-- Each thread gets its own scratch space (move buffers, input rows) through `map_init`, so nothing in the inner loop allocates or locks, apart from the cache.
+- **Always check terminals first:** `bgc_bo_exact_probs5` does not guard `off >= 15` (`puretd_janowski.c:493-500`) and returns zeros on terminal boards.
+- **Money cubeful (`BearoffTDAgent`) and money Janowski:** short-circuit `TIER_TS` and `TIER_HAZ` at any `d >= 0` (dispatching `V` vs `W` to `with_own_fold = true / false`, honoring `bearoff_hazard`). Gammon-possible bearoffs (`off == 0`, `TIER_NONE`) **expand** above `d = 0` and use `bgc_bo_exact_probs5` only at `d = 0` leaves.
+- **Cubeless `prob5` (optional, off in parity runs) and Match Janowski:** route `TIER_TS` (`<= 8` checkers/side, automatically gammon-free) to `bgc_bo_ts_win_prob` returning `[P, 0, 0, 0, 0]`; use `bgc_bo_exact_probs5` only outside `TIER_TS` at `d = 0`.
+- **Zero inner-loop allocations:** `bgc_bo_race_equity` (`TIER_HAZ`) currently calls `malloc(34 KB)` + full DP with no cache, and `bgc_bo_race_cube_values` / `fold == 0` calls `malloc(608 KB)` (`puretd_janowski.c:375-386, 511-561`). `puretd-search` either ports the ~100-line `exact_tier` / `race_dp3` / `ts_wnd` directly over the `mmap`'d `bgc_bearoff` tables using per-thread scratch + a small per-thread `(im, io)` hazard cache, or wraps lookups with a dedicated bearoff cache so hot loops allocate **zero bytes**.
 
-On Apple Silicon, the default thread count equals the number of performance cores (10 on the M4 Pro). The search runs with the user-interactive QoS class, so macOS schedules it on the performance cores. Efficiency cores are opt-in.
+### Transposition cache (bit-exact, L2/SLC-sized)
 
-## Integration with Python and C
+`analysis-2ply` visits `< 600` internal `d >= 1` nodes per move (and even optional 3-ply visits `< 12k` internal nodes — `< 1 MB`). Allocating 1 GB wastes 99.5% of RAM and stalls 50–200 ms on first-touch / `memset`.
 
-Use PyO3/maturin for Python. Link the existing C move generator and bearoff code. Write the forward pass in Rust, because the existing fast backends don't accelerate Apple Silicon: `simd` is x86-only and doesn't compile on arm64 (it includes `immintrin.h`), and `cblas` links OpenBLAS `.so` files found the Linux way. The existing `libpuretd` C ABI stays as it is. A Rust C ABI is deferred until a C or app consumer turns up.
+- **Sizing:** **32 MB default** (fits in M4 Pro's L2/SLC), configurable (`0` to disable, `16 MB` for match workers, up to `256 MB` for multi-position session reuse). Persistent across moves in a session via a generation counter (zero `memset` clear stalls).
+- **Concurrency on `aarch64`:** sharded 2-way buckets with **128-byte-aligned** striped spinlocks or per-bucket seqlocks (matching Apple Silicon's 128-byte cache lines; avoids torn reads on 16–48 byte entries and eliminates false sharing across 10 P-cores).
+- **Complete key (for bit-exact transparency):**
+  - 128-bit Zobrist hash (or 64-bit hash + 29-byte packed board verification as in `puretd.c:214`) — eliminates birthday collisions.
+  - `folded: bool` (`W` vs `V`), `depth: u8`, `filter[d..=2]` (filter settings **at and below** `d`), `config_hash` (`cube_levels`, Janowski `x`/`cube_fold`/`fold_0ply`, `board_sanity`, bearoff/hazard, MET id), and cube/match context (`(cube_owner, gammons_count)` for money; `(my_away, opp_away, cube_value, cube_owner, crawford)` for match).
+- **Stored values (no precision loss on hits):** full `f64` equity (24–32 B with metadata), `(f64, f64)` `(val, sec)` for Janowski if `_pick` tie-breaking is enabled at `d >= 2`, and `[f64; 5]` for cubeless `prob5`.
+
+### Parallelism & Apple Silicon scheduling
+
+- **Expectimax (`0–2 ply`, opt. `3-ply`):** flat `rayon` `par_iter` over `(root_cand, roll)` (and `(root_cand, roll, kept_l1)` for cube decisions where `R = 1`, eliminating the 21-roll `7.0×` scaling ceiling on 10 P-cores). Each worker holds pre-allocated depth-indexed scratch (`[DepthScratch; MAX_DEPTH]`, heap-allocated `Play[4096]` buffers — never on thread stacks, never nested `map_init`). Default pool: **10 P-cores** with `QOS_CLASS_USER_INITIATED` (targets P-cores without starving macOS UI during interactive use).
+- **Rollouts:** embarrassingly parallel across **all 14 cores (10P + 4E)** with per-worker scratch, zero shared cache, and fixed `trial_index` reduction.
+- **Native progress & cancellation:** `analyze_moves`, `analyze_cube`, and `rollout` accept a Rust `CancelToken` (`Arc<AtomicBool>`) and a progress callback (`FnMut(ProgressUpdate)` invoked strictly on the orchestrating thread between iterative-deepening passes or rollout batches).
+
+## Crate layout & Apple Silicon NN backend
 
 ### Cargo workspace
 
+Located under `rust/` inside the repo (keeping root `requirements.txt` and existing Python workflows untouched):
+
 | Crate | Role | Depends on |
 | --- | --- | --- |
-| `puretd-sys` | Compiles `c_engine/bg_engine.c` (move generation, encoding), `c_inference/nn_eval.c` and the C API core with the `ref` backend (`c_api/puretd.c`, `puretd_collect.c`, `puretd_janowski.c`, `backend_ref.c`) with the `cc` crate (clang on macOS), plus `bindgen` bindings | existing C sources, unchanged |
-| `puretd-nn` | Rust forward pass: NEON kernels through `std::arch::aarch64`, Accelerate `cblas_sgemm` for large batches, a layer-0 delta like the simd backend's | BGNN `.bin` |
-| `puretd-search` | Pure-Rust search: the `MoveGen` and `Evaluator` traits, recursion, filters, cube contexts, leaf evaluators (cubeful, cubeless money, DMP, prob5, Janowski), cache, rayon | `puretd-sys`, `puretd-nn` |
-| `puretd-py` | PyO3 module `puretd_rs`, built by maturin, with `.pyi` stubs for Pyright | `puretd-search` |
-| `puretd-capi` (deferred) | `bgr_*` C ABI via cbindgen, only if a non-Python consumer appears | `puretd-search` |
+| `puretd-sys` | Compiles `c_engine/bg_engine.c` and bearoff/Janowski data access with `cc` (`-std=c11 -O3 -fvisibility=hidden`, **never** `-ffast-math`, `-DBGC_PROFILE`, or `-DBGC_BF16`), plus `bindgen` bindings. Optional `oracle` feature also compiles `nn_eval.c`, `puretd.c`, `puretd_collect.c`, `puretd_janowski.c`, `backend_ref.c` for in-process `cargo test` parity. | existing C sources |
+| `puretd-nn` | Row-exact **sparse k-list NEON** forward pass (`std::arch::aarch64`, 128-byte aligned weight panels, ARM64 32-register tiling), BGNV v2 loader, cube-only layer-0 sharing (`cols 196..199`), prob5 clamps, `prob5_impossible_mask`, `equity5` (`puretd.c:146-154` order). | BGNV `.bin` |
+| `puretd-search` | Pure-Rust search & rollout library: `MoveGen` & `Evaluator` traits, `W`/`V` recursion, `expand21` dedup, `MoveFilter`, money + match play (`MatchEquityTable` + Janowski), truncated VR rollouts, 32 MB deterministic cache, `rayon`, `CancelToken`. **Primary embeddable crate for the desktop app.** | `puretd-sys`, `puretd-nn` |
+| `puretd-py` *(dev harness)* | Thin PyO3 module `puretd_rs` with localized `rust/puretd-py/pyproject.toml` (built via `maturin develop --release`), `RustAgent(agents.Agent)` adapter for `play_models.py` / `variance.py` / `pytest`. Re-acquires GIL on calling thread for callbacks and calls `py.check_signals()`. | `puretd-search` |
 
-- **What the C API core adds to `puretd-sys`:** the bearoff lookups (`bgc_bearoff_open`, `bgc_bo_*`, reading the flat file `bearoff.export_c_tables` writes), the Janowski conversion (`bgc_jan_equity`), and the `bgc_*` 0/1-ply calls as an in-process oracle, so the parity tests run under `cargo test`.
-- **Forward-pass parity:** `nn_eval.c`'s scalar forward is the reference. The Rust forward must match it within 1e-5 on every net in `best_models/` before any search work relies on it. That way search bugs and forward bugs never mix. The Rust side also ports the prob5 clamps and, for Janowski, the board-sanity zeroing in `nn_eval.c`. Both are checked against `bgc_value_prob5`.
-- **NEON or Accelerate:** both get benchmarked in phase 1. Accelerate's `cblas_sgemm` should win on large batches (a 1-ply expansion has hundreds of rows). Hand-written NEON with the layer-0 delta should win on small ones. The `Evaluator` can choose by batch size.
-- **Keeping the C ABI possible:** search code never touches Python types. Adding `puretd-capi` later is a thin wrapper, so the open question about outside consumers doesn't block anything.
+### Thread-safety & C boundary rules (`puretd-sys`)
 
-### Loading nets
+- **Forbidden C symbol:** never call `get_legal_plays_encoded_21` (`c_engine/bg_engine.c:675`), which uses a non-thread-local `static Play splays[MAX_PLAYS]`. Call `get_legal_plays` (uses `_Thread_local` `movegen_seen`) + `encode_state` with caller-owned scratch buffers.
+- **`!Sync` wrappers:** `NNModel` (`nn_eval.c` mutates `buf_a`/`buf_b` despite `const NNModel *`) and `bgc_engine` (`puretd.c:60-106`) remain strictly `!Sync` (thread-confined, oracle tests only).
+- **Safe shared C state:** `bgc_bearoff` (`mmap PROT_READ`), `prob5_impossible_mask`, `bgc_jan_equity`, `board_*`.
 
-- **Rust reads the same BGNN `.bin` files** that `export_weights.py` writes and `bgc_open` reads. Rust never loads `.pt` files and never needs torch.
-- **Exporting comes first.** `best_models/` holds only `.pt` checkpoints. Phase 1 adds a step that exports each one with `export_weights.py` (this needs torch, once) into a git-ignored directory, and the gates run on those exports.
-- **The engine kind is derived the same way `bgc_open` does it.** The encoder name and output mode give `PROB`, `EQUITY`, `CUBEFUL` or `PROB5`, so a net opens in Rust exactly when it opens in C.
-- **First milestone check:** export and open every net in `best_models/` and compare 0-ply values against `bgc_value`.
+### Sparse row-exact NEON (`puretd-nn`) & bit-exactness
 
-### Python surface
+- **Why sparse k-list NEON (no Accelerate `cblas_sgemm`):**
+  1. `cblas_sgemm` is not row-exact (`bgc_backend_row_exact() == 0`), which breaks bit-exact cache/thread transparency (`3A`).
+  2. M4 Pro's 10 P-cores sit in 2 clusters of 5 sharing only 2 SME/AMX units, causing severe multi-thread contention under 10 rayon workers, whereas per-core NEON scales cleanly across all 10 P-cores (and 4 E-cores for rollouts).
+  3. ReLU hidden layers are 17–28% dense and inputs are ~14% dense (`backend_simd.c:12-17`); sparse k-list zero-skipping cuts MACs 2–5× while keeping accumulation strictly row-exact in fixed `k`-ascending order.
+- **Cube-only layer-0 sharing:** for cubeful nets, compute the `0..196` board contribution once per unique board, then add the 1–3 sparse cube columns (`196..199`) in fixed ascending column order. This is **100% bit-identical** to evaluating each full 200-column row independently (unlike parent-based `delta0`, which is forbidden).
+- **Weight loading:** `puretd-nn` reads format 2 **`BGNV`** files (magic `"BGNV"`, version `2`, 64-byte `encoder_name`, matching `export_weights.py:6-24` and `bgc_open`). Phase 1 provides a one-time export script (using a local torch venv or pure-stdlib PyTorch zip/tensor reader) into a git-ignored `local-exports/` directory.
 
-The agent matches `CAgent`'s interface, so `play_models.py` can use it as another side type. It needs per-side depth flags such as `--depth1` and `--depth2`, because `--plies` already sets gnubg's depth. `variance.py` handles its sides itself and needs the same side type.
+### Rust API surface (primary)
 
-```python
-from puretd_rs import Engine
+```rust
+use puretd_search::{
+    AnalysisPreset, CancelToken, CubeState, Engine, MatchContext,
+    MatchEquityTable, RolloutPreset,
+};
 
-# a BGNN export of best_models/cubeful_money_512_512_256_256.pt
-engine = Engine.open("cubeful_money_512_512_256_256.bin")  # threads = P-cores
-rows = engine.analyze_moves(state, dice=(3, 1), cube=cube, preset="analysis-3ply")
-for r in rows[:5]:
-    print(r.move, r.equity, r.depth)      # prob5: r.probs = (win, gammon, bg, ...)
-cube_eval = engine.analyze_cube(state, cube=cube, plies=4)
+// Direct embedding in the native desktop app (no Python, no C ABI)
+let cf = Engine::open("cubeful_money_512_512_256_256.bin")?;
+let p5 = Engine::open_prob5("cubeless_prob5_512_512_256_256.bin")?
+    .with_bearoff("bg_bearoff_c.bin")?
+    .with_met(MatchEquityTable::kazaross_xg2());
 
-jan = Engine.open_janowski("cubeless_prob5_512_512_256_256.bin")
+let cancel = CancelToken::new();
+
+// 1) Instant 0->2 ply interactive analysis (money or match)
+let moves = p5.analyze_moves(
+    &board,
+    (3, 1),
+    MatchContext::match_score(5, 3, 2, CubeOwner::Mine, false),
+    AnalysisPreset::Analysis2Ply,
+    &cancel,
+    |depth_update| { /* stream 1-ply, then 2-ply to UI */ },
+)?;
+
+// 2) Anytime deep truncated cubeful VR rollout (14 cores, live ±SE)
+let rollout = p5.rollout_moves(
+    &board,
+    (3, 1),
+    MatchContext::match_score(5, 3, 2, CubeOwner::Mine, false),
+    &moves.top_candidates(5),
+    RolloutPreset::Std,
+    &cancel,
+    |batch_update| { /* stream mean, ±SE, diff ±SE, trials to UI */ },
+)?;
 ```
 
-`analyze_moves` and `analyze_cube` take an optional `on_depth` callback, called with the results after each completed depth. That is how a long analysis shows its shallower results first.
+### Python dev harness (`puretd-py`)
 
-Build with uv and maturin as the PEP 517 backend: `uv run maturin develop --release`, with an `aarch64-apple-darwin` wheel as the main target. CI runs `cargo clippy`, `cargo fmt --check`, Ruff and Pyright on the stubs, on a macOS arm64 runner.
+Only what is needed for `pytest` parity, `play_models.py`, and `variance.py`:
+
+- Localized `rust/puretd-py/pyproject.toml` (`maturin develop --release` into the active venv; no repo-wide `uv` migration).
+- Thin `RustAgent(agents.Agent)` implementing `choose_checker_action`, `choose_next_state`, `choose_checker_action_cubeful`, `offer_double -> CubeOffer`, `respond_to_double(hint=...)`, `is_cubeful`, `output_mode`, `close()`, plus `.npz` pooling-identity fields in `play_models.py` and `variance.py`.
+- All Rust pytest files guard with `pytest.importorskip("puretd_rs")` and `@pytest.mark.slow` so Linux x86_64 `pytest -q tests/` keeps passing unchanged.
+- `variance.py` gets a macOS-safe in-process runner (no Linux `/proc`), a `--single-pass` flag (dual-replay restricted to a small sanity check), `workers=10 × threads=1` + 16 MB cache for H2H, `puretd_rs` as the fast luck reference, and permission to use a `CUBEFUL` reference for Janowski matches.
 
 ## Phases and milestones
 
-There are seven phases. Each ends at a gate that can be tested, and no phase starts until the one before it passes its gate. Phases 1 to 3 rebuild what already exists on Apple Silicon. New depth arrives in phase 4. After phase 4, a strength match decides whether phases 5 to 7 go ahead.
+Six focused phases. Each ends at a hard, non-rescalable gate. No phase begins until the previous gate passes.
 
-1. **Scaffold, nets and the forward pass.** Build the Cargo workspace, `puretd-sys` (C movegen and the C API core through `cc`), `puretd-nn` (NEON and Accelerate), the BGNN export step and a maturin wheel for arm64.
-   - Gate: every net in `best_models/`, exported to BGNN, opens with the same kind as `bgc_open`. Rust forwards match `nn_eval.c` within 1e-5. Forwards per second are measured on the M4 Pro, and the cost model under Performance targets is updated with those numbers.
-2. **0/1-ply search, all net types.** Write the recursion at d ≤ 1, the root filter, terminals, forced passes and bearoff leaves, plus the cubeful, cubeless-money, DMP, prob5 and Janowski leaf evaluators.
-   - Gate: checker and cube decisions match the `ref` backend linked into `puretd-sys` (kinds PROB, EQUITY, CUBEFUL, PROB5 and PROB5JAN) 100%, on the same counts as `c_api/README.md`, outside near-ties.
-3. **Generic n-ply, cubeless.** Add per-level filters, the transposition cache and rayon.
-   - Gate: on the cubeless-money and DMP nets, 2-ply values match `TDAgent.value_twoply_checker` and `bgn_value_2ply_generic` within 1e-4 for k = 1, 3 and all. The `bgn_*` values come from fixtures generated on Linux, because `bg_nply.c` doesn't build on the Mac.
-4. **Cubeful n-ply.** Add cube contexts, the cube decision at each node and the `OpponentOnly` compatibility flag.
-   - Gate: with the flag on, cubeful 2-ply matches `value_twoply_checker_cubeful_filtered` and `bgn_value_2ply_cubeful` (fixtures again) within 1e-4. Offer and take at 2-ply match `TDAgent` at `twoply_k > 0`.
-   - Go/no-go match for phases 5 to 7: add the side type for `play_models.py` and `variance.py` and a 2-ply play preset. Then play 2-ply against 1-ply on paired dice, both sides in the Rust engine, with the cubeful, cubeless-money and cubeless prob5 nets. prob5 has no 2-ply reference, so before its match it must pass the symmetry and cache invariants and the two-sided bearoff table check under Validation. A pilot of about 1k pairs per net measures seconds per game and the luck-adjusted standard deviation per pair, and sets the game count for a CI half-width chosen before the run. `variance.py` plays its native sides and its luck reference through the C API and defaults to the `simd` backend, so on the Mac the reference runs on `ref` and the Rust sides plug in the way the gnubg sides do.
-   - Go: 2-ply beats 1-ply by at least the threshold set beforehand (see Open decisions), with a 95% CI above 0. The decision is taken per net type: the cubeful result decides deeper search for cubeful nets, and the prob5 result decides it for prob5 and Janowski. If no net passes, phases 5 to 7 don't start without a new decision, and what ships is fast 0- to 2-ply for the cubeful and cubeless nets, with the analysis API for those depths.
-5. **prob5 and Janowski beyond 1-ply.** There is no 2-ply reference for these nets, so they are checked by consistency. Cubeless prob5 at 2-ply has already played in the go/no-go match; this phase adds its remaining checks and all of Janowski.
-   - Gate: Janowski n-ply in dead-cube mode equals prob5 n-ply equity. Dead-cube mode is x = 0, folds off, `cube_levels = None`, Jacoby off and bearoff routing off, with the same board-sanity setting on both sides (`JanowskiAgent` defaults to on, `ProbAgent` to off). Full-width (`exact`) search reproduces the two-sided bearoff table (see Validation). Every invariant under Validation holds.
-6. **3-ply, 4-ply and the analysis presets.** Turn on depths 3 and 4. Tune the presets and the cache, and batch across rolls.
-   - Gate: the correctness checks under Validation pass and the Apple Silicon targets are met.
-7. **Strength and rollout.** Add the analysis API and play presets for 3- and 4-ply. Run the remaining paired-dice matches: 2-ply vs 1-ply for Janowski, then 3-ply vs 2-ply and 4-ply vs 3-ply for every net type. Document the presets.
-   - Game counts: set as in the go/no-go match, from a pilot of about 1k pairs per pairing.
-   - Gate: n-ply vs (n-1)-ply results for the cubeful, prob5 and Janowski nets are published in `experiments/`, for every pairing that fits the machine-time budget (see Open decisions).
-
-Deferred until needed: the `puretd-capi` C ABI, and porting move generation from C to Rust.
+1. **Phase 1 — Workspace, `puretd-sys`, BGNV export, and sparse row-exact NEON (`puretd-nn`).**
+   - Build `rust/` Cargo workspace (`puretd-sys`, `puretd-nn`, `puretd-search`, `puretd-py`), BGNV v2 export for the 7 top-level production nets in `best_models/` (plus optional sweep over all 29), and sparse k-list NEON with cube-only layer-0 sharing.
+   - Patch `c_engine/bg_nply.c` (~5 LOC `#ifdef __APPLE__` Accelerate threading) so `libbg_nply.so` builds natively on macOS.
+   - **Gate:**
+     - Every top-level net opens with the same kind as `bgc_open`.
+     - Rust forwards match `nn_eval.c` within `max(1e-5, 1e-4 * |ref|)` (and `bgc_value_prob5` via `bgc_open_janowski` for board-sanity + clamps).
+     - **Hard speed gate (no rescaling):** bare sparse NEON forward `≤ 2.5 µs/row` on 1 M4 Pro P-core (batch `n = 400`) **and** `≥ 8.0×` aggregate throughput scaling on 10 P-cores.
+2. **Phase 2 — 0/1-ply search, `expand21` dedup, zero-alloc bearoff, and all money/DMP leaf evaluators.**
+   - Prerequisite: build bearoff tables + `bearoff.export_c_tables()` locally (`bg_bearoff_c.bin`).
+   - Implement `W`/`V` at `d <= 1`, `expand21` 21-roll batching + cross-roll dedup, grouped forced passes, zero-alloc bearoff (`TIER_TS` / `TIER_HAZ` with Rust scratch/cache), `MoveFilter`, and all 5 leaf evaluators (`PROB`, `EQUITY`, `CUBEFUL`, `PROB5`, `PROB5JAN`).
+   - **Gate:** 0-ply values within `1e-5` (`test_c_api.py:70`), 1-ply within `1e-4`, checker and cube decisions 100% outside near-ties against `puretd-sys` `oracle` (`ref`), `ProbAgent`, `JanowskiAgent`, and `BearoffTDAgent` (`hazard=True/False`, synthesized `jacoby=False` cases, `dance_state`, `closed_board_state`, bar entry, gammon/bg terminals, `tests/bearoff_gnubg_ts.json`).
+3. **Phase 3 — 2-ply expectimax (money, DMP, `prob5`, Janowski), 32 MB deterministic cache, and rayon.**
+   - Implement `W`/`V` at `d = 2` with `THEIRS` context closure, 32 MB 128 B-aligned deterministic cache, flat `par_iter` over `(cand, roll)` / `(cand, roll, kept_l1)` with `QOS_CLASS_USER_INITIATED`, iterative-deepening `1 → 2` ply progress callback + `CancelToken`.
+   - **Gate:**
+     - Cubeless money, DMP, and **`prob5`** 2-ply match natively built `bgn_value_2ply_generic` (`k ∈ {1, 3, 8}` on 2k pool positions) within `1e-4` and `TDAgent` (`k = all` on 50–100 prod + 200 small-net).
+     - Cubeful 2-ply `W` matches `bgn_value_2ply_cubeful` (`k ∈ {1, 3, 8}`, Jacoby on & off) within `1e-4`, and 2-ply cube matches `TDAgent(..., oneply=False, twoply_k=k)`.
+     - Money Janowski dead-cube mode (`x = 0`, folds off, `cube_levels = None`, Jacoby off, bearoff off, matched `board_sanity`) equals `prob5` equity within `1e-5`.
+     - Two-sided bearoff table check (`exact`, leaves-only routing) reproduces **both** cubeless `P(win)` (`bgc_bo_ts_win_prob`) **and** cubeful `V` (`bgc_bo_race_equity`) within `1e-5` at `d = 1, 2`.
+     - **Bit-exact invariants hold:** cache on == cache off, 1 thread == 10 threads (0 ULP diff); symmetry preserves mover's-view value; cube monotonicity holds on `jacoby = false`, `exact`, Janowski / bearoff.
+     - Latency: `analysis-2ply` cubeless/Janowski `≤ 0.20 s`, cubeful `≤ 0.45 s` on 10 P-cores.
+     - Quick sanity H2H (disjoint 1k-pair pilot + 3k-pair confirmation, `variance.py --single-pass`, `capped128` + bootstrap CI, < 0.5 day total) confirms 2-ply beats 1-ply on cubeful, `prob5`, and Janowski (`CI_lo > 0`).
+4. **Phase 4 — Match play (`prob5` + MET + Janowski) at 0–2 ply.**
+   - Implement `MatchEquityTable` (Kazaross-XG2 default + pluggable loader), `MatchContext` (Crawford, post-Crawford, live/dead cube rules, score transitions), match Janowski conversion, multi-context `cube_value` sharing over single `prob5` forwards, and match bearoff routing (`TIER_TS` + `exact_probs5` only, never money `race_equity`).
+   - **Gate:**
+     - 0-ply and 2-ply match equities, take/pass/double/too-good decisions, Crawford, post-Crawford (including 2a-1a trailer auto-double), DMP (`1a-1a` matches DMP `P(win)`), dead-cube, and gammon-go/gammon-save scores cross-checked against GNUbg (same Kazaross-XG2 MET + `prob5` inputs) within `1e-4` MWC and 100% decision agreement outside near-ties.
+     - All bit-exact cache/thread/symmetry invariants pass in match mode.
+5. **Phase 5 — Truncated cubeful VR rollout engine (money & match play).**
+   - Implement deterministic per-trial RNG, common random dice, 36×36 opening stratification, 0-ply (and optional 1-ply) cubeful playouts with bearoff short-circuiting, 6–12 ply 1-ply variance reduction (`V(r) - E[V]`), 14-core (10P + 4E) `rayon` execution, anytime `RolloutProgress` streaming (`mean`, `±SE`, pairwise diff `±SE`, win/g/bg breakdown), and sub-5 ms `CancelToken` stop.
+   - **Gate:**
+     - Bit-exact determinism: 1 thread == 14 threads for identical `(seed, trials)`.
+     - Unbiasedness: on gammon-free two-sided bearoff positions (`TIER_TS`), 0-ply / VR rollout mean matches exact cubeless `P(win)` and cubeful `V` within `2 × SE`; on DMP/money/match sanity suites, VR reduces trial variance by `≥ 40×` over raw rollouts.
+     - Speed: `rollout-fast` (1,296 full-game trials × 5 cands) `≤ 3.5 s`; `rollout-std` (1,296 12-ply VR trials × 5 cands) `≤ 25 s` on 14 M4 Pro cores.
+     - **Position-PR benchmark:** score a committed 1,000–2,000-position contact/prime/blitz/cube benchmark (money + match, labeled by XG++ / deep rollouts) comparing 0-ply, 1-ply, 2-ply, and `rollout-std` — verifying `rollout-std` achieves lower PR than `analysis-2ply` (paired 95% CI on `ΔPR > 0`) in hours, not months.
+6. **Phase 6 *(Optional, strictly gated)* — Threshold-gated 3-ply expectimax.**
+   - **Pre-condition (hard kill gate):** Only starts if a 1-day prototype of threshold-gated 3-ply (`min 1, max 3, thresh 0.06` at L1; `min 1, max 2, thresh 0.04` at L2; progressive 2-ply root filter; clamped cubeful outputs) reduces XG++ PR over `analysis-2ply` by **`≥ 0.05` PR** (or `≥ 20%` of remaining error) on the contact+cube benchmark **and** runs cubeful `≤ 10 s` on 10 P-cores with `≤ 0.02` PR pruning loss vs `exact` on contact positions.
+   - If the gate fails, **3-ply is dropped cleanly** — the desktop app ships with instant `0–2 ply` expectimax (money + match) and anytime `3–60 s` truncated cubeful VR rollouts.
 
 ## Validation
 
-Depths 0 to 2 have references in the repo, so they are checked for exact parity. Depths 3 and 4 have none, so they are checked against exact answers where those exist, against brute force on small cases, and by playing strength.
-
-| Depth | Reference | Positions | Pass bar |
+| Layer | Reference | Positions | Pass bar |
 | --- | --- | --- | --- |
-| forward | `nn_eval.c` scalar forward | `experiments/benchmarks/fixedpool_positions.json` and `fixedpool_cubeful_positions.json`, every net | within 1e-5 |
-| 0, 1 cubeful | `bgc_value`, `bgc_value_1ply`, `bgc_best_move`, `bgc_offer_double` (`ref` backend) | the same counts as `c_api/README.md` | values within 1e-4, decisions 100% outside near-ties |
-| 0, 1 cubeless money, DMP | the same calls on kinds EQUITY and PROB | 2k pool positions | as above |
-| 0, 1 prob5 | `ProbAgent` at plies 0 and 1, C API kind PROB5 | 2k pool positions | probabilities within 1e-5, decisions as above |
-| 0, 1 Janowski | `JanowskiAgent` defaults, `bgc_open_janowski` | 2k cubeful pool positions, centered and owned cubes | offer, take and checker play as above |
-| 2 cubeless | `TDAgent.value_twoply_checker`, `bgn_value_2ply_generic` (Linux fixtures), on the cubeless-money and DMP nets | 2k pool positions, k = 1, 3, all | values within 1e-4, decisions equal outside near-ties (gap < 1e-4) |
-| 2 cubeful | `value_twoply_checker_cubeful_filtered`, `bgn_value_2ply_cubeful` (Linux fixtures), TDAgent cube at `twoply_k` | 2k pool positions, centered and owned cubes, Jacoby on and off | same as above, with `OpponentOnly` set |
-| 2 to 4, prob5 and Janowski | Janowski in dead-cube mode vs prob5 equity, at the same depth | 2k pool positions | equal within 1e-5 |
-| 1 to 4 | the two-sided bearoff table at the root, with table routing at the leaves only | gammon-free table positions where full width is cheap, `exact` preset | n-ply P(win) equals the table within 1e-5 |
-| 3, 4 | exact bearoff values (`bearoff.py`, `tests/bearoff_gnubg_ts.json`), with bearoff routing off | bearoff and late-race positions | the net-only error vs exact shrinks or holds as depth grows |
-| 3, 4 | the Rust search itself under the `exact` preset | 200 short-race positions where full width is cheap | analysis presets pick the same move in at least 98% |
-| 2 to 4 | paired-dice matches (`experiments/head_to_head/variance.py`), play preset | game count per pairing from its pilot | n-ply beats (n-1)-ply with a 95% CI above 0. 2-ply vs 1-ply on the cubeful, cubeless-money and cubeless prob5 nets is the go/no-go match after phase 4 |
+| Forward pass | `nn_eval.c` scalar forward, `bgc_value_prob5` (`bgc_open_janowski`) | `fixedpool_positions.json` & `fixedpool_cubeful_positions.json`, all 7 top-level nets | `max(1e-5, 1e-4 * |ref|)` |
+| 0, 1 ply (all 5 money/DMP kinds) | `puretd-sys` `oracle` (`ref`), `ProbAgent`, `JanowskiAgent`, `BearoffTDAgent` | 2k pool positions + synthesized `jacoby=False` + edge-case suite (`dance_state`, `closed_board_state`, bar, terminals, `bearoff_gnubg_ts.json`) | 0-ply `1e-5`, 1-ply `1e-4`; decisions 100% outside near-ties (gap `< 1e-4`, rate capped) |
+| 2-ply cubeless, DMP, **`prob5`** | Native `bgn_value_2ply_generic` (`k ∈ {1, 3, 8}`), `TDAgent` (`k = all`) | 2k pool positions (`k = 1, 3, 8`); 50–100 prod + 200 small-net (`k = all`) | values within `1e-4`, decisions 100% outside near-ties |
+| 2-ply cubeful | Native `bgn_value_2ply_cubeful` (`k ∈ {1, 3, 8}`), `TDAgent(..., oneply=False, twoply_k=k)` | 2k cubeful pool + synthesized `jacoby=False`, centered & owned | `W` and offer/take within `1e-4`, decisions 100% outside near-ties |
+| 2-ply Janowski consistency | Janowski dead-cube mode vs `prob5` equity at `d = 2` | 2k pool positions (matched `board_sanity` & precision) | equal within `1e-5` |
+| Two-sided bearoff recurrence | `t->P` (`bgc_bo_ts_win_prob`) and cubeful `V` (`bgc_bo_race_equity`), leaves-only routing | Gammon-free `TIER_TS` positions, `exact` preset, `d = 1, 2` | both `P(win)` and cubeful `V` match within `1e-5` |
+| Match play (`0–2 ply`) | GNUbg (Kazaross-XG2 MET) + DMP (`1a-1a`) identity | Diverse score matrix (Crawford, post-Crawford `2a-1a`, gammon-go/save, dead cube, contact + race) | MWC within `1e-4`, cube/checker decisions 100% outside near-ties |
+| Rollouts (money & match) | Exact `TIER_TS` bearoff `P(win)` & `V`; paired XG++/deep-rollout contact+cube benchmark | `TIER_TS` sample + 1,000–2,000 contact/prime/blitz/cube positions | Unbiased within `2×SE`; VR `≥ 40×`; `rollout-std` beats `analysis-2ply` on paired ΔPR (95% CI > 0) |
+| 2v1 H2H sanity | `variance.py --single-pass` (disjoint pilot + confirmation, `capped128` + bootstrap CI) | Pilot-sized (~3k–6k games, < 0.5 day) on cubeful, `prob5`, Janowski | 2-ply beats 1-ply with 95% CI > 0 (matched root filters) |
 
-Two of the bearoff rows need a word of explanation. With routing on, a bearoff position is a table leaf at every depth, so comparing it against the table shows nothing. The table row instead turns routing off above the leaves: the table satisfies the same one-roll recurrence as the search, so full-width search must reproduce it, which tests move generation, flips, roll weights and terminals. The routing-off row tests whether deeper search brings the net closer to the truth.
+Invariants checked on every test run:
 
-Invariants to check on every run:
+- **Bit-exact determinism:** cache on == cache off, 1 thread == 10 threads (expectimax) and 1 thread == 14 threads (rollouts).
+- **Symmetry:** mirroring board + swapping turn + mirroring `cube_owner` **preserves** mover's-view value (equal, not negated; documented tie-order caveat on filtered/prob5 exact ties).
+- **Cube monotonicity:** `MINE >= CENTERED >= THEIRS` checked strictly on `jacoby = false` (or gammon-free), `exact` full-width search, and monotone leaves (Janowski / two-sided bearoff).
+- **Aggregate bearoff accuracy:** net-only MAE/RMSE on `tests/bearoff_gnubg_ts.json` (76 cases) + late-race set tracked across depths `0 → 1 → 2`.
 
-- **Symmetry:** mirroring the board and swapping the turn negates the equity.
-- **Cube monotonicity:** a cube owned by the mover is worth at least as much to them as a centered cube, which is worth at least as much as one the opponent owns.
-- **Cache transparency:** results are identical with the cache on and off, and with 1 or 10 threads.
-- **Python tests:** the parity cases go into `tests/` as pytest files next to `test_c_api.py`, so the existing suite guards them.
+## Performance targets (M4 Pro: 10P + 4E, 64 GB)
 
-## Performance targets
+Targets are **hard gates** — if Phase 1 misses bare forward speed, the kernel is fixed before Phase 2 starts (no target rescaling).
 
-With the analysis presets, a full move analysis on a cubeless net or Janowski should take about 3 s at 3-ply and about 25 s at 4-ply on the M4 Pro's 10 performance cores. A cubeful net takes two to three times as long, because it needs a forward per live cube context. All figures rest on one assumption that hasn't been checked: that a forward pass on an M-series performance core costs about what it costs on Zen 3 today. Phase 1 measures the real figure and the targets get recalibrated then.
-
-Positions evaluated for one n-ply evaluation, with m legal moves per roll on average (assumed to be 20) and k children kept per roll:
-
-```math
-C(0) = 1,\quad C(1) = 21\,m,\quad C(d) = 21\,\bigl(m + k\,C(d-1)\bigr)\ \text{for } d \ge 2
-```
-
-A move analysis costs R × the top-level cost, where R is the number of root candidates the preset keeps. The level-1 term uses that level's k. Today's 1-ply decision is about 8.4k forwards in 39 ms on one Zen 3 core, about 4.6 µs per forward. That is the stand-in figure until the Mac is measured. Parallel times assume a 7.5× speed-up on the M4 Pro's 10 performance cores, the same figure as the thread-scaling target.
-
-| Preset | Positions per move analysis | 1 core, one context (estimate) | 10 P-cores, cubeless or Janowski (estimate) | 10 P-cores, cubeful net (estimate) | Target |
-| --- | --- | --- | --- | --- | --- |
-| `analysis-2ply` (R 8, k 3) | 215k | 1.0 s | 0.13 s | 0.3–0.4 s | ≤ 0.5 s |
-| `analysis-3ply` (R 8, k 3, 1) | 4.7M | 21 s | 2.9 s | 6–9 s | ≤ 5 s |
-| `analysis-4ply` (R 5, k 2, 1, 1) | 41M | 188 s | 25 s | 50–75 s | ≤ 60 s |
-
-On these estimates a cubeful net misses the 3-ply target and is marginal at 4-ply. Phase 6 settles that with measured numbers (see Open decisions).
-
-Other targets, all on Apple Silicon:
-
-- **Forward pass (phase 1 gate):** at least as fast per position as the `simd` backend on Zen 3 (about 4.6 µs within a 1-ply batch). If NEON plus Accelerate falls short, every target above scales up by the same factor.
-- **Cube analysis at 4-ply:** ≤ 30 s, with both cube contexts in one pass.
-- **Janowski overhead:** no more than 1.5× the cubeless prob5 time at the same depth.
-- **Cubeful-net overhead:** no more than 1.1× the cubeless time per live cube context, so at most 3.3× with a centered cube.
-- **Thread scaling:** at least 7.5× at 3- and 4-ply on the 10 performance cores.
-- **Memory:** a 1 GB cache by default for analysis (the Mac has 64 GB), configurable. No allocation in the inner loop.
-- **Progress:** an analysis reports its shallower results first through `on_depth` (1-ply, then 2-ply, and so on), so a 4-ply run shows useful numbers within a second.
+- **Bare sparse NEON forward (Phase 1 gate):** `≤ 2.5 µs/row` on 1 P-core (`n = 400`, 4L cubeful net) and `≥ 8.0×` scaling across 10 P-cores (`≥ 3.2M rows/s` aggregate).
+- **1-ply analysis (`analysis-1ply`):** `≤ 5 ms` cubeless/match, `≤ 12 ms` cubeful.
+- **2-ply move analysis (`analysis-2ply`, `R <= 8`, `L1 <= 3`, `thresh 0.08`):** `≤ 0.20 s` cubeless / `prob5` / match Janowski; `≤ 0.45 s` cubeful money.
+- **2-ply cube analysis:** `≤ 0.08 s` cubeless/match; `≤ 0.20 s` cubeful.
+- **Rollouts (14 cores, 5 candidates):** `rollout-fast` (1,296 full-game 0-ply trials) `≤ 3.5 s`; `rollout-std` (1,296 12-ply VR trials) `≤ 25 s`; cancellation latency `< 5 ms`.
+- **Memory:** `32 MB` default cache (L2/SLC-resident), zero heap allocations inside search or rollout loops.
 
 ## Risks and decisions
 
-The biggest risk is not the port. It's that deeper search may add little strength to nets that were trained on 0- and 1-ply targets. The go/no-go match after phase 4 measures it at 2-ply before any deeper work starts, and phase 7 measures 3- and 4-ply before anyone relies on them.
-
 | Risk | Impact | Mitigation |
 | --- | --- | --- |
-| Deeper search gains little, or values swing between odd and even depths | 4-ply analysis costs about 9× more than 3-ply for no gain | The 2-ply vs 1-ply match after phase 4 is the go/no-go for deeper search. Measure n vs n-1 in paired-dice matches for every net type. Show the depth next to each number in analysis output |
-| The strength matches are too slow or too noisy to settle the question | At the analysis presets, 20k games take about two weeks at 3-ply and about four months at 4-ply, per pairing, assuming roughly 22 decisions per side per game. The unadjusted 10M-game cubeful rows have a ±1.75 mEq interval, which is about ±39 mEq at 20k games | A narrower play preset. A pilot that measures seconds per game and the luck-adjusted spread, and sets the game counts. A machine-time budget for the 4-ply pairing |
-| Cubeful nets need a forward per cube context | Cubeful analysis takes 2–3× the cubeless time and misses the 3-ply target | Measure in phase 6. Narrow the cubeful presets or accept the longer times |
-| The Rust forward on Apple Silicon is slower than assumed | Every time target scales up by the same factor | Phase 1 measures it before any search work. Try both NEON and Accelerate. Fall back to the narrower presets |
-| The Rust forward drifts from `nn_eval.c` (summation order, fused multiply-add) | Parity failures that look like search bugs | 1e-5 forward gate in phase 1. The `ref` backend is the oracle for 0/1-ply on the Mac |
-| 2-ply parity breaks on float order or tie-breaking | Phase 3 or 4 stalls | Compare decisions with a near-tie tolerance and log every mismatch with its position |
-| `bg_nply.c` doesn't build on the Mac | The second 2-ply reference is missing there | Generate its values on Linux and commit them as fixtures. `TDAgent` stays the live reference on the Mac |
-| Janowski at depth has no reference beyond 1-ply | A subtle cube error at 3- and 4-ply | Dead-cube mode equals prob5, the bearoff table check, cube monotonicity, and paired-dice play against Janowski 1-ply |
-| Cubeful recursion is wrong in a subtle way (Jacoby, owned cube, gammons) | Bad cube actions at depth | Use the `OpponentOnly` flag for parity first, then the invariants. Test Jacoby on and off |
-| macOS puts search threads on efficiency cores | Uneven, slower analysis | Default threads = P-cores, user-interactive QoS. Report the core count used |
+| Sparse NEON misses `≤ 2.5 µs/row` on M4 Pro | Slows both 2-ply and rollouts | Hard Phase 1 gate before any search code; use 128 B-aligned panels, 32-register ARM64 microkernels (`MR=4×NV=6` / `MR=6×NV=4`), and profile sparsity overhead early |
+| Match Janowski (`x = 0.76`) drifts at extreme away scores or 2-ply | Mis-calibrated match cube thresholds | Cross-check against GNUbg across Crawford / post-Crawford / gammon-go / gammon-save scores in Phase 4; keep rollouts (which play explicit cube trajectories) as the deep-analysis ground truth |
+| Unbounded cubeful MLP outputs cause odd-even / OOD distortion | Bad cube evaluations at `d >= 2` | Clamp cubeful MLP leaf outputs to legal payoff bounds (via `prob5_impossible_mask`) in analysis mode and optional 3-ply |
+| `puretd-sys` C code introduces thread-safety or alloc bugs | Data races or latency spikes under `rayon` | Ban `get_legal_plays_encoded_21`, keep `NNModel`/`bgc_engine` `!Sync` (`oracle` feature only), eliminate `race_dp3`/`tier_cube_values` inner-loop `malloc`s |
+| Cross-engine drift between `puretd` Python/C and Rust | Maintenance tax on future net/rule changes | Keep `puretd-search` slim (no 4-ply complexity, no `puretd-capi`), gate parity via in-process `oracle` tests + `pytest.importorskip("puretd_rs")` |
 
-### Decisions (4 December 2026)
+### Settled decisions (5 December 2026)
 
-- **Net types:** cubeful money, prob5 and Janowski are all in the main plan (phases 2 and 5).
-- **Main use:** analysis. The filter defaults are the analysis presets, and output lists every candidate with its depth.
-- **Outside consumers:** probably none, but not certain. `puretd-capi` is deferred, and nothing in the design blocks adding it later.
-- **Hardware:** only Apple Silicon matters. The forward pass moves to Rust (NEON and Accelerate), and all targets are for the Mac.
-- **Inner move ranking:** cubeful 0-ply per cube context, as planned.
-- **Target machine:** Mac mini with an M4 Pro and 64 GB of memory. It has 14 cores, 10 of them performance cores and 4 efficiency cores. All time targets assume this machine.
-- **Go/no-go after 2-ply:** the 2-ply vs 1-ply match runs right after phase 4, not in phase 7, and gates phases 5 to 7. It covers the cubeful, cubeless-money and cubeless prob5 nets, and the decision is taken per net type.
+- **Primary consumer:** native Rust desktop backgammon study app on Apple Silicon M4 Pro (10P + 4E, 64 GB). `puretd-search` + `puretd-nn` embed directly as Cargo crates; `puretd-capi` is dropped; `puretd-py` is a thin dev/parity harness.
+- **Deep analysis tier (`1A`):** `0–2 ply` expectimax + **anytime truncated cubeful VR rollouts**. Optional threshold-gated 3-ply expectimax only if it beats `analysis-2ply` by `≥ 0.05` PR on contact+cube positions; **4-ply expectimax is dropped**.
+- **Match play (`2B`):** first-class **`prob5` + MET (Kazaross-XG2) + Janowski** match-score evaluation in `puretd-search` (0–2 ply and rollouts).
+- **Determinism (`3A`):** strict **bit-exact** determinism across cache on/off and thread counts (row-exact sparse NEON with cube-only layer-0 sharing, fixed `0..21` `f64` sum, 128-bit cache tags, per-trial seeded rollout RNG; no `cblas_sgemm` or parent-dependent `delta0`).
 
-### Open decisions
+### Review corrections (5 December 2026)
 
-- **Go threshold:** the smallest 2-ply gain over 1-ply, in mEq per game, that justifies phases 5 to 7. Set it before the match runs.
-- **Cubeful time targets:** either narrow the presets for cubeful nets until they meet the targets above, or keep the presets and accept two to three times the cubeless time. Decide in phase 6, with measured numbers.
-- **Machine time for the 4-ply matches:** how long the Mac may spend on each 4-ply vs 3-ply pairing. If the pilot shows a pairing doesn't fit, it is dropped and 4-ply is judged on the position checks under Validation alone.
+Changes made after a two-round technical and adversarial swarm review against the codebase:
 
-### Review corrections (4 December 2026)
-
-Changes made after checking the plan against the code:
-
-- **Janowski consistency check:** it now uses dead-cube mode. With folds off alone, Janowski at x = 0.76 doesn't equal prob5 equity.
-- **Cubeless-money and DMP nets:** added as leaf evaluators in phase 2, because phase 3's 2-ply references run on those nets and DMP flips as 1 − p.
-- **Move choice per context:** each context chooses among its own kept moves instead of a union. With a union, a cached value depended on which contexts shared the tree.
-- **Cache entries:** the key now includes the filter settings, and prob5 entries hold five probabilities.
-- **Cubeful cost:** extra cube contexts share only layer 0, so a cubeful net costs a forward per context. The estimates, the overhead targets and a risk row reflect that.
-- **Bearoff checks:** the old rows compared table leaves against the table. They now run with routing off, or with routing at the leaves only.
-- **Strength matches:** a pilot, a play preset and a machine-time budget replace the fixed 20k games per pairing.
-- **`puretd-sys`:** it also compiles the C API core, which supplies the bearoff lookups, the Janowski conversion and an in-process 0/1-ply oracle.
-- **Nets and references on the Mac:** phase 1 exports the `.pt` checkpoints to BGNN, and the `bgn_*` 2-ply values come from Linux fixtures.
-- **Smaller fixes:** the recursion no longer re-evaluates children at d = 1 and applies the cube decision to the roll sums. The estimates use the 7.5× thread scaling of the target. `on_depth` delivers shallow-first progress.
+- **Strategic redesign (consumer, rollouts, match play, kill 4-ply):** named the native Rust desktop app as primary consumer (dropping `puretd-capi`, demoting `puretd-py` to a localized dev harness); replaced 4-ply `k = 1` expectimax with **truncated cubeful VR rollouts** (anytime `±SE`, 14-core linear scaling, full-game/12-ply horizon); added **match play (`prob5` + MET + Janowski)**; replaced unvalidatable multi-year 4-ply H2H matches with a 1,000–2,000-position XG++/deep-rollout contact+cube PR benchmark; deleted all rubber-ruler escape hatches.
+- **Recursion & cube semantics:** split `eval` into explicit `W` (post-cube) and `V` (pre-cube) with `THEIRS` context closure inside `V`; dropped unnecessary `OpponentOnly` flag (documenting `TDAgent._choose_checker_twoply_cubeful`'s root-child quirk); fixed 0-ply cube leaf `is_cube_action = false` and `_money_cube_decision` Jacoby cash rules; clamped unbounded cubeful MLP leaves in analysis mode.
+- **Validation invariants & references:** fixed symmetry sign (equal, not negated); restricted cube monotonicity to `jacoby = false`, `exact`, monotone leaves; routed `TIER_TS` prob5 bearoff leaves to `bgc_bo_ts_win_prob` (fixing one-sided vs two-sided divergence) and added cubeful `V` to the bearoff recurrence gate; checked terminals before bearoff and kept gammon-possible bearoffs expanded above `d = 0`; used `bgn_value_2ply_generic` (`k ∈ {1, 3, 8}`, built natively on macOS via 5-line Accelerate patch) as the existing 2-ply `prob5` C reference; fixed `TDAgent(..., oneply=False, twoply_k=k)` parity trap and added synthesized `jacoby=False` + edge-case tests.
+- **NN backend, C bridge & cache:** switched `puretd-nn` to **row-exact sparse k-list NEON** (dropping `cblas_sgemm` and parent-based `delta0` for bit-exact determinism and 10-core scaling); tightened Phase 1 gate to `≤ 2.5 µs/row` bare forward + 10-core scaling; named `BGNV` format 2 explicitly; moved `expand21` 21-roll dedup to Phase 2; banned non-thread-local `get_legal_plays_encoded_21`; eliminated `race_dp3`/`tier_cube_values` inner-loop `malloc`s; right-sized the deterministic cache from 1 GB to **32 MB** (128 B-aligned locking, 128-bit tags, `folded` + `filter[d..=2]` + `config_hash`, full `f64` values); replaced fixed `k = 1` with threshold-gated `MoveFilter` excluding terminals from `keep`; fixed `variance.py` macOS/single-pass/thread-oversubscription plan.

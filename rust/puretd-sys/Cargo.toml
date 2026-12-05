@@ -1,0 +1,15 @@
+[package]
+name = "puretd-sys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+oracle = []
+
+[dependencies]
+libc.workspace = true
+
+[build-dependencies]
+cc.workspace = true
