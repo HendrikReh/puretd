@@ -7,7 +7,7 @@
 
 A backgammon AI trained entirely through self-play [reinforcement learning](https://en.wikipedia.org/wiki/Reinforcement_learning). The core method is temporal-difference learning with a neural network over Tesauro's original feature encoding ([TD-Gammon](https://en.wikipedia.org/wiki/TD-Gammon)). Besides sampled Bellman backups, the trainer implements exact Bellman backups (1-ply backups), a step toward AlphaZero-style targets, with multiprocess and GPU training.
 
-The RL training pipeline covers 1-point matches (DMP) and money games (direct RL match-play training is in progress on the experimental `matchplay` branch). This fork (`HendrikReh/puretd`) also adds a native **Rust analysis engine (`rust/`)** for Apple Silicon Macs delivering bit-exact 0- to 2-ply expectimax for money games, DMP, and full **match play** (via `prob5` + Kazaross-XG2 MET + Janowski).
+The RL training pipeline covers 1-point matches (DMP) and money games (direct RL match-play training is in progress on the experimental `matchplay` branch). This fork (`HendrikReh/puretd`) also adds a native **Rust analysis engine (`rust/`)** for Apple Silicon Macs delivering bit-exact 0- to 2-ply expectimax, full **match play** (via `prob5` + Kazaross-XG2 MET + Janowski), and 14-core **truncated cubeful VR rollouts** for money and match play.
 
 **Key results:** A 563k-parameter network scores **+36.7 mEq/game** against gnubg 1-ply¹ (400k luck-adjusted games, 95% CI [+36.0, +37.5]) in cubeful money games. XG++ analysis of 1,000 self-play games gives this model a Performance Rating (PR) of **0.72** (95% CI [0.68, 0.76]).
 
@@ -45,21 +45,23 @@ The [`rust/`](rust/Cargo.toml) workspace provides an embeddable, deterministic R
 |-------|----------------|
 | [`rust/puretd-sys`](rust/puretd-sys/Cargo.toml) | Zero-alloc C FFI bindings to `c_engine/bg_engine.c`, board encoders, Janowski money-cube math, mmapped bearoff tables, and an opt-in `oracle` feature linking `libpuretd` for parity tests |
 | [`rust/puretd-nn`](rust/puretd-nn/Cargo.toml) | Format-2 `"BGNV"` weight loader, 0-ULP batch-invariant sparse k-list NEON forward pass with cube-only layer-0 sharing (`cols 196..199`), reusable `EvalScratch`, and `prob5` post-processing |
-| [`rust/puretd-search`](rust/puretd-search/Cargo.toml) | Pure-Rust 0- to 2-ply expectimax (`W`/`V` recursion, `expand21` cross-roll dedup, GNUbg-style `MoveFilter`), zero-alloc mmap bearoff store (`examples/build_bearoff.rs`), 32 MiB L2/SLC transposition cache, macOS P-core `rayon` pool + `CancelToken`, and full **match play** (`prob5` + built-in 25×25 Kazaross-XG2 MET + recursive match Janowski) |
+| [`rust/puretd-search`](rust/puretd-search/Cargo.toml) | Pure-Rust 0- to 2-ply expectimax (`W`/`V` recursion, `expand21` cross-roll dedup, GNUbg-style `MoveFilter`), zero-alloc mmap bearoff store (`examples/build_bearoff.rs`), 32 MiB L2/SLC transposition cache, macOS P-core / all-core `rayon` pools + `CancelToken`, full **match play** (`prob5` + built-in 25×25 Kazaross-XG2 MET + recursive match Janowski), and 14-core **truncated cubeful VR rollouts** (`RolloutPreset::{Fast, Std, Deep}`) |
 
 ### Highlights & M4 Pro Performance
 
 - **All money & DMP modes:** `PROB` (DMP), `EQUITY` (cubeless money), `CUBEFUL` (cubeful money), `PROB5`, and `PROB5JAN` (money Janowski), verified against the C `ref` oracle (0/1-ply) and native `libbg_nply.so` (2-ply, max diff ≤ `1.73e-7`).
 - **First-class match play:** Single-forward multi-cube-value match `W`/`V` recursion using `prob5` + Kazaross-XG2 MET (pre- and post-Crawford, arbitrary scores up to 25-away) and match-safe bearoff routing (`ts_win_prob` / `exact_probs5`).
-- **Deterministic across cache & threads:** Fixed `0..21` `f64` roll accumulation and row-exact sparse NEON give 0-ULP cache and 10-thread invariance.
+- **Truncated cubeful VR rollouts (money & match):** Deterministic per-trial Xoshiro256\*\* RNG, `36×36` opening stratification with common random dice, exact unbiased 1-ply luck control variate (`87×–319×` variance reduction), streaming `on_progress` callbacks, and `< 5 ms` cancellation across all 14 M4 Pro cores (`10P + 4E`).
+- **Deterministic across cache & threads:** Fixed `0..21` `f64` roll accumulation, strict ascending trial-index reduction, and row-exact sparse NEON give 0-ULP cache, 10-thread expectimax, and 14-thread rollout invariance.
 
-| Workload (M4 Pro, 10 P-cores) | Result |
-|-------------------------------|--------|
+| Workload (M4 Pro) | Result |
+|-------------------|--------|
 | `puretd-nn` `expand21` sparse NEON forward (4L cubeful) | `2.78 µs/row` (1 P-core) · `3.34M rows/s` (10 P-cores, `9.26×`) |
-| `puretd-search` `analysis-2ply` moves (cubeless / prob5 / Janowski) | `35.5 – 46.1 ms` |
-| `puretd-search` `analysis-2ply` moves (cubeful money) | `94.4 ms` |
-| `puretd-search` `analysis-2ply` cube (money Janowski / cubeful) | `10.8 ms` / `25.0 ms` |
-| `puretd-search` `analysis-2ply` match play (moves / cube) | `53.3 ms` / `9.5 ms` |
+| `puretd-search` `analysis-2ply` moves (cubeless / prob5 / Janowski, 10P) | `35.5 – 46.1 ms` |
+| `puretd-search` `analysis-2ply` moves (cubeful money, 10P) | `94.4 ms` |
+| `puretd-search` `analysis-2ply` cube (money Janowski / cubeful, 10P) | `10.8 ms` / `25.0 ms` |
+| `puretd-search` `analysis-2ply` match play (moves / cube, 10P) | `53.3 ms` / `9.5 ms` |
+| `puretd-search` VR rollouts, 5 candidates (`rollout-fast` / `std` / `deep`, 14 cores) | `1.61–1.89 s` / `12.78–14.01 s` / `16.50–17.36 s` |
 
 ### Build, Export & Run the Rust Engine
 
@@ -70,15 +72,16 @@ python3 tools/export_bgnv_stdlib.py
 # 2. Build the BGBO v1 one-sided (15-checker) and two-sided (8-checker) bearoff tables (~1.5 s on M4 Pro)
 cargo run --release --manifest-path rust/Cargo.toml -p puretd-search --example build_bearoff
 
-# 3. Run the Rust workspace test suite (including oracle & match-play parity tests)
+# 3. Run the Rust workspace test suite (oracle, match-play, and rollout parity/gate tests)
 cargo test --release --manifest-path rust/Cargo.toml
 
-# 4. Run the Apple Silicon forward-pass and 2-ply expectimax benchmarks
+# 4. Run the Apple Silicon forward-pass, 2-ply expectimax, and VR rollout benchmarks
 cargo run --release --manifest-path rust/Cargo.toml -p puretd-nn --example bench_forward
 cargo run --release --manifest-path rust/Cargo.toml -p puretd-search --example bench_2ply
+cargo run --release --manifest-path rust/Cargo.toml -p puretd-search --example bench_rollout
 ```
 
-Architecture details, parity gates, and the roadmap for Phase 5 (truncated cubeful VR rollouts) and gated 3-ply expectimax are documented in [experiments/rust_nply/PLAN.md](experiments/rust_nply/PLAN.md).
+Architecture details, parity gates, and optional gated 3-ply expectimax criteria are documented in [experiments/rust_nply/PLAN.md](experiments/rust_nply/PLAN.md).
 
 ## How It Works
 
@@ -264,7 +267,7 @@ cargo test --release --manifest-path rust/Cargo.toml  # Apple Silicon Rust engin
 
 | Path | Description |
 |------|-------------|
-| `rust/puretd-search/` | Pure-Rust 0–2 ply expectimax engine, mmap bearoff store, 32 MiB cache, P-core rayon, and match play (`prob5` + Kazaross-XG2 MET + Janowski) |
+| `rust/puretd-search/` | Pure-Rust 0–2 ply expectimax engine, mmap bearoff store, 32 MiB cache, P-core / all-core rayon, match play (`prob5` + Kazaross-XG2 MET + Janowski), and 14-core truncated cubeful VR rollouts |
 | `rust/puretd-nn/` | Format-2 `BGNV` loader and 0-ULP batch-invariant sparse k-list NEON forward pass |
 | `rust/puretd-sys/` | C FFI bindings to `bg_engine.c`, encoders, bearoff/Janowski math, and opt-in `oracle` parity bindings |
 | `tools/export_bgnv_stdlib.py` | Pure-stdlib (zero-torch, zero-numpy) `.pt` → `BGNV` v2 binary exporter |
@@ -305,7 +308,7 @@ Paper tables → code, commands, and results: [EXPERIMENTS.md](EXPERIMENTS.md).
 
 ## TODO
 
-- Complete Phase 5 of the Rust analysis engine: truncated cubeful VR rollouts for money and match play (and evaluate gated 3-ply expectimax on a contact+cube PR benchmark)
+- Evaluate optional gated 3-ply expectimax in `rust/puretd-search` against a contact+cube position-PR benchmark
 - Extend direct self-play RL training to match play (work in progress on upstream branch `matchplay`)
 - Replace 1-ply training targets with deeper lookahead (AlphaZero-style MCTS or Jacob Hilton's "amplified" equity estimator)
 
