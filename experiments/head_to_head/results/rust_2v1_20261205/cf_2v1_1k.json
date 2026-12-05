@@ -1,0 +1,219 @@
+{
+  "metadata": {
+    "schema": "puretd-money-vr-v2",
+    "created_utc": "2026-12-05T17:29:06.227727+00:00",
+    "game_mode": "cubeful-money",
+    "jacoby": true,
+    "cube_cap": null,
+    "root_filter": 0.0,
+    "plies": [
+      2,
+      1
+    ],
+    "seed": 20261024,
+    "seed_namespace": "puretd-cubeless-vr-v1",
+    "play_path": "rust-inproc-single-pass",
+    "single_pass": true,
+    "rust_preset": "play-2ply",
+    "rust_threads": 1,
+    "rust_cache_mb": 16,
+    "janowski_opts": null,
+    "external": null,
+    "cpu_accounting": "worker-process",
+    "pair_start": 1000,
+    "pairs": 1000,
+    "every": 1,
+    "opening_correction": false,
+    "beta": 1.0,
+    "workers": 10,
+    "chunk_pairs": 10,
+    "backend": "rust",
+    "backend_description": "puretd-search/sparse-neon(aarch64) kind=cubeful hidden=[512,512,256,256] threads=1 cache=0MiB",
+    "engine_sha256": "5711b0ac92dfe48c0aedc5e0cff4dae77c94df2a4a5c3fe7d11121550cf5efc5",
+    "bf16": "0",
+    "expand_dedup": "1",
+    "git_commit": "2ecedc2eb9dc208e5fded5e3a1f7736b12584d0d",
+    "source_sha256": {
+      "experiments/head_to_head/variance.py": "269f51347310c88901a21b93df2417fe5f03d2c2ce448440c863d84e7cc83847",
+      "rust/puretd-py/src/lib.rs": "999970be3143029ca0bf84690637b0c4378de4e3175212739e792fcc2472985b",
+      "rust/puretd-py/python/puretd_rs/agent.py": "0f7ec74efb0ea10ed0f6cf62e17f79f457e79274b8efa661b1679611c705ba0b",
+      "experiments/head_to_head/variance_external.py": "7ae8f2f9cd52d9dbb41c7b36c71ac7501a19c6b2ab8af896f9405f4b4c482cfd"
+    },
+    "python": "3.12.13 (main, Mar 10 2026, 18:18:07) [Clang 21.1.4 ]",
+    "numpy": "2.5.5",
+    "torch": null,
+    "platform": "macOS-27.0.1-arm64-arm-64bit",
+    "hostname": "Hendriks-Mac-mini.local",
+    "argv": [
+      "/Volumes/OWC Envoy Ultra/Development/puretd/experiments/head_to_head/variance.py",
+      "--backend",
+      "rust",
+      "--single-pass",
+      "--game-mode",
+      "cubeful-money",
+      "--side1",
+      "/Volumes/OWC Envoy Ultra/Development/puretd/best_models/cubeful_money_512_512_256_256.pt",
+      "--plies1",
+      "2",
+      "--rust-preset",
+      "play-2ply",
+      "--side2",
+      "/Volumes/OWC Envoy Ultra/Development/puretd/best_models/cubeful_money_512_512_256_256.pt",
+      "--plies2",
+      "1",
+      "--reference",
+      "/Volumes/OWC Envoy Ultra/Development/puretd/best_models/cubeful_money_512_512_256_256.pt",
+      "--pairs",
+      "1000",
+      "--pair-start",
+      "1000",
+      "--workers",
+      "10",
+      "--chunk-pairs",
+      "10",
+      "--out",
+      "/Volumes/OWC Envoy Ultra/Development/puretd/experiments/head_to_head/results/rust_2v1_20261205/cf_2v1_1k.npz"
+    ],
+    "side1": "/Volumes/OWC Envoy Ultra/Development/puretd/best_models/cubeful_money_512_512_256_256.pt",
+    "side1_sha256": "b4d428343ba5997a2ba96fbf21a14d0128bb28f563dad4007db35d798a8b50bc",
+    "side2": "/Volumes/OWC Envoy Ultra/Development/puretd/best_models/cubeful_money_512_512_256_256.pt",
+    "side2_sha256": "b4d428343ba5997a2ba96fbf21a14d0128bb28f563dad4007db35d798a8b50bc",
+    "reference": "/Volumes/OWC Envoy Ultra/Development/puretd/best_models/cubeful_money_512_512_256_256.pt",
+    "reference_sha256": "b4d428343ba5997a2ba96fbf21a14d0128bb28f563dad4007db35d798a8b50bc",
+    "wall_seconds_including_replays": 2120.1618604999967
+  },
+  "summary": {
+    "pairs": 1000,
+    "games": 2000,
+    "beta": 1.0,
+    "payoff_cap": null,
+    "raw": {
+      "mean_mEq": 80.0,
+      "se_mEq": 47.37451154729032,
+      "ci95_mEq": [
+        -12.854042632689023,
+        172.85404263268902
+      ],
+      "pair_variance": 2.2443443443443436
+    },
+    "adjusted": {
+      "mean_mEq": 18.239011504338077,
+      "se_mEq": 3.60982076936667,
+      "ci95_mEq": [
+        11.163762796379403,
+        25.31426021229675
+      ],
+      "pair_variance": 0.013030805986950977
+    },
+    "correction": {
+      "mean_mEq": 61.76098849566192,
+      "se_mEq": 47.45426557299702,
+      "ci95_mEq": [
+        -31.249372027412235,
+        154.77134901873606
+      ],
+      "pair_variance": 2.25190732107253
+    },
+    "luck_centering": {
+      "pair_z": 1.3014844450739087,
+      "leg_mean_mEq": [
+        40.84859273745682,
+        82.67338425386707
+      ],
+      "leg_z": [
+        0.4675784851376841,
+        0.9299158123193964
+      ]
+    },
+    "raw_correction_correlation": 0.9971032618552451,
+    "variance_factor": 172.23373186522963,
+    "single_pass": true,
+    "runtime_factor": null,
+    "time_to_precision_gain": null,
+    "cpu_time_to_precision_gain": null,
+    "summed_worker_seconds": {
+      "raw": 0.0,
+      "corrected": 20779.329895170173
+    },
+    "cpu_seconds": {
+      "raw": 0.0,
+      "corrected": 11301.598500000004
+    },
+    "corrected_turn_fraction": 0.9730254639620198,
+    "tails": {
+      "max_abs_payoff": 16.0,
+      "games_over_128": 0,
+      "max_abs_correction": 16.071043987861934,
+      "max_abs_adjusted": 1.7367657054112264
+    },
+    "ci_method": "fixed-sample normal approximation over independent pair means",
+    "capped128": {
+      "pairs": 1000,
+      "games": 2000,
+      "beta": 1.0,
+      "payoff_cap": 128,
+      "raw": {
+        "mean_mEq": 80.0,
+        "se_mEq": 47.37451154729032,
+        "ci95_mEq": [
+          -12.854042632689023,
+          172.85404263268902
+        ],
+        "pair_variance": 2.2443443443443436
+      },
+      "adjusted": {
+        "mean_mEq": 18.239011504338077,
+        "se_mEq": 3.60982076936667,
+        "ci95_mEq": [
+          11.163762796379403,
+          25.31426021229675
+        ],
+        "pair_variance": 0.013030805986950977
+      },
+      "correction": {
+        "mean_mEq": 61.76098849566192,
+        "se_mEq": 47.45426557299702,
+        "ci95_mEq": [
+          -31.249372027412235,
+          154.77134901873606
+        ],
+        "pair_variance": 2.25190732107253
+      },
+      "luck_centering": {
+        "pair_z": 1.3014844450739087,
+        "leg_mean_mEq": [
+          40.84859273745682,
+          82.67338425386707
+        ],
+        "leg_z": [
+          0.4675784851376841,
+          0.9299158123193964
+        ]
+      },
+      "raw_correction_correlation": 0.9971032618552451,
+      "variance_factor": 172.23373186522963,
+      "single_pass": true,
+      "runtime_factor": null,
+      "time_to_precision_gain": null,
+      "cpu_time_to_precision_gain": null,
+      "summed_worker_seconds": {
+        "raw": 0.0,
+        "corrected": 20779.329895170173
+      },
+      "cpu_seconds": {
+        "raw": 0.0,
+        "corrected": 11301.598500000004
+      },
+      "corrected_turn_fraction": 0.9730254639620198,
+      "tails": {
+        "max_abs_payoff": 16.0,
+        "games_over_128": 0,
+        "max_abs_correction": 16.071043987861934,
+        "max_abs_adjusted": 1.7367657054112264
+      },
+      "ci_method": "fixed-sample normal approximation over independent pair means"
+    },
+    "max_cube": 16,
+    "drops": 1078
+  }
+}

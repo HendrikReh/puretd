@@ -254,3 +254,21 @@ and [results/h2h_cubeful_summary.csv](results/h2h_cubeful_summary.csv).
 ¹ Open Sage's cubeful 1-ply is not configurable: checker play scores every
 legal move and every opponent reply with the full net; cube decisions pre-rank
 replies with PubEval and keep the top 15 when more than 16 are legal.
+
+### 2-ply vs 1-ply (Rust engine, luck-adjusted)
+
+Current production 4L nets (`cubeless_prob5_512_512_256_256.pt` and
+`cubeful_money_512_512_256_256.pt`), `play-2ply` (`R <= 5`, `L1 <= 2`,
+`thresh 0.06`) vs **unfiltered** 1-ply, 1,000 disjoint pairs (2,000 games) per
+row (`--backend rust --single-pass --pair-start 1000 --workers 10`, Apple
+Silicon M4 Pro). A 20-pair dual-replay check
+([cf_2v1_sanity.json](results/rust_2v1_20261205/cf_2v1_sanity.json)) verified
+trace invariance (334× VR). Cubeful runs had `max_cube = 16` (`0` games over
+128), so `capped128` equals uncapped.
+
+| Matchup | 2-ply edge (mEq) | Normal 95% CI | Bootstrap 95% CI (10k) | VR factor | Summary |
+|---|---|---|---|---|---|
+| `cubeless_prob5` (cubeless) | +8.56 | [+5.03, +12.09] | [+5.10, +12.15] | 144.4× | [p5_2v1_1k.json](results/rust_2v1_20261205/p5_2v1_1k.json) |
+| `cubeful_money` (Jacoby on) | +18.24 | [+11.16, +25.31] | [+11.35, +25.11] | 172.2× | [cf_2v1_1k.json](results/rust_2v1_20261205/cf_2v1_1k.json) |
+| `janowski:prob5` (bearoff, `cubeful` ref) | +24.86 | [+16.75, +32.98] | [+16.77, +32.94] | 154.4× | [jan_2v1_1k.json](results/rust_2v1_20261205/jan_2v1_1k.json) |
+
