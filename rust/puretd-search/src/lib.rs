@@ -10,6 +10,8 @@ pub mod leaves;
 pub mod match_engine;
 pub mod met;
 pub mod parallel;
+pub mod rollout;
+pub mod rollout_rng;
 pub mod types;
 
 pub use bearoff::{BearoffError, BearoffStore};
@@ -28,8 +30,16 @@ pub use met::{
     KAZAROSS_MAX_AWAY,
 };
 pub use parallel::{
-    build_pcore_pool, default_all_core_threads, default_pcore_threads,
+    build_all_core_pool, build_pcore_pool, default_all_core_threads, default_pcore_threads,
     set_current_thread_qos_user_initiated, CancelToken,
+};
+pub use rollout::{
+    CubeRolloutProgress, CubeRolloutResult, RolloutCandidateResult, RolloutConfig, RolloutPreset,
+    RolloutProgress, RolloutResult, DEFAULT_ROLLOUT_SEED, MAX_SAFETY_PLIES,
+};
+pub use rollout_rng::{
+    ordered_roll_to_dice, CandidateRolloutStats, RolloutAccumulator, TrialDiceStream, TrialOutcome,
+    ORDERED_ROLLS, STRATUM_TRIALS,
 };
 pub use types::{
     filter_hash, flip_perspective, fold_money_cube, money_cube_decision, AnalysisPreset,
