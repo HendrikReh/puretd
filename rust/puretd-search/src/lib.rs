@@ -7,6 +7,8 @@ pub mod cache;
 pub mod engine;
 pub mod expand;
 pub mod leaves;
+pub mod match_engine;
+pub mod met;
 pub mod parallel;
 pub mod types;
 
@@ -19,6 +21,12 @@ pub use expand::{
     ExpandScratch, ReplyRef, DD_SLOTS, DICE_MULTIPLICITIES, DICE_PAIRS, DICE_WEIGHTS,
 };
 pub use leaves::{JanBranch, JanLeaf, LeafScratch};
+pub use match_engine::{MatchCubeDecision, MatchDepthUpdate, MatchScoredMove, MAX_MATCH_CTXS};
+pub use met::{
+    fold_match_cube, match_cube_decision, match_dead_mwc, match_janowski_mwc,
+    match_janowski_mwc_folded, mwc_to_emg_unit, MatchContext, MatchCubeOwner, MatchEquityTable,
+    KAZAROSS_MAX_AWAY,
+};
 pub use parallel::{
     build_pcore_pool, default_all_core_threads, default_pcore_threads,
     set_current_thread_qos_user_initiated, CancelToken,
