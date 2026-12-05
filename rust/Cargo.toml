@@ -5,6 +5,9 @@ members = [
     "puretd-nn",
     "puretd-search",
 ]
+exclude = [
+    "puretd-py",
+]
 
 [workspace.package]
 edition = "2021"

@@ -171,12 +171,35 @@ python experiments/head_to_head/variance.py --summarize DIR/*.npz
 ```
 
 Every game is also played without the correction, which checks that the
-correction changes neither play nor dice and times both paths. `--beta`
+correction changes neither play nor dice and times both paths. Pass
+`--single-pass` to skip the dual-replay timing check during long 2-ply
+confirmation runs (keeping dual-replay for a short sanity check). `--beta`
 (default 1) is fixed before a run. CIs are normal over pair means. Cubeful
 runs also report the estimate with the payoff clipped to ±128 before the
 luck is subtracted. A run writes a `.npz` (per-game payoff, luck, turns,
 timings, metadata) and a `.json` summary; `run.py --combine` does not read
 them.
+
+### Rust backend (`--backend rust`, Apple Silicon & macOS)
+
+When the localized PyO3 harness [`rust/puretd-py`](../../rust/puretd-py/README.md)
+(`puretd_rs`) is installed, `--backend rust` runs both players and the
+21-roll `dice_values` luck reference in-process through `puretd-search`
+without requiring Linux `/proc`, `libpuretd_*.so`, or PyTorch:
+
+- Supports native depths `0`, `1`, and **`2` (`--plies1 2`, `--plies2 2`, `--rust-preset play-2ply`)** across cubeful money, cubeless money, `prob5`, `janowski:<prob5.pt>`, and `bo:<cubeful.pt>` sides.
+- Permits a fast `CUBEFUL` luck reference (`--reference best_models/cubeful_money_512_512_256_256.pt`) for `janowski:` matches.
+- Defaults to `workers=10 × --rust-threads 1` and `--rust-cache-mb 16` to saturate Apple Silicon P-cores without thread oversubscription.
+
+```bash
+# 2-ply vs 1-ply cubeful money on Apple Silicon (single-pass, 10 workers x 1 thread)
+python experiments/head_to_head/variance.py \
+  --backend rust --single-pass --game-mode cubeful-money \
+  --side1 best_models/cubeful_money_512_512_256_256.pt --plies1 2 --rust-preset play-2ply \
+  --side2 best_models/cubeful_money_512_512_256_256.pt --plies2 1 \
+  --reference best_models/cubeful_money_512_512_256_256.pt \
+  --pairs 1000 --workers 10 --chunk-pairs 10 --out DIR/cf_2v1.npz
+```
 
 ## Results
 

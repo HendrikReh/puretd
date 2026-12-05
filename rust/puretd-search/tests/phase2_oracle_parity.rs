@@ -1710,3 +1710,91 @@ fn phase2_bearoff_oracle_parity() {
         assert!((got1 - want).abs() < 1e-12);
     }
 }
+
+#[test]
+fn dice_values_oracle_parity() {
+    // Verify Engine::dice_values matches bgc_dice_values across cubeful, cubeless equity,
+    // and prob5 money models, and verify weighted sum equals value_1ply.
+    let cubeless_pool = load_cubeless_pool(100);
+    for (label, bin) in [
+        ("equity", "cubeless_money_512_512_256_256.bin"),
+        ("prob5", "cubeless_prob5_512_512_256_256.bin"),
+    ] {
+        let path = export_path(bin);
+        let (rs, mk_oracle) = open_pair(&path, false);
+        let mut sc = rs.new_scratch();
+        let mut oracle = mk_oracle();
+        let mut max_diff = 0.0f64;
+        for case in &cubeless_pool {
+            let dv_rs = rs.dice_values(&case.board, None, &mut sc).unwrap();
+            let dv_c = oracle.dice_values(&case.board, None).unwrap();
+            for k in 0..21 {
+                let d = (dv_rs[k] - dv_c[k]).abs();
+                max_diff = max_diff.max(d);
+                assert!(
+                    close_val(dv_rs[k], dv_c[k], TOL0),
+                    "{label} dice_values[{k}] mismatch: rs={} c={} diff={d}",
+                    dv_rs[k],
+                    dv_c[k]
+                );
+            }
+            let weighted: f64 = dv_rs
+                .iter()
+                .zip(puretd_search::DICE_WEIGHTS.iter())
+                .map(|(v, w)| v * w)
+                .sum();
+            let v1 = rs.value_1ply(&case.board, None, &mut sc).unwrap();
+            assert!(
+                (weighted - v1).abs() < 1e-12,
+                "{label} weighted dice_values ({weighted}) != value_1ply ({v1})"
+            );
+        }
+        eprintln!(
+            "[{label} dice_values] n={} max_diff={:.3e}",
+            cubeless_pool.len(),
+            max_diff
+        );
+    }
+
+    let (cf_pool, _) = load_cubeful_pools(100, 1);
+    let cf_path = export_path("cubeful_money_512_512_256_256.bin");
+    let (rs_cf, mk_oracle_cf) = open_pair(&cf_path, false);
+    let mut sc_cf = rs_cf.new_scratch();
+    let mut oracle_cf = mk_oracle_cf();
+    let mut max_cf_diff = 0.0f64;
+    for case in &cf_pool {
+        let dv_rs = rs_cf
+            .dice_values(&case.board, Some(case.cube), &mut sc_cf)
+            .unwrap();
+        let dv_c = oracle_cf
+            .dice_values(&case.board, Some(case.cube.to_bgc()))
+            .unwrap();
+        for k in 0..21 {
+            let d = (dv_rs[k] - dv_c[k]).abs();
+            max_cf_diff = max_cf_diff.max(d);
+            assert!(
+                close_val(dv_rs[k], dv_c[k], TOL0),
+                "cubeful dice_values[{k}] mismatch: rs={} c={} diff={d}",
+                dv_rs[k],
+                dv_c[k]
+            );
+        }
+        let weighted: f64 = dv_rs
+            .iter()
+            .zip(puretd_search::DICE_WEIGHTS.iter())
+            .map(|(v, w)| v * w)
+            .sum();
+        let v1 = rs_cf
+            .value_1ply(&case.board, Some(case.cube), &mut sc_cf)
+            .unwrap();
+        assert!(
+            (weighted - v1).abs() < 1e-12,
+            "cubeful weighted dice_values ({weighted}) != value_1ply ({v1})"
+        );
+    }
+    eprintln!(
+        "[cubeful dice_values] n={} max_diff={:.3e}",
+        cf_pool.len(),
+        max_cf_diff
+    );
+}

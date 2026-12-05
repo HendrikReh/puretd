@@ -32,7 +32,26 @@ from typing import Optional
 
 from backgammon_engine import BoardState
 from encoding import CubePerspective
-from td_agent import TerminalOutcome
+try:
+    from td_agent import TerminalOutcome
+except ModuleNotFoundError as _torch_err:
+    if _torch_err.name != "torch":
+        raise
+
+    @dataclass(frozen=True)
+    class TerminalOutcome:  # type: ignore[no-redef]
+        """Game-end outcome from the winner's perspective (torch-free fallback)."""
+        won_gammon: bool = False
+        won_backgammon: bool = False
+        cube_value: int = 1
+
+        @property
+        def game_result(self) -> int:
+            if self.won_backgammon:
+                return 3
+            if self.won_gammon:
+                return 2
+            return 1
 
 
 # ── Cube state ───────────────────────────────────────────────────────

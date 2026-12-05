@@ -1,0 +1,18 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "puretd-rs"
+version = "0.1.0"
+description = "Thin localized PyO3 harness exposing puretd-search to play_models.py, variance.py, and pytest"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = ["numpy>=1.24"]
+
+[tool.maturin]
+python-source = "python"
+module-name = "puretd_rs._puretd_rs"
+features = ["extension-module"]
+strip = false
