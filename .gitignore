@@ -56,6 +56,11 @@ third_party_opponents/opensage/opensage_bench/build/
 # Rust workspace build artifacts and exported BGNV weights
 rust/target/
 rust/**/target/
+rust/puretd-py/.venv/
+rust/puretd-py/dist/
+rust/puretd-py/*.egg-info/
+rust/puretd-py/python/puretd_rs/*.so
+rust/puretd-py/python/puretd_rs/*.pyd
 local-exports/
 
 # macOS Finder metadata

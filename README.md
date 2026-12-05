@@ -46,6 +46,7 @@ The [`rust/`](rust/Cargo.toml) workspace provides an embeddable, deterministic R
 | [`rust/puretd-sys`](rust/puretd-sys/Cargo.toml) | Zero-alloc C FFI bindings to `c_engine/bg_engine.c`, board encoders, Janowski money-cube math, mmapped bearoff tables, and an opt-in `oracle` feature linking `libpuretd` for parity tests |
 | [`rust/puretd-nn`](rust/puretd-nn/Cargo.toml) | Format-2 `"BGNV"` weight loader, 0-ULP batch-invariant sparse k-list NEON forward pass with cube-only layer-0 sharing (`cols 196..199`), reusable `EvalScratch`, and `prob5` post-processing |
 | [`rust/puretd-search`](rust/puretd-search/Cargo.toml) | Pure-Rust 0- to 2-ply expectimax (`W`/`V` recursion, `expand21` cross-roll dedup, GNUbg-style `MoveFilter`), zero-alloc mmap bearoff store (`examples/build_bearoff.rs`), 32 MiB L2/SLC transposition cache, macOS P-core / all-core `rayon` pools + `CancelToken`, full **match play** (`prob5` + built-in 25×25 Kazaross-XG2 MET + recursive match Janowski), and 14-core **truncated cubeful VR rollouts** (`RolloutPreset::{Fast, Std, Deep}`) |
+| [`rust/puretd-py`](rust/puretd-py/README.md) | Optional localized PyO3/maturin dev & benchmarking harness (`puretd_rs`) exposing `RustEngine` and `RustAgent(agents.Agent)` to `play_models.py --rust-api`, `variance.py --backend rust`, and `pytest` (excluded from core Cargo workspace builds) |
 
 ### Highlights & M4 Pro Performance
 
@@ -79,9 +80,12 @@ cargo test --release --manifest-path rust/Cargo.toml
 cargo run --release --manifest-path rust/Cargo.toml -p puretd-nn --example bench_forward
 cargo run --release --manifest-path rust/Cargo.toml -p puretd-search --example bench_2ply
 cargo run --release --manifest-path rust/Cargo.toml -p puretd-search --example bench_rollout
+
+# 5. Optional: build the localized PyO3 harness for play_models.py / variance.py (see rust/puretd-py/README.md)
+(cd rust/puretd-py && maturin develop --release)
 ```
 
-Architecture details, parity gates, and optional gated 3-ply expectimax criteria are documented in [experiments/rust_nply/PLAN.md](experiments/rust_nply/PLAN.md).
+Architecture details, parity gates, and optional gated 3-ply expectimax criteria are documented in [experiments/rust_nply/PLAN.md](experiments/rust_nply/PLAN.md). Python bindings and H2H/VR benchmarking recipes are documented in [rust/puretd-py/README.md](rust/puretd-py/README.md).
 
 ## How It Works
 
@@ -268,6 +272,7 @@ cargo test --release --manifest-path rust/Cargo.toml  # Apple Silicon Rust engin
 | Path | Description |
 |------|-------------|
 | `rust/puretd-search/` | Pure-Rust 0–2 ply expectimax engine, mmap bearoff store, 32 MiB cache, P-core / all-core rayon, match play (`prob5` + Kazaross-XG2 MET + Janowski), and 14-core truncated cubeful VR rollouts |
+| `rust/puretd-py/` | Localized PyO3/maturin Python harness (`puretd_rs`) for `play_models.py --rust-api`, `variance.py --backend rust`, and `pytest`; see [`rust/puretd-py/README.md`](rust/puretd-py/README.md) |
 | `rust/puretd-nn/` | Format-2 `BGNV` loader and 0-ULP batch-invariant sparse k-list NEON forward pass |
 | `rust/puretd-sys/` | C FFI bindings to `bg_engine.c`, encoders, bearoff/Janowski math, and opt-in `oracle` parity bindings |
 | `tools/export_bgnv_stdlib.py` | Pure-stdlib (zero-torch, zero-numpy) `.pt` → `BGNV` v2 binary exporter |

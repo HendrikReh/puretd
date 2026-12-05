@@ -38,6 +38,8 @@ SCHEMA = "puretd-money-vr-v2"
 SEED_NAMESPACE = "puretd-cubeless-vr-v1"  # fixed, so saved pair IDs replay
 _ENGINES = None
 _EXTERNAL_RUNNER = None
+_RUST_RUNNER = None
+_SINGLE_PASS = False
 
 
 def pair_seed(seed, pair_id):
@@ -47,13 +49,23 @@ def pair_seed(seed, pair_id):
 
 
 def _init_worker(paths, backend, every, cubeful=False, jacoby=True, gnubg_plies=0,
-                 native_plies=(0, 0), root_filter=0.0):
-    """`native_plies`: the search depth (0 or 1) of each native player.
+                 native_plies=(0, 0), root_filter=0.0, single_pass=False,
+                 rust_preset=None, rust_threads=1, rust_cache_mb=16):
+    """`native_plies`: the search depth (0, 1, or 2 under rust) of each native player.
     `root_filter`: their 1-ply root filter (PURETD_ROOT_FILTER), as on
     run.py's C API path. The reference is never filtered."""
-    global _ENGINES, _EXTERNAL_RUNNER
-    from experiments.head_to_head.variance_external import GNUBG_SIDES, ExternalRunner
+    global _ENGINES, _EXTERNAL_RUNNER, _RUST_RUNNER, _SINGLE_PASS
+    from experiments.head_to_head.variance_external import GNUBG_SIDES, ExternalRunner, RustRunner
     _EXTERNAL_RUNNER = None
+    _RUST_RUNNER = None
+    _SINGLE_PASS = bool(single_pass)
+    if backend == "rust":
+        _RUST_RUNNER = RustRunner(
+            paths, every, cubeful, jacoby, gnubg_plies, native_plies, root_filter,
+            single_pass=single_pass, rust_preset=rust_preset,
+            rust_threads=rust_threads, rust_cache_mb=rust_cache_mb,
+        )
+        return
     if any(p in GNUBG_SIDES for p in paths[:2]):
         _EXTERNAL_RUNNER = ExternalRunner(paths, backend, every, cubeful, jacoby, gnubg_plies,
                                           native_plies, root_filter)
@@ -66,6 +78,8 @@ def _init_worker(paths, backend, every, cubeful=False, jacoby=True, gnubg_plies=
 
 
 def _chunk(args):
+    if _RUST_RUNNER is not None:
+        return _RUST_RUNNER.chunk(args, pair_seed)
     if _EXTERNAL_RUNNER is not None:
         return _EXTERNAL_RUNNER.chunk(args, pair_seed)
     from c_api.puretd_py import Rng, game_opts, play_game
@@ -85,19 +99,28 @@ def _chunk(args):
     for i, pid in enumerate(range(start, start + count)):
         for leg, (white, black) in enumerate(((a, b), (b, a))):
             opts = leg_opts[leg]
-            outcomes, states = {}, {}
-            # Alternate timing order to limit systematic warm-cache effects.
-            for mode in ((0, 1) if (pid + leg) % 2 == 0 else (1, 0)):
+            if _SINGLE_PASS:
                 rng = Rng(pair_seed(seed, pid), a.backend)
                 t0, c0 = time.perf_counter(), time.process_time()
-                res, _ = play_game(white, black, opts, rng,
-                                   reference=ref if mode else None, vr_every=every)
-                cpu_seconds[i, mode] += time.process_time() - c0
-                seconds[i, mode] += time.perf_counter() - t0
-                outcomes[mode], states[mode] = res, rng.getstate()
-            base, vr = outcomes[0], outcomes[1]
-            if any(vr[k] != v for k, v in base.items()) or states[0] != states[1]:
-                raise RuntimeError(f"correction changed play/dice at pair {pid}, leg {leg}")
+                vr, _ = play_game(white, black, opts, rng,
+                                  reference=ref, vr_every=every)
+                cpu_seconds[i, 1] += time.process_time() - c0
+                seconds[i, 1] += time.perf_counter() - t0
+                base = vr
+            else:
+                outcomes, states = {}, {}
+                # Alternate timing order to limit systematic warm-cache effects.
+                for mode in ((0, 1) if (pid + leg) % 2 == 0 else (1, 0)):
+                    rng = Rng(pair_seed(seed, pid), a.backend)
+                    t0, c0 = time.perf_counter(), time.process_time()
+                    res, _ = play_game(white, black, opts, rng,
+                                       reference=ref if mode else None, vr_every=every)
+                    cpu_seconds[i, mode] += time.process_time() - c0
+                    seconds[i, mode] += time.perf_counter() - t0
+                    outcomes[mode], states[mode] = res, rng.getstate()
+                base, vr = outcomes[0], outcomes[1]
+                if any(vr[k] != v for k, v in base.items()) or states[0] != states[1]:
+                    raise RuntimeError(f"correction changed play/dice at pair {pid}, leg {leg}")
             sign = 1 if leg == 0 else -1
             raw[i, leg] = (sign * (1 if base["winner"] == 0 else -1)
                           * base["result"] * base["cube_value"])
@@ -164,19 +187,25 @@ def luck_estimates(raw, luck, beta=1.0, payoff_cap=None):
 
 def summarize(data, beta=1.0, payoff_cap=None):
     """Fixed-beta estimates over pairs (:func:`luck_estimates`) plus the
-    ordinary-versus-corrected timing comparison."""
+    ordinary-versus-corrected timing comparison (or single-pass timings)."""
     est = luck_estimates(data["raw"], data["luck"], beta, payoff_cap)
     wall, cpu = np.sum(data["seconds"], axis=0), np.sum(data["cpu_seconds"], axis=0)
-    if np.any(wall <= 0) or np.any(cpu <= 0):
+    single_pass = bool(wall[0] == 0.0 and cpu[0] == 0.0 and wall[1] > 0.0 and cpu[1] > 0.0)
+    if not single_pass and (np.any(wall <= 0) or np.any(cpu <= 0)):
         raise ValueError("timings must be positive")
     factor = est["variance_factor"]
     out = {k: est[k] for k in ("pairs", "games", "beta", "payoff_cap", "raw", "adjusted",
                                "correction", "luck_centering", "raw_correction_correlation",
                                "variance_factor")}
     out.update(
-        runtime_factor=float(wall[1] / wall[0]),
-        time_to_precision_gain=(factor * float(wall[0] / wall[1]) if factor is not None else None),
-        cpu_time_to_precision_gain=(factor * float(cpu[0] / cpu[1]) if factor is not None else None),
+        single_pass=single_pass,
+        runtime_factor=(None if single_pass else float(wall[1] / wall[0])),
+        time_to_precision_gain=(
+            None if (single_pass or factor is None) else factor * float(wall[0] / wall[1])
+        ),
+        cpu_time_to_precision_gain=(
+            None if (single_pass or factor is None) else factor * float(cpu[0] / cpu[1])
+        ),
         summed_worker_seconds=dict(raw=float(wall[0]), corrected=float(wall[1])),
         cpu_seconds=dict(raw=float(cpu[0]), corrected=float(cpu[1])),
         corrected_turn_fraction=float(np.sum(data["corrected"]) / np.sum(data["turns"])),
@@ -192,9 +221,9 @@ def load_runs(paths):
                 "backend", "backend_description", "every", "opening_correction",
                 "game_mode", "jacoby", "plies", "engine_sha256", "bf16", "expand_dedup",
                 "play_path", "external", "cpu_accounting", "cube_cap", "seed_namespace",
-                "root_filter")
+                "root_filter", "single_pass", "rust_preset", "janowski_opts")
     # An absent field reads as this value (runs saved before the field).
-    absent = {"root_filter": 0.0}
+    absent = {"root_filter": 0.0, "single_pass": False, "rust_preset": None, "janowski_opts": None}
     for path in paths:
         with np.load(path, allow_pickle=False) as saved:
             meta = json.loads(str(saved["metadata"]))
@@ -238,22 +267,43 @@ def _source_commit():
     return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
 
 
+def _spec_parts(spec):
+    """Split optional side prefix ('janowski:' / 'bo:') from filesystem path."""
+    for pfx in ("janowski:", "bo:"):
+        if spec.startswith(pfx):
+            return pfx, spec[len(pfx):]
+    return "", spec
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--side1", help="native model path or gnubg-ext[-full|-rootfull]; default: production 4L")
-    ap.add_argument("--side2", help="native model path or gnubg-ext[-full|-rootfull]; default: trained 3L")
+    ap.add_argument("--side1", help="native model path, janowski:<path>, bo:<path> (with --backend rust), or gnubg-ext[-full|-rootfull]; default: production 4L")
+    ap.add_argument("--side2", help="native model path, janowski:<path>, bo:<path> (with --backend rust), or gnubg-ext[-full|-rootfull]; default: trained 3L")
     ap.add_argument("--plies", type=int, default=0, help="GNU Backgammon depth (0..4)")
     ap.add_argument("--oneply1", action="store_true", help="native side1 plays at 1-ply")
     ap.add_argument("--oneply2", action="store_true", help="native side2 plays at 1-ply")
+    ap.add_argument("--plies1", type=int, choices=(0, 1, 2), default=None,
+                    help="native side1 depth (0, 1, or 2; 2 requires --backend rust)")
+    ap.add_argument("--plies2", type=int, choices=(0, 1, 2), default=None,
+                    help="native side2 depth (0, 1, or 2; 2 requires --backend rust)")
     ap.add_argument("--reference", help="default: production 4L for selected mode")
     ap.add_argument("--game-mode", choices=("cubeless-money", "cubeful-money"), default="cubeless-money")
     ap.add_argument("--jacoby", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--pairs", type=int, default=10000)
     ap.add_argument("--pair-start", type=int, default=0)
     ap.add_argument("--seed", type=int, default=20261024)
-    ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--workers", type=int, default=None,
+                    help="worker processes (default: 10 for --backend rust, 8 otherwise)")
     ap.add_argument("--chunk-pairs", type=int, default=50)
-    ap.add_argument("--backend", default="simd", choices=("simd", "ref", "cblas", "torch"))
+    ap.add_argument("--backend", default="simd", choices=("simd", "ref", "cblas", "torch", "rust"))
+    ap.add_argument("--single-pass", action="store_true",
+                    help="play each game once with luck correction active (skip dual-replay timing check)")
+    ap.add_argument("--rust-preset", choices=("analysis-1ply", "analysis-2ply", "play-2ply", "exact"),
+                    default=None, help="Rust 2-ply MoveFilter preset (default: play-2ply)")
+    ap.add_argument("--rust-threads", type=int, default=None,
+                    help="per-worker rayon threads for --backend rust (default: 1 when workers > 1)")
+    ap.add_argument("--rust-cache-mb", type=int, default=16,
+                    help="per-worker transposition cache MiB for --backend rust (default: 16)")
     ap.add_argument("--every", type=int, default=1, help="correct every Nth post-opening turn")
     ap.add_argument("--beta", type=float, default=1.0, help="fixed coefficient, never fitted here")
     ap.add_argument("--out", type=Path, help="new .npz path; JSON summary saved alongside")
@@ -270,6 +320,9 @@ def main(argv=None):
             result["gnubg_cube_clamps"] = int(data["gnubg_cube_clamps"].sum())
         print(json.dumps(result, indent=2, allow_nan=False))
         return
+    use_rust = a.backend == "rust"
+    if a.workers is None:
+        a.workers = min(10, os.cpu_count() or 1) if use_rust else 8
     cubeful = a.game_mode == "cubeful-money"
     default4, default3 = (DEFAULT_CF_4L, DEFAULT_CF_3L) if cubeful else (DEFAULT_4L, DEFAULT_3L)
     a.side1, a.side2, a.reference = a.side1 or str(default4), a.side2 or str(default3), a.reference or str(default4)
@@ -279,11 +332,22 @@ def main(argv=None):
         ap.error("--reference must be a native money model; GNU Backgammon is supported as a player")
     if not 0 <= a.plies <= 4 or (a.plies and not has_external):
         ap.error("--plies 0..4 sets GNU Backgammon depth and requires a gnubg-ext side when nonzero")
-    native_plies = [int(flag) for flag in (a.oneply1, a.oneply2)]
+    native_plies = [
+        (p if p is not None else int(flag))
+        for p, flag in ((a.plies1, a.oneply1), (a.plies2, a.oneply2))
+    ]
+    if any(n >= 2 for n in native_plies) and not use_rust:
+        ap.error("2-ply native sides require --backend rust")
     if any(n and p in GNUBG_SIDES for n, p in zip(native_plies, (a.side1, a.side2))):
-        ap.error("--oneply1/--oneply2 set a native side's depth; use --plies for GNU Backgammon")
-    from c_api.puretd_py import root_filter_from_env
-    root_filter = root_filter_from_env() if any(native_plies) else 0.0
+        ap.error("--oneply1/--oneply2/--plies1/--plies2 set a native side's depth; use --plies for GNU Backgammon")
+    if not use_rust and any(_spec_parts(s)[0] for s in (a.side1, a.side2, a.reference)):
+        ap.error("janowski: and bo: sides require --backend rust")
+    if not use_rust and (a.rust_preset is not None or a.rust_threads is not None):
+        ap.error("--rust-preset / --rust-threads require --backend rust")
+    rf_env = os.environ.get("PURETD_ROOT_FILTER", "").strip()
+    root_filter = (float(rf_env) if rf_env else 0.0) if any(n == 1 for n in native_plies) else 0.0
+    if root_filter < 0.0:
+        ap.error("PURETD_ROOT_FILTER must be >= 0")
     if a.pairs < 2 or a.pair_start < 0 or a.seed < 0 or a.workers < 1 or a.chunk_pairs < 1:
         ap.error("need >=2 pairs, nonnegative seed/start and positive workers/chunk size")
     if not 1 <= a.every <= 2**31 - 1:
@@ -301,72 +365,195 @@ def main(argv=None):
     for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
         os.environ[name] = "1"
     os.environ.setdefault("BGC_BF16", "0")
-    import torch
-    torch.set_num_threads(1)
-    from c_api.puretd_py import Engine, KIND_EQUITY, KIND_PROB5, KIND_CUBEFUL, ensure_lib, export_bin
-    lib = ensure_lib(a.backend)
-    paths = [p if p in GNUBG_SIDES else str(Path(p).resolve())
-             for p in (a.side1, a.side2, a.reference)]
-    # Export once in the parent. Spawned workers need only NumPy and the C API.
-    bins = [p if p in GNUBG_SIDES or p.endswith(".bin") else export_bin(p) for p in paths]
-    with ExitStack() as stack:
-        engines = [Engine(p, a.backend) for p in bins if p not in GNUBG_SIDES]
-        for e in engines:
-            stack.callback(e.close)
-        kinds = (KIND_CUBEFUL,) if cubeful else (KIND_EQUITY, KIND_PROB5)
-        if any(e.kind not in kinds for e in engines):
-            ap.error("all native players and the reference must match the selected money-game mode")
-        description = engines[-1].describe
-    extra_sources = ("experiments/head_to_head/variance_external.py",
-                     "third_party_opponents/gnubg/gnubg_eval.py",
-                     "third_party_opponents/gnubg/gnubg_external.py") if has_external else ()
+
+    torch_version = None
+    if not use_rust:
+        import torch
+        torch.set_num_threads(1)
+        torch_version = torch.__version__
+    else:
+        try:
+            import torch
+            torch.set_num_threads(1)
+            torch_version = torch.__version__
+        except ModuleNotFoundError:
+            pass
+
+    rust_threads = a.rust_threads if a.rust_threads is not None else (1 if a.workers > 1 else None)
+    rust_preset = a.rust_preset if a.rust_preset is not None else (
+        "play-2ply" if (use_rust and any(n == 2 for n in native_plies)) else None
+    )
+    janowski_opts = None
+
+    if use_rust:
+        import puretd_rs
+        from experiments.head_to_head.variance_external import _build_rust_side
+        resolved = []
+        bins = []
+        for s in (a.side1, a.side2, a.reference):
+            if s in GNUBG_SIDES:
+                resolved.append(s)
+                bins.append(s)
+            else:
+                pfx, raw_p = _spec_parts(s)
+                abs_p = str(Path(raw_p).resolve())
+                resolved.append(pfx + abs_p)
+                bins.append(pfx + puretd_rs.export_bgnv_cached(abs_p))
+        paths = resolved
+        # Validate every Rust side & luck reference up front (CUBEFUL reference allowed for Janowski!).
+        with ExitStack() as stack:
+            ref_pfx, ref_bin = _spec_parts(bins[2])
+            ref_ag = puretd_rs.RustAgent(
+                ref_bin, plies=0, janowski=(ref_pfx == "janowski:"),
+                bearoff=True if ref_pfx == "bo:" else None, threads=1, cache_mb=0,
+            )
+            stack.callback(ref_ag.close)
+            valid_ref_kinds = ("cubeful", "prob5jan") if cubeful else ("equity", "prob5")
+            if ref_ag.kind not in valid_ref_kinds:
+                ap.error(f"luck reference kind {ref_ag.kind!r} does not match --game-mode {a.game_mode}")
+            for side_b, nplies in zip(bins[:2], native_plies):
+                if side_b in GNUBG_SIDES:
+                    continue
+                ag = _build_rust_side(
+                    side_b, nplies, cubeful=cubeful, root_filter=root_filter,
+                    preset=rust_preset, threads=1, cache_mb=1,
+                )
+                stack.callback(ag.close)
+                valid_side_kinds = ("cubeful", "prob5jan") if cubeful else ("equity", "prob5")
+                if ag.kind not in valid_side_kinds:
+                    ap.error(f"side kind {ag.kind!r} does not match --game-mode {a.game_mode}")
+            description = ref_ag.describe
+        if any(s.startswith("janowski:") for s in paths):
+            janowski_opts = dict(
+                x=os.environ.get("JANOWSKI_X", "0.76"),
+                no_fold=os.environ.get("JANOWSKI_NO_FOLD", "0"),
+                no_fold_0ply=os.environ.get("JANOWSKI_NO_FOLD_0PLY", "0"),
+                no_bearoff=os.environ.get("JANOWSKI_NO_BEAROFF", "0"),
+                board_sanity=os.environ.get("JANOWSKI_BOARD_SANITY", "1"),
+            )
+        engine_sha = _sha(puretd_rs._puretd_rs.__file__)
+        extra_sources = ("experiments/head_to_head/variance_external.py",) + (
+            ("third_party_opponents/gnubg/gnubg_eval.py",
+             "third_party_opponents/gnubg/gnubg_external.py") if has_external else ()
+        )
+        source_files = ("experiments/head_to_head/variance.py",
+                        "rust/puretd-py/src/lib.rs",
+                        "rust/puretd-py/python/puretd_rs/agent.py") + extra_sources
+        play_path = (
+            "rust-external-roll-hook" if has_external
+            else ("rust-inproc-single-pass" if a.single_pass else "rust-inproc-dual-replay")
+        )
+        cpu_acct = (
+            ("worker+gnubg-ps" if sys.platform == "darwin" else "worker+per-mode-gnubg-proc-stat")
+            if has_external else "worker-process"
+        )
+    else:
+        from c_api.puretd_py import Engine, KIND_EQUITY, KIND_PROB5, KIND_CUBEFUL, ensure_lib, export_bin
+        lib = ensure_lib(a.backend)
+        paths = [p if p in GNUBG_SIDES else str(Path(p).resolve())
+                 for p in (a.side1, a.side2, a.reference)]
+        # Export once in the parent. Spawned workers need only NumPy and the C API.
+        bins = [p if p in GNUBG_SIDES or p.endswith(".bin") else export_bin(p) for p in paths]
+        with ExitStack() as stack:
+            engines = [Engine(p, a.backend) for p in bins if p not in GNUBG_SIDES]
+            for e in engines:
+                stack.callback(e.close)
+            kinds = (KIND_CUBEFUL,) if cubeful else (KIND_EQUITY, KIND_PROB5)
+            if any(e.kind not in kinds for e in engines):
+                ap.error("all native players and the reference must match the selected money-game mode")
+            description = engines[-1].describe
+        engine_sha = _sha(lib)
+        extra_sources = ("experiments/head_to_head/variance_external.py",
+                         "third_party_opponents/gnubg/gnubg_eval.py",
+                         "third_party_opponents/gnubg/gnubg_external.py") if has_external else ()
+        source_files = ("c_api/puretd.c", "c_api/puretd.h", "c_api/puretd_py.py",
+                        "experiments/head_to_head/variance.py") + extra_sources
+        play_path = "python-external-roll-hook" if has_external else (
+            "native-c-single-pass" if a.single_pass else "native-c"
+        )
+        cpu_acct = (
+            ("worker+gnubg-ps" if sys.platform == "darwin" else "worker+per-mode-gnubg-proc-stat")
+            if has_external else "worker-process"
+        )
+
     if external is not None:
-        external["source_sha256"] = {p: _sha(ROOT / p) for p in extra_sources}
+        ext_src = ("experiments/head_to_head/variance_external.py",
+                   "third_party_opponents/gnubg/gnubg_eval.py",
+                   "third_party_opponents/gnubg/gnubg_external.py")
+        external["source_sha256"] = {p: _sha(ROOT / p) for p in ext_src}
     meta = dict(
         schema=SCHEMA, created_utc=datetime.now(timezone.utc).isoformat(),
         game_mode=a.game_mode, jacoby=a.jacoby if cubeful else None,
         cube_cap=None, root_filter=root_filter,
         plies=[a.plies if p in GNUBG_SIDES else n for p, n in zip(paths[:2], native_plies)],
         seed=a.seed, seed_namespace=SEED_NAMESPACE,
-        play_path="python-external-roll-hook" if has_external else "native-c",
+        play_path=play_path,
+        single_pass=bool(a.single_pass),
+        rust_preset=rust_preset,
+        rust_threads=rust_threads if use_rust else None,
+        rust_cache_mb=a.rust_cache_mb if use_rust else None,
+        janowski_opts=janowski_opts,
         external=external,
-        cpu_accounting="worker+per-mode-gnubg-proc-stat" if has_external else "worker-process",
+        cpu_accounting=cpu_acct,
         pair_start=a.pair_start, pairs=a.pairs, every=a.every, opening_correction=False,
         beta=a.beta, workers=a.workers, chunk_pairs=a.chunk_pairs, backend=a.backend,
-        backend_description=description, engine_sha256=_sha(lib),
+        backend_description=description, engine_sha256=engine_sha,
         bf16=os.environ["BGC_BF16"], expand_dedup=os.environ.get("BGC_EXPAND_DEDUP", "1"),
         git_commit=_source_commit(),
-        source_sha256={p: _sha(ROOT / p) for p in
-                       ("c_api/puretd.c", "c_api/puretd.h", "c_api/puretd_py.py",
-                        "experiments/head_to_head/variance.py") + extra_sources},
-        python=sys.version, numpy=np.__version__, torch=torch.__version__,
+        source_sha256={p: _sha(ROOT / p) for p in source_files},
+        python=sys.version, numpy=np.__version__, torch=torch_version,
         platform=platform.platform(), hostname=platform.node(), argv=sys.argv,
     )
     for name, path in zip(("side1", "side2", "reference"), paths):
         meta[name] = path
-        meta[name + "_sha256"] = (hashlib.sha256(json.dumps(
-            dict(spec=path, plies=a.plies, external=external), sort_keys=True).encode()).hexdigest()
-            if path in GNUBG_SIDES else _sha(path))
+        if path in GNUBG_SIDES:
+            meta[name + "_sha256"] = hashlib.sha256(json.dumps(
+                dict(spec=path, plies=a.plies, external=external), sort_keys=True).encode()).hexdigest()
+        else:
+            pfx, raw_p = _spec_parts(path)
+            digest = _sha(raw_p)
+            meta[name + "_sha256"] = f"{pfx}{digest}" if pfx else digest
     tasks = [(a.seed, i, min(a.chunk_pairs, a.pair_start + a.pairs - i))
              for i in range(a.pair_start, a.pair_start + a.pairs, a.chunk_pairs)]
     batches, done = [], 0
     started = time.perf_counter()
     last = started
-    print(f"{a.pairs} pairs; {a.workers} workers; reference={Path(a.reference).name}; "
+    print(f"{a.pairs} pairs; {a.workers} workers; backend={a.backend}; "
+          f"single_pass={a.single_pass}; reference={Path(_spec_parts(a.reference)[1]).name}; "
           f"every={a.every}; plies={meta['plies']}", flush=True)
-    with ProcessPoolExecutor(max_workers=a.workers, mp_context=mp.get_context("spawn"),
-                             initializer=_init_worker,
-                             initargs=(bins, a.backend, a.every, cubeful, a.jacoby, a.plies,
-                                       native_plies, root_filter)) as pool:
-        futures = [pool.submit(_chunk, task) for task in tasks]
-        for f in as_completed(futures):
-            start, data = f.result()
-            batches.append((start, data))
-            done += len(data["raw"])
-            now = time.perf_counter()
-            if now - last >= 15 or done == a.pairs:
-                print(f"  {done}/{a.pairs} pairs in {now-started:.1f}s", flush=True)
-                last = now
+    if a.workers == 1:
+        _init_worker(bins, a.backend, a.every, cubeful, a.jacoby, a.plies,
+                     native_plies, root_filter, a.single_pass, rust_preset,
+                     rust_threads or 1, a.rust_cache_mb)
+        try:
+            for task in tasks:
+                start, data = _chunk(task)
+                batches.append((start, data))
+                done += len(data["raw"])
+                now = time.perf_counter()
+                if now - last >= 15 or done == a.pairs:
+                    print(f"  {done}/{a.pairs} pairs in {now-started:.1f}s", flush=True)
+                    last = now
+        finally:
+            if _RUST_RUNNER is not None:
+                _RUST_RUNNER.close()
+    else:
+        with ProcessPoolExecutor(
+            max_workers=a.workers, mp_context=mp.get_context("spawn"),
+            initializer=_init_worker,
+            initargs=(bins, a.backend, a.every, cubeful, a.jacoby, a.plies,
+                      native_plies, root_filter, a.single_pass, rust_preset,
+                      rust_threads or 1, a.rust_cache_mb),
+        ) as pool:
+            futures = [pool.submit(_chunk, task) for task in tasks]
+            for f in as_completed(futures):
+                start, data = f.result()
+                batches.append((start, data))
+                done += len(data["raw"])
+                now = time.perf_counter()
+                if now - last >= 15 or done == a.pairs:
+                    print(f"  {done}/{a.pairs} pairs in {now-started:.1f}s", flush=True)
+                    last = now
     batches.sort(key=lambda item: item[0])
     data = {k: np.concatenate([d[k] for _, d in batches]) for k in batches[0][1]}
     meta["wall_seconds_including_replays"] = time.perf_counter() - started

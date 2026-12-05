@@ -1,0 +1,27 @@
+[package]
+name = "puretd-py"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Thin localized PyO3 dev/benchmark harness for puretd-search"
+publish = false
+
+[lib]
+name = "_puretd_rs"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+puretd-nn = { path = "../puretd-nn" }
+puretd-search = { path = "../puretd-search" }
+puretd-sys = { path = "../puretd-sys" }
+pyo3 = { version = "0.25", features = ["abi3-py310"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "none"

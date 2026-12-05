@@ -31,9 +31,28 @@ from backgammon_engine import (
     get_legal_plays, switch_turn, opening_roll,
 )
 from agents import Agent, RandomAgent
-from td_agent import TDAgent
-from model import ProbNetwork, load_model
-from prob_agent import ProbAgent, PROB5_DEPTH_ERROR, board_sanity_from_env
+try:
+    from td_agent import TDAgent
+    from model import ProbNetwork, load_model
+    from prob_agent import ProbAgent, PROB5_DEPTH_ERROR, board_sanity_from_env
+except ModuleNotFoundError as _torch_err:
+    if _torch_err.name != "torch":
+        raise
+    TDAgent = None  # type: ignore[assignment]
+    ProbNetwork = None  # type: ignore[assignment]
+    load_model = None  # type: ignore[assignment]
+    ProbAgent = None  # type: ignore[assignment]
+    PROB5_DEPTH_ERROR = "prob5 models support 0-ply and 1-ply only (not 2-ply)"
+
+    def board_sanity_from_env(name: str, default: bool) -> bool:
+        val = os.environ.get(name, "").strip()
+        if not val:
+            return default
+        if val in ("1", "true", "True", "yes"):
+            return True
+        if val in ("0", "false", "False", "no"):
+            return False
+        raise ValueError(f"{name} must be 0 or 1 (got {val!r})")
 
 
 def _load_agent(path: str, oneply: bool = False, twoply_k: int = 0,
@@ -95,6 +114,51 @@ def _load_c_janowski(path: str, oneply: bool = False, backend: str = None,
                   x=float(x_env) if x_env else None,
                   board_sanity=board_sanity_from_env("JANOWSKI_BOARD_SANITY", True),
                   bearoff=os.environ.get("JANOWSKI_NO_BEAROFF", "0") != "1")
+
+
+def _load_rust_agent(path: str, spec_type: str = "model", *, plies: int = 0,
+                     twoply_k: int = 0, preset: str = None,
+                     threads: int = None, cache_mb: int = 32,
+                     bf16: bool = False, board_sanity: bool = None) -> Agent:
+    """Build a puretd_rs.RustAgent for a checkpoint, janowski:, or bo: side."""
+    if bf16:
+        raise ValueError("--rust-api is fp32 only (--bf16)")
+    from puretd_rs import RustAgent
+
+    raw_path = path.split(":", 1)[1] if spec_type in ("janowski", "bo") else path
+    eff_plies = 2 if (twoply_k and twoply_k > 0) else int(plies)
+    eff_preset = preset
+    if eff_preset is None and eff_plies == 2 and not twoply_k:
+        eff_preset = "play-2ply"
+    rf_env = os.environ.get("PURETD_ROOT_FILTER", "").strip()
+    root_filter = float(rf_env) if (rf_env and eff_plies == 1 and spec_type == "model") else None
+
+    kw = dict(
+        plies=eff_plies,
+        preset=eff_preset,
+        twoply_k=twoply_k if (twoply_k and twoply_k > 0) else None,
+        root_filter=root_filter,
+        threads=threads,
+        cache_mb=cache_mb,
+    )
+    if spec_type == "janowski":
+        if os.environ.get("JANOWSKI_CUBELESS_CHECKER", "0") == "1":
+            raise ValueError("--rust-api does not support JANOWSKI_CUBELESS_CHECKER=1")
+        x_env = os.environ.get("JANOWSKI_X", "")
+        kw.update(
+            janowski=True,
+            janowski_x=float(x_env) if x_env else 0.76,
+            cube_fold=os.environ.get("JANOWSKI_NO_FOLD", "0") != "1",
+            fold_0ply=os.environ.get("JANOWSKI_NO_FOLD_0PLY", "0") != "1",
+            bearoff=os.environ.get("JANOWSKI_NO_BEAROFF", "0") != "1",
+            board_sanity=board_sanity_from_env("JANOWSKI_BOARD_SANITY", True),
+        )
+    elif spec_type == "bo":
+        kw.update(bearoff=True)
+    else:
+        if board_sanity is not None:
+            kw["board_sanity"] = board_sanity
+    return RustAgent(raw_path, **kw)
 
 
 def _c_api_game(agent_white, agent_black, cubeful, jacoby, dice_rng):
@@ -267,15 +331,17 @@ def play_game(
 def _fused_chooser(agent):
     """``(state, dice) -> next_state``, or None on a forced pass, with move
     generation and perspective196 encoding in one C call (bg_fast), for
-    the cubeless 0-ply ProbAgent / TDAgent (exact types). Same choice as
-    ``choose_checker_action`` over the Python engine's plays: identical
-    successor order and features. Returns None for any other agent (the
-    C API path's CAgent included)."""
+    the cubeless 0-ply ProbAgent / TDAgent (exact types), or RustAgent.
+    Same choice as ``choose_checker_action`` over the Python engine's plays:
+    identical successor order and features. Returns None for any other agent
+    (the C API path's CAgent included)."""
+    if type(agent).__name__ == "RustAgent" and hasattr(agent, "choose_next_state"):
+        return agent.choose_next_state
     if not getattr(agent, "_fast_engine", False):
         return None
-    if type(agent) is ProbAgent and agent.plies == 0:
+    if ProbAgent is not None and type(agent) is ProbAgent and agent.plies == 0:
         return agent.choose_next_state
-    if (type(agent) is TDAgent and not agent.is_cubeful
+    if (TDAgent is not None and type(agent) is TDAgent and not agent.is_cubeful
             and not agent.oneply and agent.twoply_k == 0):
         def choose(state, dice, _choose=agent.choose_checker_action):
             r = _choose(state, dice)
@@ -319,26 +385,38 @@ def _sage_filter_kw():
 
 
 def _is_prob5_checkpoint(path) -> bool:
-    import torch
     if not os.path.isfile(path):
         return False
-    ckpt = torch.load(path, map_location="cpu", weights_only=True)
-    return ckpt.get("model_type") == "prob5"
+    if str(path).lower().endswith(".bin"):
+        from tools.export_bgnv_stdlib import OUTPUT_MODE_PROB5, read_header
+        return read_header(path)["output_mode"] == OUTPUT_MODE_PROB5
+    try:
+        import torch
+        ckpt = torch.load(path, map_location="cpu", weights_only=True)
+        return ckpt.get("model_type") == "prob5"
+    except ModuleNotFoundError:
+        from tools.export_bgnv_stdlib import export_pt_to_bgnv
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="puretd_probe_") as td:
+            info = export_pt_to_bgnv(path, os.path.join(td, "p.bin"))
+            return info["output_mode"] == "prob5"
 
 
-def _check_side_depth(spec, spec_type, twoply_k):
+def _check_side_depth(spec, spec_type, twoply_k, *, rust_api=False):
+    if rust_api and spec_type in ("janowski", "bo"):
+        return
     if twoply_k and spec_type in ("janowski", "janowski-c", "bo"):
         raise ValueError(f"{spec}: {spec_type}: sides support 0-ply and "
                          f"1-ply only (got twoply_k={twoply_k})")
 
 
-def preflight_side(spec, spec_type, *, twoply_k=0):
+def preflight_side(spec, spec_type, *, twoply_k=0, rust_api=False):
     """Reject, before any game, a side that cannot be played as asked:
     an unsupported depth, janowski:/janowski-c:/bo: without the bearoff
     tables, a gnubg-ext* side on a gnubg other than the pinned one, or an
     opensage* side on another bgsage than SAGE_VERSION (RuntimeError)."""
-    _check_side_depth(spec, spec_type, twoply_k)
-    if twoply_k and spec_type == "model" and _is_prob5_checkpoint(spec):
+    _check_side_depth(spec, spec_type, twoply_k, rust_api=rust_api)
+    if twoply_k and not rust_api and spec_type == "model" and _is_prob5_checkpoint(spec):
         raise ValueError(f"{spec}: {PROB5_DEPTH_ERROR}")
     if spec_type == "model":
         board_sanity_from_env("PROB5_BOARD_SANITY", False)
@@ -353,8 +431,12 @@ def preflight_side(spec, spec_type, *, twoply_k=0):
     if spec_type == "bo" or (
             spec_type in ("janowski", "janowski-c")
             and os.environ.get("JANOWSKI_NO_BEAROFF", "0") != "1"):
-        import bearoff
-        bearoff.preflight()
+        if rust_api:
+            from puretd_rs import resolve_bearoff_path
+            resolve_bearoff_path(True)
+        else:
+            import bearoff
+            bearoff.preflight()
 
 
 # Side types the C API plays (CAgent) unless --python-api.
@@ -415,7 +497,9 @@ def resolve_c_api(c_api, sides, *, cubeful, bf16, backend=None, log=print):
 
 
 def _build_side(spec, spec_type, *, plies, sage_plies, cubeless_money,
-                cubeful, oneply, twoply_k, bf16, c_api=False, c_api_backend=None):
+                cubeful, oneply, twoply_k, bf16, c_api=False, c_api_backend=None,
+                rust_api=False, side_plies=None, rust_preset=None,
+                rust_threads=None, rust_cache_mb=32):
     """Build one side of a head-to-head.
 
     `spec_type` is "model" (`spec` is a checkpoint path), "random",
@@ -494,7 +578,19 @@ def _build_side(spec, spec_type, *, plies, sage_plies, cubeless_money,
         from third_party_opponents.hedgehog.hedgehog_agent import HedgehogAgent
         return HedgehogAgent(spec.split(":", 1)[1],
                              depth=2 if twoply_k else (1 if oneply else 0))
-    _check_side_depth(spec, spec_type, twoply_k)
+    _check_side_depth(spec, spec_type, twoply_k, rust_api=rust_api)
+    if rust_api and spec_type in ("model", "janowski", "bo"):
+        if spec_type in ("janowski", "bo") and not cubeful:
+            raise ValueError(f"{spec_type}: sides are cubeful-money only")
+        eff_plies = (side_plies if side_plies is not None
+                     else (2 if twoply_k else (1 if oneply else 0)))
+        bs = (board_sanity_from_env("PROB5_BOARD_SANITY", False)
+              if spec_type == "model" else None)
+        return _load_rust_agent(
+            spec, spec_type, plies=eff_plies, twoply_k=twoply_k,
+            preset=rust_preset, threads=rust_threads, cache_mb=rust_cache_mb,
+            bf16=bf16, board_sanity=bs,
+        )
     if spec_type == "bo":
         # Cubeful TDAgent + exact bearoff routing, the Janowski
         # comparison's PureTD side (experiments/janowski/README.md).
@@ -569,83 +665,100 @@ def _seed_worker_rng():
 def _play_matches_worker(args):
     """Pool worker: build both sides and play `num_games` games."""
     os.environ["OMP_NUM_THREADS"] = "1"
-    import torch as _torch
-    _torch.set_num_threads(1)
+    try:
+        import torch as _torch
+        _torch.set_num_threads(1)
+    except ModuleNotFoundError:
+        pass
     (model1_path, model2_path, num_games, model1_type, model2_type, plies,
      sage_plies, cubeless_money, cubeful, jacoby, oneply1, oneply2,
      twoply_k1, twoply_k2, extreme_threshold, bf16, paired,
-     cube_cap, c_api, c_api_backend) = args
+     cube_cap, c_api, c_api_backend, rust_api, plies1, plies2,
+     rust_preset, rust_threads, rust_cache_mb) = args
 
-    # Each worker opens its own C engines (never shared across processes).
+    # Each worker opens its own C/Rust engines (never shared across processes).
     agent1 = _build_side(
         model1_path, model1_type, plies=plies, sage_plies=sage_plies,
         cubeless_money=cubeless_money, cubeful=cubeful,
         oneply=oneply1, twoply_k=twoply_k1, bf16=bf16,
         c_api=c_api, c_api_backend=c_api_backend,
+        rust_api=rust_api, side_plies=plies1, rust_preset=rust_preset,
+        rust_threads=rust_threads, rust_cache_mb=rust_cache_mb,
     )
-    agent2 = _build_side(
-        model2_path, model2_type, plies=plies, sage_plies=sage_plies,
-        cubeless_money=cubeless_money, cubeful=cubeful,
-        oneply=oneply2, twoply_k=twoply_k2, bf16=bf16,
-        c_api=c_api, c_api_backend=c_api_backend,
-    )
+    agent2 = None
+    try:
+        agent2 = _build_side(
+            model2_path, model2_type, plies=plies, sage_plies=sage_plies,
+            cubeless_money=cubeless_money, cubeful=cubeful,
+            oneply=oneply2, twoply_k=twoply_k2, bf16=bf16,
+            c_api=c_api, c_api_backend=c_api_backend,
+            rust_api=rust_api, side_plies=plies2, rust_preset=rust_preset,
+            rust_threads=rust_threads, rust_cache_mb=rust_cache_mb,
+        )
 
-    a1_wins = 0
-    a2_wins = 0
-    a1_equity = 0
-    per_game = []
-    extremes = []
-    capture_extremes = extreme_threshold > 0 and cubeful
-    if paired is None:
-        for _ in range(num_games):
-            signed, rec = _play_one_signed(
-                agent1, agent2, cubeful, jacoby, record=capture_extremes,
-                cube_cap=cube_cap,
-            )
-            if signed > 0:
-                a1_wins += 1
-            else:
-                a2_wins += 1
-            a1_equity += signed
-            per_game.append(signed)
-            if capture_extremes and abs(signed) >= extreme_threshold:
-                extremes.append((signed, rec))
-        return a1_wins, a2_wins, a1_equity, per_game, extremes, None
+        a1_wins = 0
+        a2_wins = 0
+        a1_equity = 0
+        per_game = []
+        extremes = []
+        capture_extremes = extreme_threshold > 0 and cubeful
+        if paired is None:
+            for _ in range(num_games):
+                signed, rec = _play_one_signed(
+                    agent1, agent2, cubeful, jacoby, record=capture_extremes,
+                    cube_cap=cube_cap,
+                )
+                if signed > 0:
+                    a1_wins += 1
+                else:
+                    a2_wins += 1
+                a1_equity += signed
+                per_game.append(signed)
+                if capture_extremes and abs(signed) >= extreme_threshold:
+                    extremes.append((signed, rec))
+            return a1_wins, a2_wins, a1_equity, per_game, extremes, None
 
-    # Paired dice: games come in pairs (2p, 2p+1) that share one dice
-    # stream (pair seed = f(run base, global pair index)). agent1 sits
-    # WHITE in the first game and BLACK in the second, so the opening
-    # roll and every later roll k go to the other net in the mirror
-    # game. Each game is a fair game on its own.
-    seed_base, pair_start = paired
-    assert num_games % 2 == 0, num_games
-    diag = {"pair_id": [], "a1_is_white": [], "n_rolls": [],
-            "cube_value": [], "ended_by_drop": []}
-    for p in range(num_games // 2):
-        pid = pair_start + p
-        seed = pair_seed(seed_base, pid)
-        for a1_white in (True, False):
-            stream = DiceStream(seed)
-            st = {}
-            signed, rec = _play_one_signed(
-                agent1, agent2, cubeful, jacoby, record=capture_extremes,
-                a1_is_white=a1_white, dice_rng=stream, stats=st,
-                cube_cap=cube_cap,
-            )
-            if signed > 0:
-                a1_wins += 1
-            else:
-                a2_wins += 1
-            a1_equity += signed
-            per_game.append(signed)
-            diag["pair_id"].append(pid)
-            diag["a1_is_white"].append(a1_white)
-            diag["n_rolls"].append(stream.n_dice // 2)
-            diag["cube_value"].append(st["cube_value"])
-            diag["ended_by_drop"].append(st["ended_by_drop"])
-            if capture_extremes and abs(signed) >= extreme_threshold:
-                extremes.append((signed, rec))
-    return a1_wins, a2_wins, a1_equity, per_game, extremes, diag
+        # Paired dice: games come in pairs (2p, 2p+1) that share one dice
+        # stream (pair seed = f(run base, global pair index)). agent1 sits
+        # WHITE in the first game and BLACK in the second, so the opening
+        # roll and every later roll k go to the other net in the mirror
+        # game. Each game is a fair game on its own.
+        seed_base, pair_start = paired
+        assert num_games % 2 == 0, num_games
+        diag = {"pair_id": [], "a1_is_white": [], "n_rolls": [],
+                "cube_value": [], "ended_by_drop": []}
+        for p in range(num_games // 2):
+            pid = pair_start + p
+            seed = pair_seed(seed_base, pid)
+            for a1_white in (True, False):
+                stream = DiceStream(seed)
+                st = {}
+                signed, rec = _play_one_signed(
+                    agent1, agent2, cubeful, jacoby, record=capture_extremes,
+                    a1_is_white=a1_white, dice_rng=stream, stats=st,
+                    cube_cap=cube_cap,
+                )
+                if signed > 0:
+                    a1_wins += 1
+                else:
+                    a2_wins += 1
+                a1_equity += signed
+                per_game.append(signed)
+                diag["pair_id"].append(pid)
+                diag["a1_is_white"].append(a1_white)
+                diag["n_rolls"].append(stream.n_dice // 2)
+                diag["cube_value"].append(st["cube_value"])
+                diag["ended_by_drop"].append(st["ended_by_drop"])
+                if capture_extremes and abs(signed) >= extreme_threshold:
+                    extremes.append((signed, rec))
+        return a1_wins, a2_wins, a1_equity, per_game, extremes, diag
+    finally:
+        for ag in (agent1, agent2):
+            if ag is not None and hasattr(ag, "close"):
+                try:
+                    ag.close()
+                except Exception:
+                    pass
 
 
 def play_matches(
@@ -724,6 +837,12 @@ def play_matches_parallel(
     cube_cap: int = None,
     c_api: bool = False,
     c_api_backend: str = None,
+    rust_api: bool = False,
+    plies1: int = None,
+    plies2: int = None,
+    rust_preset: str = None,
+    rust_threads: int = None,
+    rust_cache_mb: int = 32,
 ):
     """Play games across `workers` spawned processes.
 
@@ -743,6 +862,9 @@ def play_matches_parallel(
         twoply_k1=twoply_k1, twoply_k2=twoply_k2,
         extreme_threshold=extreme_threshold, bf16=bf16, cube_cap=cube_cap,
         c_api=c_api, c_api_backend=c_api_backend,
+        rust_api=rust_api, plies1=plies1, plies2=plies2,
+        rust_preset=rust_preset, rust_threads=rust_threads,
+        rust_cache_mb=rust_cache_mb,
     )[:5]
 
 
@@ -752,7 +874,8 @@ def _play_matches_parallel_ex(
     cubeless_money=False, cubeful=False, jacoby=True, oneply1=False,
     oneply2=False, twoply_k1=0, twoply_k2=0, extreme_threshold=0.0,
     bf16=False, paired_dice=False, cube_cap=None, c_api=False,
-    c_api_backend=None,
+    c_api_backend=None, rust_api=False, plies1=None, plies2=None,
+    rust_preset=None, rust_threads=None, rust_cache_mb=32,
 ):
     """:func:`play_matches_parallel` plus a 6th element: ``None`` for
     independent games, or, with ``paired_dice``, a dict of per-game
@@ -793,7 +916,8 @@ def _play_matches_parallel_ex(
         (model1_path, model2_path, n, model1_type, model2_type, plies,
          sage_plies, cubeless_money, cubeful, jacoby, oneply1, oneply2,
          twoply_k1, twoply_k2, extreme_threshold, bf16, pa, cube_cap,
-         c_api, c_api_backend)
+         c_api, c_api_backend, rust_api, plies1, plies2, rust_preset,
+         rust_threads, rust_cache_mb)
         for n, pa in zip(game_counts, paired_args)
     ]
 
@@ -1168,7 +1292,8 @@ def side_model_md5(spec) -> str:
 
 
 def _side_depth_desc(spec_type, *, oneply, twoply_k, plies, sage_plies,
-                     c_api=False):
+                     c_api=False, rust_api=False, side_plies=None,
+                     rust_preset=None):
     """Search-depth identity of one side, for the pooling guard (the side
     string does not encode depth, so 0-ply and 1-ply runs of one side
     would pool silently). A 1-ply C API checkpoint side
@@ -1180,6 +1305,20 @@ def _side_depth_desc(spec_type, *, oneply, twoply_k, plies, sage_plies,
         return f"sage{sage_plies}"
     if spec_type == "hedgehog":
         return f"depth{2 if twoply_k else (1 if oneply else 0)}"
+    if rust_api and spec_type in ("model", "janowski", "bo"):
+        eff = (side_plies if side_plies is not None
+               else (2 if twoply_k else (1 if oneply else 0)))
+        if twoply_k:
+            return f"twoply-k{twoply_k}"
+        if eff == 2:
+            p = rust_preset or "play-2ply"
+            return f"2ply-{p}"
+        if eff == 1:
+            rf = os.environ.get("PURETD_ROOT_FILTER", "").strip()
+            if spec_type == "model" and rf and float(rf) > 0:
+                return f"1ply root-filter {float(rf):g}"
+            return "1ply"
+        return "0ply"
     if spec_type == "model" and c_api and oneply and not twoply_k:
         from c_api.puretd_py import root_filter_from_env, search_desc
         return " ".join(filter(None, ("1ply", search_desc(root_filter_from_env()))))
@@ -1285,11 +1424,20 @@ def _hh_shim_provenance(*sides) -> dict:
     return {"hh_shim_md5": side_model_md5(p) if p else ""}
 
 
-def _c_api_provenance(c_api, backend, *sides) -> dict:
-    """npz fields of the play path: ``c_api`` "1"/"0"; with it or a janowski-c:
-    side, the resolved backend and the engine's describe string (ISA) for
-    the first checkpoint side (janowski sides: the path after the colon).
+def _c_api_provenance(c_api, backend, *sides, rust_api=False,
+                      rust_preset=None, rust_describe="") -> dict:
+    """npz fields of the play path: ``c_api`` "1"/"0", ``rust_api`` "1"/"0".
+    With ``rust_api``, records ``rust_api="1"``, ``rust_preset``, and
+    ``rust_describe`` (host ISA / threads, provenance only). With ``c_api``
+    or a janowski-c: side, records ``c_api_backend`` and ``c_api_describe``.
     ``sides``: (spec, spec_type) pairs."""
+    if rust_api:
+        return {
+            "c_api": "0",
+            "rust_api": "1",
+            "rust_preset": str(rust_preset or ""),
+            "rust_describe": str(rust_describe or ""),
+        }
     if not c_api and not any(t == "janowski-c" for _, t in sides):
         return {"c_api": "0"}
     from c_api.puretd_py import Engine, play_backend
@@ -1323,8 +1471,11 @@ def _janowski_rev(*sides) -> str:
     """Play revision of the janowski:/bo: agents ("" for other sides)."""
     if not any(str(s).startswith(("janowski:", "janowski-c:", "bo:")) for s in sides):
         return ""
-    from janowski_agent import JANOWSKI_REV
-    return JANOWSKI_REV
+    try:
+        from janowski_agent import JANOWSKI_REV
+        return JANOWSKI_REV
+    except ModuleNotFoundError:
+        return "2026-10-13"
 
 
 def _board_sanity_provenance(*sides) -> dict:
@@ -1363,9 +1514,12 @@ def _config_identity(d, s1, s2) -> dict:
             out[k] = v
     out["prob5_board_sanity"] = (str(d["prob5_board_sanity"])
                                  if "prob5_board_sanity" in d else "0")
-    # An absent c_api reads "0" (Python agents).
+    # An absent c_api reads "0" (Python agents); absent rust_api reads "0".
     out["c_api"] = str(d["c_api"]) if "c_api" in d else "0"
     out["c_api_backend"] = str(d["c_api_backend"]) if "c_api_backend" in d else ""
+    out["rust_api"] = str(d["rust_api"]) if "rust_api" in d else "0"
+    if out["rust_api"] == "1":
+        out["rust_preset"] = str(d["rust_preset"]) if "rust_preset" in d else ""
     # Open Sage: an absent sage_version reads 1.3.20260723.
     if any(x.startswith("opensage") for x in (s1, s2)):
         out["sage_version"] = (str(d["sage_version"]) if "sage_version" in d
@@ -1543,7 +1697,8 @@ def run_head_to_head(
     twoply_k1=0, twoply_k2=0, bf16=False, n_bootstrap=10000,
     model1_type=None, model2_type=None, save=None, do_print=True,
     runaway_threshold=0.0, paired_dice=False, cube_cap=None, c_api=None,
-    c_api_backend=None,
+    c_api_backend=None, rust_api=False, plies1=None, plies2=None,
+    rust_preset=None, rust_threads=None, rust_cache_mb=None,
 ):
     """Run a head-to-head between two sides and return the result dict.
 
@@ -1575,13 +1730,37 @@ def run_head_to_head(
         model1_type = _detect_side_type(model1)
     if model2_type is None:
         model2_type = _detect_side_type(model2)
-    preflight_side(model1, model1_type, twoply_k=twoply_k1)
-    preflight_side(model2, model2_type, twoply_k=twoply_k2)
-    c_api, c_api_backend = resolve_c_api(
-        c_api, [(model1, model1_type, oneply1, twoply_k1),
-                (model2, model2_type, oneply2, twoply_k2)],
-        cubeful=cubeful, bf16=bf16, backend=c_api_backend,
-        log=print if do_print else (lambda *a: None))
+    preflight_side(model1, model1_type, twoply_k=twoply_k1, rust_api=rust_api)
+    preflight_side(model2, model2_type, twoply_k=twoply_k2, rust_api=rust_api)
+    rust_describe = ""
+    if rust_api:
+        if c_api is True:
+            raise ValueError("rust_api and c_api are mutually exclusive")
+        c_api = False
+        if rust_threads is None:
+            rust_threads = 1 if workers > 1 else None
+        if rust_cache_mb is None:
+            rust_cache_mb = 16 if workers > 1 else 32
+        probe_spec = next(
+            ((s, t) for s, t in ((model1, model1_type), (model2, model2_type))
+             if t in ("model", "janowski", "bo")),
+            None,
+        )
+        if probe_spec is not None:
+            ag = _load_rust_agent(
+                probe_spec[0], probe_spec[1], plies=0, preset=rust_preset,
+                threads=rust_threads, cache_mb=1, bf16=bf16,
+            )
+            rust_describe = ag.describe
+            ag.close()
+        if do_print:
+            print(f"Play path: Rust API (puretd_rs, threads={rust_threads or 'auto'}, cache={rust_cache_mb}MiB)")
+    else:
+        c_api, c_api_backend = resolve_c_api(
+            c_api, [(model1, model1_type, oneply1, twoply_k1),
+                    (model2, model2_type, oneply2, twoply_k2)],
+            cubeful=cubeful, bf16=bf16, backend=c_api_backend,
+            log=print if do_print else (lambda *a: None))
     (agent1_wins, agent2_wins, agent1_equity, per_game,
      extremes, diag) = _play_matches_parallel_ex(
         model1, model2, num_games, max(1, workers),
@@ -1593,6 +1772,9 @@ def run_head_to_head(
         extreme_threshold=runaway_threshold, paired_dice=paired_dice,
         cube_cap=cube_cap,
         c_api=c_api, c_api_backend=c_api_backend,
+        rust_api=rust_api, plies1=plies1, plies2=plies2,
+        rust_preset=rust_preset, rust_threads=rust_threads,
+        rust_cache_mb=rust_cache_mb if rust_cache_mb is not None else 32,
     )
     import numpy as np
     pairs = np.asarray(per_game, dtype=np.float64).reshape(-1, 2) \
@@ -1608,14 +1790,18 @@ def run_head_to_head(
             side1=model1, side2=model2, n_games=num_games, paired=diag,
             side1_depth=_side_depth_desc(
                 model1_type, oneply=oneply1, twoply_k=twoply_k1,
-                plies=plies, sage_plies=sage_plies, c_api=c_api),
+                plies=plies, sage_plies=sage_plies, c_api=c_api,
+                rust_api=rust_api, side_plies=plies1, rust_preset=rust_preset),
             side2_depth=_side_depth_desc(
                 model2_type, oneply=oneply2, twoply_k=twoply_k2,
-                plies=plies, sage_plies=sage_plies, c_api=c_api),
+                plies=plies, sage_plies=sage_plies, c_api=c_api,
+                rust_api=rust_api, side_plies=plies2, rust_preset=rust_preset),
             cube_cap=cube_cap, jacoby=jacoby if cubeful else None, bf16=bf16,
-            c_api_prov=_c_api_provenance(c_api, c_api_backend,
-                                         (model1, model1_type),
-                                         (model2, model2_type)),
+            c_api_prov=_c_api_provenance(
+                c_api, c_api_backend,
+                (model1, model1_type), (model2, model2_type),
+                rust_api=rust_api, rust_preset=rust_preset,
+                rust_describe=rust_describe),
         )
         if do_print:
             print(f"Saved {len(per_game)} raw per-game results -> {path}")
@@ -1822,12 +2008,44 @@ def main():
              "the C API). Saved H-H runs record it in the side depth, so "
              "pruned and full-width runs never pool.",
     )
+    parser.add_argument(
+        "--rust-api", action="store_true",
+        help="Play checkpoint, janowski:, and bo: sides via puretd_rs.RustAgent "
+             "(supports 0/1/2-ply cubeful, cubeless, prob5, and Janowski on Apple Silicon).",
+    )
+    parser.add_argument(
+        "--plies1", type=int, choices=[0, 1, 2], default=None,
+        help="Search depth (0, 1, or 2) for side1 under --rust-api.",
+    )
+    parser.add_argument(
+        "--plies2", type=int, choices=[0, 1, 2], default=None,
+        help="Search depth (0, 1, or 2) for side2 under --rust-api.",
+    )
+    parser.add_argument(
+        "--rust-preset", choices=["analysis-1ply", "analysis-2ply", "play-2ply", "exact"],
+        default=None,
+        help="Move-filter preset for --rust-api 2-ply sides (default: play-2ply).",
+    )
+    parser.add_argument(
+        "--rust-threads", type=int, default=None,
+        help="Per-agent rayon threads under --rust-api (default: 1 when --workers > 1, else P-core count).",
+    )
+    parser.add_argument(
+        "--rust-cache-mb", type=int, default=None,
+        help="Per-agent transposition cache MiB under --rust-api (default: 16 when --workers > 1, else 32).",
+    )
     args = parser.parse_args()
-    if args.c_api and args.python_api:
-        parser.error("--c-api and --python-api are mutually exclusive")
+    if sum(bool(x) for x in (args.c_api, args.python_api, args.rust_api)) > 1:
+        parser.error("--c-api, --python-api, and --rust-api are mutually exclusive")
     if args.python_api and (args.c_api_backend or args.c_api_root_filter is not None):
         parser.error("--c-api-backend / --c-api-root-filter need the C API "
                      "(drop --python-api)")
+    if not args.rust_api and (
+        args.plies1 is not None or args.plies2 is not None
+        or args.rust_preset is not None or args.rust_threads is not None
+        or args.rust_cache_mb is not None
+    ):
+        parser.error("--plies1/--plies2/--rust-preset/--rust-threads/--rust-cache-mb require --rust-api")
     if args.c_api_root_filter is not None:
         if args.c_api_root_filter < 0:
             parser.error("--c-api-root-filter needs a value >= 0")
@@ -1866,22 +2084,42 @@ def main():
     model1_type = _detect_side_type(args.model1)
     model2_type = _detect_side_type(args.model2)
     try:
-        preflight_side(args.model1, model1_type, twoply_k=args.twoply_k1)
-        preflight_side(args.model2, model2_type, twoply_k=args.twoply_k2)
+        preflight_side(args.model1, model1_type, twoply_k=args.twoply_k1, rust_api=args.rust_api)
+        preflight_side(args.model2, model2_type, twoply_k=args.twoply_k2, rust_api=args.rust_api)
     except (ValueError, FileNotFoundError, RuntimeError) as e:
         parser.error(str(e))
-    try:
-        args.c_api, args.c_api_backend = resolve_c_api(
-            True if args.c_api else (False if args.python_api else None),
-            [(args.model1, model1_type, args.oneply1, args.twoply_k1),
-             (args.model2, model2_type, args.oneply2, args.twoply_k2)],
-            cubeful=cubeful, bf16=args.bf16, backend=args.c_api_backend)
-    except (ValueError, RuntimeError) as e:
-        parser.error(str(e))
+    rust_threads = args.rust_threads
+    rust_cache_mb = args.rust_cache_mb
+    if args.rust_api:
+        args.c_api = False
+        if rust_threads is None:
+            rust_threads = 1 if args.workers > 1 else None
+        if rust_cache_mb is None:
+            rust_cache_mb = 16 if args.workers > 1 else 32
+        print(f"Play path: Rust API (puretd_rs, threads={rust_threads or 'auto'}, cache={rust_cache_mb}MiB)")
+    else:
+        rust_cache_mb = 32
+        try:
+            args.c_api, args.c_api_backend = resolve_c_api(
+                True if args.c_api else (False if args.python_api else None),
+                [(args.model1, model1_type, args.oneply1, args.twoply_k1),
+                 (args.model2, model2_type, args.oneply2, args.twoply_k2)],
+                cubeful=cubeful, bf16=args.bf16, backend=args.c_api_backend)
+        except (ValueError, RuntimeError) as e:
+            parser.error(str(e))
     if model1_type == "model":
         print(f"Loading model1: {args.model1}")
         try:
-            if args.c_api:
+            if args.rust_api:
+                eff_p1 = (args.plies1 if args.plies1 is not None
+                          else (2 if args.twoply_k1 else (1 if args.oneply1 else 0)))
+                agent1 = _load_rust_agent(
+                    args.model1, "model", plies=eff_p1, twoply_k=args.twoply_k1,
+                    preset=args.rust_preset, threads=rust_threads,
+                    cache_mb=rust_cache_mb, bf16=args.bf16,
+                    board_sanity=board_sanity_from_env("PROB5_BOARD_SANITY", False),
+                )
+            elif args.c_api:
                 agent1 = _load_c_agent(args.model1, oneply=args.oneply1,
                                        twoply_k=args.twoply_k1,
                                        backend=args.c_api_backend,
@@ -1899,12 +2137,17 @@ def main():
                 cubeful=cubeful, oneply=args.oneply1,
                 twoply_k=args.twoply_k1, bf16=args.bf16,
                 c_api=args.c_api, c_api_backend=args.c_api_backend,
+                rust_api=args.rust_api, side_plies=args.plies1,
+                rust_preset=args.rust_preset, rust_threads=rust_threads,
+                rust_cache_mb=rust_cache_mb,
             )
         except ValueError as e:
             parser.error(str(e))
     if args.twoply_k1 > 0:
         print(f"  Model1 using 2-ply lookahead (K={args.twoply_k1})")
-    elif args.oneply1:
+    elif args.plies1 == 2:
+        print(f"  Model1 using 2-ply Rust lookahead (preset={args.rust_preset or 'play-2ply'})")
+    elif args.oneply1 or args.plies1 == 1:
         print("  Model1 using 1-ply lookahead")
 
     # model2: same dispatch as the parallel workers.
@@ -1916,6 +2159,9 @@ def main():
             sage_plies=args.sage_plies, cubeless_money=cubeless_money,
             cubeful=cubeful, oneply=args.oneply2, twoply_k=args.twoply_k2,
             bf16=args.bf16, c_api=args.c_api, c_api_backend=args.c_api_backend,
+            rust_api=args.rust_api, side_plies=args.plies2,
+            rust_preset=args.rust_preset, rust_threads=rust_threads,
+            rust_cache_mb=rust_cache_mb,
         )
     except ValueError as e:
         parser.error(str(e))
@@ -1940,12 +2186,13 @@ def main():
             print("  Model2 using 1-ply lookahead")
 
     # A janowski: side is a ProbAgent with a cube policy (is_cubeful).
-    _has_prob5 = any((isinstance(a, ProbAgent) and not a.is_cubeful)
+    _has_prob5 = any(((ProbAgent is not None and isinstance(a, ProbAgent)) and not a.is_cubeful)
                      or getattr(a, "output_mode", None) == "prob5"
                      for a in (agent1, agent2))
     if cubeful and _has_prob5:
         parser.error("prob5 (ProbAgent) is cubeless-only and has no cube policy; "
                      "drop cubeful mode for prob5 models.")
+    rust_describe = getattr(agent1, "describe", "") or getattr(agent2, "describe", "")
 
     print(f"\nPlaying {args.games} games...")
     print(f"  Model1: {args.model1}")
@@ -1982,6 +2229,9 @@ def main():
                 extreme_threshold=extreme_threshold, bf16=args.bf16,
                 paired_dice=args.paired_dice,
                 c_api=args.c_api, c_api_backend=args.c_api_backend,
+                rust_api=args.rust_api, plies1=args.plies1, plies2=args.plies2,
+                rust_preset=args.rust_preset, rust_threads=rust_threads,
+                rust_cache_mb=rust_cache_mb,
             )
 
             if args.save_extreme_games and extremes:
@@ -2039,16 +2289,28 @@ def main():
             paired=diag,
             side1_depth=_side_depth_desc(
                 model1_type, oneply=args.oneply1, twoply_k=args.twoply_k1,
-                plies=args.plies, sage_plies=args.sage_plies, c_api=args.c_api),
+                plies=args.plies, sage_plies=args.sage_plies, c_api=args.c_api,
+                rust_api=args.rust_api, side_plies=args.plies1,
+                rust_preset=args.rust_preset),
             side2_depth=_side_depth_desc(
                 model2_type, oneply=args.oneply2, twoply_k=args.twoply_k2,
-                plies=args.plies, sage_plies=args.sage_plies, c_api=args.c_api),
+                plies=args.plies, sage_plies=args.sage_plies, c_api=args.c_api,
+                rust_api=args.rust_api, side_plies=args.plies2,
+                rust_preset=args.rust_preset),
             jacoby=args.jacoby if cubeful else None, bf16=args.bf16,
-            c_api_prov=_c_api_provenance(args.c_api, args.c_api_backend,
-                                         (args.model1, model1_type),
-                                         (args.model2, model2_type)),
+            c_api_prov=_c_api_provenance(
+                args.c_api, args.c_api_backend,
+                (args.model1, model1_type), (args.model2, model2_type),
+                rust_api=args.rust_api, rust_preset=args.rust_preset,
+                rust_describe=rust_describe),
         )
         print(f"Saved {len(per_game)} raw per-game equities -> {path}")
+    for ag in (agent1, agent2):
+        if hasattr(ag, "close"):
+            try:
+                ag.close()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

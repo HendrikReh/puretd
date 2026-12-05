@@ -2261,6 +2261,144 @@ impl Engine {
         }
     }
 
+    /// The 21 mover-view money reference values (`(1,1), (1,2), ..., (6,6)` in
+    /// [`crate::DICE_PAIRS`] order) computed from a single 1-ply expansion (matching
+    /// `bgc_dice_values` for `Cubeful`, `Equity`, and `Prob5`, and also supporting
+    /// `Prob5Jan` with a valid money cube).
+    ///
+    /// Forced passes are included in the same expansion so a luck control variate
+    /// `values[rolled] - sum_k DICE_WEIGHTS[k] * values[k]` is strictly zero-mean.
+    pub fn dice_values(
+        &self,
+        board: &BoardState,
+        cube: Option<CubeState>,
+        scratch: &mut SearchScratch,
+    ) -> Result<[f64; 21], SearchError> {
+        if board.is_game_over() {
+            return Err(SearchError::TerminalPosition);
+        }
+        match self.mode {
+            EngineMode::Prob => return Err(SearchError::UnsupportedMode),
+            EngineMode::Equity | EngineMode::Prob5 => {
+                if cube.is_some() {
+                    return Err(SearchError::InvalidArguments(
+                        "dice_values expects cube = None for cubeless money models".to_string(),
+                    ));
+                }
+            }
+            EngineMode::Cubeful | EngineMode::Prob5Jan => {
+                let c = cube.ok_or(SearchError::MissingCube)?;
+                c.validate()?;
+            }
+        }
+
+        ensure_depths(&mut scratch.depths, 1);
+        let cur = &mut scratch.depths[0];
+        expand21_with_dedup(board, &mut cur.expand, true);
+
+        let mut values = [0.0f64; 21];
+        if self.mode == EngineMode::Prob5Jan {
+            let c = cube.expect("Prob5Jan requires cube");
+            let leaf_player = 1 - board.turn;
+            let branches = [JanBranch::from_cube(c, leaf_player)];
+            leaf_jan_batch(
+                &self.model,
+                &cur.expand.unique_boards,
+                &cur.expand.feats196,
+                &branches,
+                self.config.cube_fold,
+                self.config.cube_fold,
+                self.bearoff_ref(),
+                &self.config,
+                &mut scratch.eval,
+                &mut scratch.bearoff,
+                &mut cur.leaves,
+            );
+            for (k, slot) in values.iter_mut().enumerate() {
+                let mut best = JanLeaf::default();
+                let mut bv = 0.0f32;
+                let mut bs = 0.0f32;
+                let mut have = false;
+                for &rep in cur.expand.roll_replies(k) {
+                    let lf = if rep.is_terminal() {
+                        jan_terminal_leaf(&branches, rep.terminal_gr as i32)
+                    } else {
+                        cur.leaves.jan_leaves[rep.unique_idx as usize]
+                    };
+                    if jan_pick_better_opp(lf.v[0], lf.sec, have, &mut bv, &mut bs) {
+                        best = lf;
+                        have = true;
+                    }
+                }
+                let v = -best.v[0];
+                if !v.is_finite() {
+                    return Err(SearchError::InvalidArguments(
+                        "non-finite dice value encountered".to_string(),
+                    ));
+                }
+                *slot = v;
+            }
+            return Ok(values);
+        }
+
+        let route_bearoff = match self.mode {
+            EngineMode::Cubeful => self
+                .bearoff_ref()
+                .is_some_and(|bo| bo.may_reach(board, 1, self.config.bearoff_hazard)),
+            EngineMode::Prob5 => self.config.prob5_bearoff && self.bearoff_ref().is_some(),
+            _ => false,
+        };
+        let cube_slice: [CubeState; 1];
+        let cubes_arg: &[CubeState] = if self.mode == EngineMode::Cubeful {
+            cube_slice = [cube.expect("Cubeful requires cube")];
+            &cube_slice
+        } else {
+            &[]
+        };
+
+        leaf_scalar_batch(
+            &self.model,
+            self.mode,
+            &cur.expand.unique_boards,
+            &cur.expand.feats196,
+            cubes_arg,
+            true,
+            self.bearoff_ref(),
+            route_bearoff,
+            &self.config,
+            &mut scratch.eval,
+            &mut scratch.bearoff,
+            &mut cur.leaves,
+        );
+
+        let gc = if self.mode == EngineMode::Cubeful {
+            cube.expect("Cubeful requires cube").gammons_count()
+        } else {
+            true
+        };
+        for (k, slot) in values.iter_mut().enumerate() {
+            let mut best = f64::INFINITY;
+            for &rep in cur.expand.roll_replies(k) {
+                let val = if rep.is_terminal() {
+                    terminal_opp_value(self.mode, rep.terminal_gr as i32, gc)
+                } else {
+                    cur.leaves.vals[rep.unique_idx as usize]
+                };
+                if val < best {
+                    best = val;
+                }
+            }
+            let v = -best;
+            if !v.is_finite() {
+                return Err(SearchError::InvalidArguments(
+                    "non-finite dice value encountered".to_string(),
+                ));
+            }
+            *slot = v;
+        }
+        Ok(values)
+    }
+
     /// Analyze all legal checker plays for `(d1, d2)` at `plies` (`0..=MAX_DEPTH`), returning
     /// moves sorted best-first (empty `Vec` on a forced pass).
     pub fn analyze_moves(
