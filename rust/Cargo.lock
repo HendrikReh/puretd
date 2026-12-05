@@ -90,6 +90,14 @@ dependencies = [
 [[package]]
 name = "puretd-search"
 version = "0.1.0"
+dependencies = [
+ "libc",
+ "puretd-nn",
+ "puretd-sys",
+ "rayon",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "puretd-sys"
