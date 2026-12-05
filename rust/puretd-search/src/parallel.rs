@@ -120,6 +120,22 @@ pub fn build_pcore_pool(threads: usize) -> Result<ThreadPool, rayon::ThreadPoolB
         .build()
 }
 
+/// Build a dedicated `rayon::ThreadPool` sized for all physical cores (e.g. 10P + 4E = 14
+/// on Apple Silicon M4 Pro) without restricting workers to P-cores only.
+///
+/// Passing `threads == 0` defaults to [`default_all_core_threads()`].
+pub fn build_all_core_pool(threads: usize) -> Result<ThreadPool, rayon::ThreadPoolBuildError> {
+    let n = if threads == 0 {
+        default_all_core_threads().max(1)
+    } else {
+        threads
+    };
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(n)
+        .thread_name(|i| format!("puretd-rollout-{i}"))
+        .build()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,5 +220,20 @@ mod tests {
         assert_eq!(single.current_num_threads(), 1);
         let v = single.install(|| [1u32, 2, 3, 4].into_par_iter().sum::<u32>());
         assert_eq!(v, 10);
+    }
+
+    #[test]
+    fn build_all_core_pool_uses_all_physical_cores() {
+        let all_default = build_all_core_pool(0).expect("failed to build default all-core pool");
+        assert_eq!(
+            all_default.current_num_threads(),
+            default_all_core_threads().max(1)
+        );
+        let sum: u64 = all_default.install(|| (1u64..=10_000).into_par_iter().map(|x| x * x).sum());
+        let expected: u64 = (1u64..=10_000).map(|x| x * x).sum();
+        assert_eq!(sum, expected);
+
+        let explicit = build_all_core_pool(4).expect("failed to build 4-thread rollout pool");
+        assert_eq!(explicit.current_num_threads(), 4);
     }
 }
