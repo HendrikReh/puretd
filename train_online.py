@@ -52,13 +52,21 @@ def main():
     args = parser.parse_args()
 
     apply_cubeful_money_upgrades(args)
-    configure_master_torch_threads(args.device)
+    run_device = args.device
+    if str(run_device).lower() == "mlx":
+        print(
+            "NOTE: --device mlx is not used for single-transition online TD(0); "
+            "falling back to --device cpu.",
+            flush=True,
+        )
+        run_device = "cpu"
+    configure_master_torch_threads(run_device)
 
     if args.torch_seed is not None:
         torch.manual_seed(args.torch_seed)
 
     net = build_network(args)
-    agent = TDAgent(net, device=args.device)
+    agent = TDAgent(net, device=run_device)
     mode = build_mode(args.game_mode, jacoby=args.jacoby)
 
     # Equity output is unbounded. High lr causes gradient explosion -> NaN.
@@ -78,6 +86,7 @@ def main():
         lr=args.lr,
         optimizer_cls=torch.optim.SGD,
         optimizer_kwargs=optimizer_kwargs,
+        device=run_device,
     )
 
     print(
@@ -91,12 +100,14 @@ def main():
         num_episodes=args.num_episodes,
         seed=args.seed,
         log_every=args.log_every,
+        max_loss_history=0,
     )
     elapsed = time.perf_counter() - t0
     eps_per_s = args.num_episodes / elapsed if elapsed > 0 else 0.0
+    total_steps = getattr(trainer, "_last_online_steps", len(losses))
     print(
         f"Done in {elapsed:.1f}s ({eps_per_s:.1f} ep/s, "
-        f"{len(losses)} TD steps)"
+        f"{total_steps} TD steps)"
     )
 
     if args.save:

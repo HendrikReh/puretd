@@ -323,7 +323,7 @@ def teacher_labels(teacher, X, device):
 
 
 def _lr_at_step(lr0: float, lr1: float, step: int, total: int, schedule: str) -> float:
-    frac = step / max(total - 1, 1)
+    frac = min(max(step, 0) / max(total - 1, 1), 1.0)
     if schedule == "cosine":
         return lr1 + 0.5 * (lr0 - lr1) * (1.0 + math.cos(math.pi * frac))
     return lr0 + (lr1 - lr0) * frac
@@ -364,6 +364,8 @@ def main(argv=None, *, _interrupt_guard=None):
                     help="held-out fraction for the validation report; 0 = none")
     ap.add_argument("--device", default=None,
                     help="default: cuda if available, else cpu; pass 'mlx' for Apple Silicon MLX GPU")
+    ap.add_argument("--amp-bf16", action="store_true",
+                    help="Opt-in BF16 matmuls on MLX GPU (FP32 master weights, loss, and Adam)")
     ap.add_argument("--rows-on-cpu", action="store_true",
                     help="keep the rows in host memory and copy each minibatch to --device "
                          "(for banks that do not fit in VRAM)")
@@ -402,7 +404,10 @@ def main(argv=None, *, _interrupt_guard=None):
     import torch
     import torch.nn.functional as F
     from model import load_model, prob5_postprocess, prob5_to_equity
-    from trainer import _unique_ckpt_path
+    from trainer import (
+        AsyncCheckpointWriter, _unique_ckpt_path, build_optimizer,
+        build_resume_payload_shared, snapshot_model_payload,
+    )
 
     raw_dev = a.device or ("cuda" if torch.cuda.is_available() else "cpu")
     use_mlx = (str(raw_dev).lower() == "mlx")
@@ -477,30 +482,54 @@ def main(argv=None, *, _interrupt_guard=None):
     use_w = W_np is not None
     n = len(X_np)
 
-    t0 = time.perf_counter()
-    if a.use_bank_targets:
-        assert Y_np is not None
-    elif use_mlx:
-        try:
-            from mlx_trainer import mlx_teacher_labels
-            Y_np = mlx_teacher_labels(teacher, X_np, chunk_size=LABEL_CHUNK)
-        except Exception:
-            X_for_lbl = torch.from_numpy(X_np).to(xdev)
-            Y_t = teacher_labels(teacher, X_for_lbl, dev)
-            Y_np = Y_t.detach().cpu().numpy()
-            del X_for_lbl, Y_t
-    else:
-        X_for_lbl = torch.from_numpy(X_np).to(xdev)
-        Y_t = teacher_labels(teacher, X_for_lbl, dev)
-        Y_np = Y_t.detach().cpu().numpy()
-        del X_for_lbl, Y_t
-
     rng = np.random.default_rng(a.seed)
     perm_np = rng.permutation(n)
     nv = int(a.val_frac * n)
     vi_np, ti_np = perm_np[:nv], perm_np[nv:]
     if len(ti_np) == 0:
         raise SystemExit("no training rows left after the validation split")
+
+    t0 = time.perf_counter()
+    X_tr_mx = Y_tr_mx = W_tr_mx = None
+    X_val_mx = Y_val_mx = W_val_mx = None
+    if use_mlx:
+        from mlx_trainer import (
+            MlxDistillTrainer, _from_numpy_zero_copy, _import_mlx,
+            mlx_teacher_labels,
+        )
+        mx, _, _ = _import_mlx()
+        X_all_mx = _from_numpy_zero_copy(mx, X_np)
+        if a.use_bank_targets:
+            assert Y_np is not None
+            Y_all_mx = _from_numpy_zero_copy(mx, Y_np)
+        else:
+            Y_all_mx = mlx_teacher_labels(
+                teacher, X_all_mx, chunk_size=LABEL_CHUNK, return_mx=True,
+            )
+        ti_mx = mx.array(np.ascontiguousarray(ti_np, dtype=np.int32))
+        vi_mx = mx.array(np.ascontiguousarray(vi_np, dtype=np.int32))
+        X_tr_mx = X_all_mx[ti_mx]
+        Y_tr_mx = Y_all_mx[ti_mx]
+        X_val_mx = X_all_mx[vi_mx]
+        Y_val_mx = Y_all_mx[vi_mx]
+        if use_w:
+            W_all_mx = _from_numpy_zero_copy(mx, W_np)
+            W_tr_mx = W_all_mx[ti_mx]
+            W_val_mx = W_all_mx[vi_mx]
+            mx.eval(X_tr_mx, Y_tr_mx, W_tr_mx, X_val_mx, Y_val_mx, W_val_mx)
+            del W_all_mx
+        else:
+            mx.eval(X_tr_mx, Y_tr_mx, X_val_mx, Y_val_mx)
+        # Immediately release host NumPy buffers now that split arrays are resident on MLX.
+        del X_all_mx, Y_all_mx, ti_mx, vi_mx, X_np, Y_np, W_np
+    elif a.use_bank_targets:
+        assert Y_np is not None
+    else:
+        X_for_lbl = torch.from_numpy(X_np).to(xdev)
+        Y_t = teacher_labels(teacher, X_for_lbl, dev)
+        Y_np = Y_t.detach().cpu().numpy()
+        del X_for_lbl, Y_t
+
     lbl_src = "bank targets" if a.use_bank_targets else "teacher 0-ply"
     print(
         f"labels   {n:,} rows ({lbl_src}, weights={'on' if use_w else 'off'}, "
@@ -598,16 +627,11 @@ def main(argv=None, *, _interrupt_guard=None):
 
     from contextlib import nullcontext
     guard_ctx = nullcontext(_interrupt_guard) if _interrupt_guard is not None else InterruptGuard("distill")
+    ckpt_writer = AsyncCheckpointWriter()
 
     try:
         with guard_ctx as iguard:
             if use_mlx:
-                from mlx_trainer import MlxDistillTrainer
-
-                W_all = W_np if use_w else np.ones(n, dtype=np.float32)
-                X_tr, Y_tr, W_tr = X_np[ti_np], Y_np[ti_np], W_all[ti_np]
-                X_val, Y_val, W_val = X_np[vi_np], Y_np[vi_np], W_all[vi_np]
-
                 mlx_tr = MlxDistillTrainer(
                     stu,
                     lr=a.lr,
@@ -615,26 +639,38 @@ def main(argv=None, *, _interrupt_guard=None):
                     total_steps=total,
                     lr_schedule=a.lr_schedule,
                     grad_clip=clip_val,
+                    amp_bf16=a.amp_bf16,
                 )
                 if resume_state is not None and resume_state.get("optimizer_state"):
                     mlx_tr.load_optimizer_state(resume_state["optimizer_state"])
-                X_tr_mx, Y_tr_mx, W_tr_mx = mlx_tr.to_device_arrays(X_tr, Y_tr, W_tr)
-                X_val_mx, Y_val_mx, W_val_mx = mlx_tr.to_device_arrays(X_val, Y_val, W_val)
-                del X_tr, Y_tr, W_tr, X_val, Y_val, W_val
-                print(f"  MLX GPU distill: ON (mx.compile, eval_every={mlx_tr.eval_every})", flush=True)
+                print(
+                    f"  MLX GPU distill: ON (mx.compile, K={mlx_tr.superstep_k}, "
+                    f"eval_every={mlx_tr.eval_every}"
+                    + (", amp=bf16" if mlx_tr.amp_bf16 else "")
+                    + (", unweighted" if not use_w else "")
+                    + ")",
+                    flush=True,
+                )
                 val0, mae0 = mlx_tr.evaluate(X_val_mx, Y_val_mx, W_val_mx, chunk_size=LABEL_CHUNK)
                 val, mae = val0, mae0
                 print(f"epoch {start_epoch:3d}/{a.epochs}  val_loss={val0:.5f}  mae={mae0:.1f} {unit}", flush=True)
                 t0_train = time.perf_counter()
                 last_autosave_t = t0_train
 
-                def _save_mlx_sidecar(ckpt_p: str, ep_done: int, el_total: float) -> str:
+                def _save_mlx_sidecar(
+                    ckpt_p: str,
+                    ep_done: int,
+                    el_total: float,
+                    *,
+                    blocking: bool = False,
+                ) -> str:
                     mlx_tr.sync_to_torch(stu)
                     tp_snap = _base_train_params(val, mae)
-                    stu.cpu().save(ckpt_p, train_params=tp_snap)
-                    payload = build_resume_payload(
+                    model_payload = snapshot_model_payload(stu, train_params=tp_snap)
+                    resume_payload = build_resume_payload_shared(
                         tool="distill",
                         net=stu,
+                        state_dict=model_payload["state_dict"],
                         optimizer_state=mlx_tr.export_optimizer_state(),
                         schedule={
                             "epoch_done": int(ep_done),
@@ -659,19 +695,22 @@ def main(argv=None, *, _interrupt_guard=None):
                         },
                         train_params=tp_snap,
                     )
-                    return save_resume_state(sidecar_path, payload)
+                    ckpt_writer.submit(ckpt_p, model_payload, sidecar_path, resume_payload)
+                    if blocking:
+                        ckpt_writer.flush()
+                    return sidecar_path
 
                 for ep in range(start_epoch + 1, a.epochs + 1):
                     order_np = torch.randperm(
                         len(ti_np), dtype=torch.int32, generator=order_gen
                     ).numpy()
-                    train_loss = mlx_tr.train_epoch(
-                        X_tr_mx, Y_tr_mx, W_tr_mx, order_np, a.batch
+                    train_loss, val, mae = mlx_tr.train_epoch_and_evaluate(
+                        X_tr_mx, Y_tr_mx, W_tr_mx, order_np, a.batch,
+                        X_val_mx, Y_val_mx, W_val_mx, chunk_size=LABEL_CHUNK,
                     )
-                    val, mae = mlx_tr.evaluate(
-                        X_val_mx, Y_val_mx, W_val_mx, chunk_size=LABEL_CHUNK
+                    cur_lr = _lr_at_step(
+                        a.lr, a.end_lr, ep * steps_per_epoch, total, a.lr_schedule
                     )
-                    cur_lr = mlx_tr.current_lr()
                     last_ep_done = ep
                     el = prior_elapsed_s + (time.perf_counter() - t0_train)
                     eta = el / ep * (a.epochs - ep)
@@ -698,8 +737,10 @@ def main(argv=None, *, _interrupt_guard=None):
                         interrupted = True
                         os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
                         _root, _ext = os.path.splitext(a.out)
-                        interrupt_ckpt = _unique_ckpt_path(f"{_root}_interrupt_ep{ep}{_ext or '.pt'}")
-                        saved_sc = _save_mlx_sidecar(interrupt_ckpt, ep, el)
+                        interrupt_ckpt = ckpt_writer.reserve_unique_path(
+                            f"{_root}_interrupt_ep{ep}{_ext or '.pt'}"
+                        )
+                        saved_sc = _save_mlx_sidecar(interrupt_ckpt, ep, el, blocking=True)
                         print(f"  -> interrupt checkpoint saved: {interrupt_ckpt} (resume state: {saved_sc})", flush=True)
                         mlog.checkpoint(path=interrupt_ckpt, epoch=ep, episodes=ep, kind="interrupt", resume_state_path=saved_sc)
                         break
@@ -710,8 +751,10 @@ def main(argv=None, *, _interrupt_guard=None):
                     ):
                         os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
                         _root, _ext = os.path.splitext(a.out)
-                        as_ckpt = _unique_ckpt_path(f"{_root}_autosave_ep{ep}{_ext or '.pt'}")
-                        saved_sc = _save_mlx_sidecar(as_ckpt, ep, el)
+                        as_ckpt = ckpt_writer.reserve_unique_path(
+                            f"{_root}_autosave_ep{ep}{_ext or '.pt'}"
+                        )
+                        saved_sc = _save_mlx_sidecar(as_ckpt, ep, el, blocking=False)
                         print(f"  -> timed autosave: {as_ckpt} (resume state: {saved_sc})", flush=True)
                         mlog.checkpoint(path=as_ckpt, epoch=ep, episodes=ep, kind="autosave", resume_state_path=saved_sc)
                         last_autosave_t = time.perf_counter()
@@ -723,6 +766,7 @@ def main(argv=None, *, _interrupt_guard=None):
                 X = torch.from_numpy(X_np).to(xdev)
                 Y = torch.from_numpy(Y_np).to(dev)
                 W = torch.from_numpy(W_np).to(dev) if use_w else None
+                del X_np, Y_np, W_np
                 vi = torch.from_numpy(vi_np).to(xdev)
                 ti = torch.from_numpy(ti_np).to(xdev)
                 vi_dev = vi.to(dev) if xdev != dev else vi
@@ -768,7 +812,7 @@ def main(argv=None, *, _interrupt_guard=None):
                     stu.train()
                     return ls / max(wt, 1e-12), 1000.0 * ae / nv
 
-                opt = torch.optim.Adam(stu.parameters(), lr=a.lr)
+                opt = build_optimizer(torch.optim.Adam, stu.parameters(), lr=a.lr, device=dev)
                 if resume_state is not None and resume_state.get("optimizer_state"):
                     apply_torch_optimizer_state(opt, stu, resume_state["optimizer_state"])
                 step = (
@@ -782,28 +826,20 @@ def main(argv=None, *, _interrupt_guard=None):
                 t0_train = time.perf_counter()
                 last_autosave_t = t0_train
 
-                def _save_torch_sidecar(ckpt_p: str, ep_done: int, step_done: int, el_total: float) -> str:
+                def _save_torch_sidecar(
+                    ckpt_p: str,
+                    ep_done: int,
+                    step_done: int,
+                    el_total: float,
+                    *,
+                    blocking: bool = False,
+                ) -> str:
                     tp_snap = _base_train_params(val, mae)
-                    stu_state_cpu = {k: v.detach().cpu().clone() for k, v in stu.state_dict().items()}
-                    # Save pure checkpoint on CPU without mutating live device placement.
-                    from model import ProbNetwork, TDNetwork
-                    if is_p5:
-                        snap = ProbNetwork(
-                            hidden_sizes=stu.hidden_sizes, input_size=stu.input_size,
-                            activation=stu.activation, encoder_name=stu.encoder_name,
-                            raw_logits=stu.raw_logits,
-                        )
-                    else:
-                        snap = TDNetwork(
-                            hidden_sizes=stu.hidden_sizes, input_size=stu.input_size,
-                            activation=stu.activation, encoder_name=stu.encoder_name,
-                            output_mode=stu.output_mode,
-                        )
-                    snap.load_state_dict(stu_state_cpu)
-                    snap.save(ckpt_p, train_params=tp_snap)
-                    payload = build_resume_payload(
+                    model_payload = snapshot_model_payload(stu, train_params=tp_snap)
+                    resume_payload = build_resume_payload_shared(
                         tool="distill",
-                        net=snap,
+                        net=stu,
+                        state_dict=model_payload["state_dict"],
                         optimizer_state=extract_torch_optimizer_state(opt, stu),
                         schedule={
                             "epoch_done": int(ep_done),
@@ -828,11 +864,15 @@ def main(argv=None, *, _interrupt_guard=None):
                         },
                         train_params=tp_snap,
                     )
-                    return save_resume_state(sidecar_path, payload)
+                    ckpt_writer.submit(ckpt_p, model_payload, sidecar_path, resume_payload)
+                    if blocking:
+                        ckpt_writer.flush()
+                    return sidecar_path
 
+                acc_dtype = torch.float32 if dev.type == "mps" else torch.float64
                 for ep in range(start_epoch + 1, a.epochs + 1):
                     order = ti[torch.randperm(len(ti), generator=order_gen).to(xdev)]
-                    run = 0.0
+                    run = torch.zeros((), dtype=acc_dtype, device=dev)
                     for i in range(0, len(order), a.batch):
                         lr = _lr_at_step(a.lr, a.end_lr, step, total, a.lr_schedule)
                         for pg in opt.param_groups:
@@ -846,9 +886,9 @@ def main(argv=None, *, _interrupt_guard=None):
                         if clip_val is not None:
                             torch.nn.utils.clip_grad_norm_(stu.parameters(), clip_val)
                         opt.step()
-                        run += float(loss.detach()) * len(idx_x)
+                        run += loss.detach().to(acc_dtype) * len(idx_x)
                         step += 1
-                    train_loss = run / len(ti)
+                    train_loss = float(run.item()) / len(ti)
                     val, mae = evaluate()
                     last_ep_done = ep
                     el = prior_elapsed_s + (time.perf_counter() - t0_train)
@@ -876,8 +916,10 @@ def main(argv=None, *, _interrupt_guard=None):
                         interrupted = True
                         os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
                         _root, _ext = os.path.splitext(a.out)
-                        interrupt_ckpt = _unique_ckpt_path(f"{_root}_interrupt_ep{ep}{_ext or '.pt'}")
-                        saved_sc = _save_torch_sidecar(interrupt_ckpt, ep, step, el)
+                        interrupt_ckpt = ckpt_writer.reserve_unique_path(
+                            f"{_root}_interrupt_ep{ep}{_ext or '.pt'}"
+                        )
+                        saved_sc = _save_torch_sidecar(interrupt_ckpt, ep, step, el, blocking=True)
                         print(f"  -> interrupt checkpoint saved: {interrupt_ckpt} (resume state: {saved_sc})", flush=True)
                         mlog.checkpoint(path=interrupt_ckpt, epoch=ep, episodes=ep, kind="interrupt", resume_state_path=saved_sc)
                         break
@@ -888,11 +930,15 @@ def main(argv=None, *, _interrupt_guard=None):
                     ):
                         os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
                         _root, _ext = os.path.splitext(a.out)
-                        as_ckpt = _unique_ckpt_path(f"{_root}_autosave_ep{ep}{_ext or '.pt'}")
-                        saved_sc = _save_torch_sidecar(as_ckpt, ep, step, el)
+                        as_ckpt = ckpt_writer.reserve_unique_path(
+                            f"{_root}_autosave_ep{ep}{_ext or '.pt'}"
+                        )
+                        saved_sc = _save_torch_sidecar(as_ckpt, ep, step, el, blocking=False)
                         print(f"  -> timed autosave: {as_ckpt} (resume state: {saved_sc})", flush=True)
                         mlog.checkpoint(path=as_ckpt, epoch=ep, episodes=ep, kind="autosave", resume_state_path=saved_sc)
                         last_autosave_t = time.perf_counter()
+
+        ckpt_writer.flush()
 
         if interrupted:
             el_int = time.perf_counter() - t0_train
@@ -954,7 +1000,10 @@ def main(argv=None, *, _interrupt_guard=None):
         )
         raise
     finally:
-        mlog.close()
+        try:
+            ckpt_writer.close()
+        finally:
+            mlog.close()
 
 
 if __name__ == "__main__":

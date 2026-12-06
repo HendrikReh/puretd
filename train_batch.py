@@ -218,6 +218,26 @@ def resolve_default_pipeline_collect(args):
     return []
 
 
+def resolve_default_collect_batch_games(args):
+    """Auto-default `--collect-batch-games 32` when `--c-collect-backend cblas`
+    is selected in 0-ply and the user did not explicitly specify a value."""
+    val = getattr(args, "collect_batch_games", None)
+    if val is not None:
+        return []
+    if (
+        getattr(args, "c_collect", False)
+        and str(getattr(args, "c_collect_backend", "")).lower() == "cblas"
+        and not getattr(args, "oneply", False)
+    ):
+        args.collect_batch_games = 32
+        return [
+            "AUTO: --c-collect-backend cblas in 0-ply -> enabling "
+            "--collect-batch-games 32 (--collect-batch-games 0 to disable)."
+        ]
+    args.collect_batch_games = 0
+    return []
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Batch TD(0) self-play training for backgammon.",
@@ -235,6 +255,9 @@ def main():
                        help="SGD momentum (ignored for Adam).")
     g_opt.add_argument("--grad-clip", type=float, default=None,
                        help="Max gradient norm (None disables clipping).")
+    g_opt.add_argument("--amp-bf16", action="store_true",
+                       help="Opt-in BF16 matmuls on MLX GPU (FP32 master "
+                            "weights, loss, and Adam moments).")
 
     g_batch = parser.add_argument_group("batch / round")
     g_batch.add_argument("--batch-size", type=int, default=256)
@@ -395,11 +418,12 @@ def main():
                          help="libpuretd_<backend>.so the C collection "
                               "workers load (c_api/build.sh <backend>; e.g. "
                               "neon or cblas for Apple Accelerate AMX).")
-    g_batch.add_argument("--collect-batch-games", type=int, default=0,
+    g_batch.add_argument("--collect-batch-games", type=int, default=None,
                          metavar="K",
                          help="Cross-game lockstep batch size per worker for "
-                              "0-ply C collection (bgc_collect_batched; 0 = "
-                              "sequential per-worker games, e.g. 32 for AMX/cblas).")
+                              "0-ply C collection (bgc_collect_batched; default: "
+                              "32 for --c-collect-backend cblas in 0-ply, else "
+                              "0 = sequential per-worker games).")
     g_batch.add_argument("--save-every", type=int, default=0, metavar="N",
                          help="Checkpoint at the first round boundary on "
                               "or after every N episodes (effective "
@@ -465,7 +489,24 @@ def main():
     for note in resolve_cuda_oneply_collector(
             args, c_collect_default_fallbacks(args, net, mode)):
         print(note, flush=True)
+    if args.workers == 0:
+        import threaded_collect
+        args.workers = threaded_collect.recommended_workers(
+            net=net,
+            backend=args.c_collect_backend,
+            pipeline_collect=(
+                bool(args.pipeline_collect)
+                or (str(args.device) == "mlx" and not args.no_pipeline_collect)
+            ),
+        )
+        print(
+            f"AUTO: --workers 0 -> using {args.workers} topology-aware workers "
+            f"(backend={args.c_collect_backend}).",
+            flush=True,
+        )
     for note in resolve_default_pipeline_collect(args):
+        print(note, flush=True)
+    for note in resolve_default_collect_batch_games(args):
         print(note, flush=True)
     configure_master_torch_threads(
         args.device, pipeline_collect=args.pipeline_collect, workers=args.workers,
@@ -493,6 +534,7 @@ def main():
         optimizer_kwargs=optimizer_kwargs,
         grad_clip=args.grad_clip,
         device=args.device,
+        amp_bf16=args.amp_bf16,
     )
 
     print(

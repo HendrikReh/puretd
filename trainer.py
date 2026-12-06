@@ -682,6 +682,32 @@ def snapshot_model_payload(net, train_params: Optional[dict] = None) -> dict:
     return data
 
 
+def build_resume_payload_shared(
+    *,
+    tool: str,
+    net,
+    state_dict: dict,
+    optimizer_state: dict,
+    schedule: dict,
+    paths: dict,
+    train_params: Optional[dict] = None,
+) -> dict:
+    """Assemble canonical version-1 `.resume.pt` payload reusing an already
+    detached CPU `state_dict` snapshot (avoiding a redundant tensor clone)."""
+    from tools.metrics_log import RESUME_STATE_VERSION, extract_model_meta, utc_iso
+    return {
+        "version": RESUME_STATE_VERSION,
+        "tool": str(tool),
+        "saved_at": utc_iso(),
+        "model_state_dict": state_dict,
+        "model_meta": extract_model_meta(net),
+        "optimizer_state": optimizer_state,
+        "schedule": dict(schedule),
+        "paths": dict(paths),
+        "train_params": dict(train_params or {}),
+    }
+
+
 def _atomic_torch_save(dst: str, payload: dict) -> str:
     """Atomically write `payload` to `dst` via a per-thread temp file + `os.replace`."""
     parent = os.path.dirname(os.path.abspath(dst))
@@ -882,6 +908,7 @@ class Trainer:
         optimizer_kwargs: Optional[dict] = None,
         grad_clip: Optional[float] = None,
         device: Optional[str] = None,
+        amp_bf16: bool = False,
     ):
         """
         Args:
@@ -892,22 +919,41 @@ class Trainer:
             grad_clip: max gradient norm. None disables clipping.
             device: master training device override (e.g. 'mlx'). Defaults to
                 `agent.device`.
+            amp_bf16: opt-in BF16 matmuls on MLX (FP32 master weights & Adam).
         """
         self.agent = agent
         self.train_device = (
             str(device) if device is not None else str(getattr(agent, "device", "cpu"))
         )
+        self._lr = float(lr)
         self._optimizer_cls = optimizer_cls
         self._optimizer_kwargs = dict(optimizer_kwargs or {})
+        self.amp_bf16 = bool(amp_bf16)
         self._mlx_trainer = None
-        self.optimizer = build_optimizer(
-            optimizer_cls,
-            agent.network.parameters(),
-            lr=lr,
-            device=getattr(agent, "device", "cpu"),
-            optimizer_kwargs=optimizer_kwargs,
-        )
+        self._last_online_steps = 0
+        # Skip constructing an unused PyTorch CPU Adam under --device mlx.
+        if str(self.train_device).lower() == "mlx":
+            self.optimizer = None
+        else:
+            self.optimizer = build_optimizer(
+                optimizer_cls,
+                agent.network.parameters(),
+                lr=lr,
+                device=getattr(agent, "device", "cpu"),
+                optimizer_kwargs=optimizer_kwargs,
+            )
         self.grad_clip = grad_clip
+
+    def _ensure_torch_optimizer(self):
+        if self.optimizer is None:
+            self.optimizer = build_optimizer(
+                self._optimizer_cls,
+                self.agent.network.parameters(),
+                lr=self._lr,
+                device=getattr(self.agent, "device", "cpu"),
+                optimizer_kwargs=self._optimizer_kwargs,
+            )
+        return self.optimizer
 
     # ── Per-step primitives ──────────────────────────────────────────
 
@@ -935,27 +981,29 @@ class Trainer:
             pred = self.agent.predict(states_or_encoded)
         target_tensor = self.agent.stack_targets(targets)
         loss = self.agent.loss(pred, target_tensor)
-        self.optimizer.zero_grad()
+        opt = self._ensure_torch_optimizer()
+        opt.zero_grad()
         loss.backward()
         if self.grad_clip is not None:
             torch.nn.utils.clip_grad_norm_(
                 self.agent.network.parameters(), self.grad_clip,
             )
-        self.optimizer.step()
+        opt.step()
         return loss.detach()
 
     def train_step_dev(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
         """train_step on tensors already on the agent's device; returns
         the detached loss tensor (no host sync). See BG_POOL_ON_DEVICE."""
+        opt = self._ensure_torch_optimizer()
         pred = self.agent.network(x)
         loss = self.agent.loss(pred, y)
-        self.optimizer.zero_grad()
+        opt.zero_grad()
         loss.backward()
         if self.grad_clip is not None:
             torch.nn.utils.clip_grad_norm_(
                 self.agent.network.parameters(), self.grad_clip,
             )
-        self.optimizer.step()
+        opt.step()
         return loss.detach()
 
     def eval_loss(
@@ -1105,7 +1153,7 @@ class Trainer:
                 "(two collectors for the same rounds). Drop one of the two "
                 "flags."
             )
-        if isinstance(self.optimizer, torch.optim.SGD):
+        if isinstance(self.optimizer, torch.optim.SGD) or self._optimizer_cls is torch.optim.SGD:
             import warnings
             warnings.warn(
                 "SGD with batch TD may be unstable, Adam recommended.",
@@ -1120,7 +1168,7 @@ class Trainer:
             else (deque(maxlen=max_loss_history) if max_loss_history > 0 else None)
         )
         total_batches = 0
-        start_lr = self.optimizer.param_groups[0]["lr"]
+        start_lr = self._lr if self.optimizer is None else self.optimizer.param_groups[0]["lr"]
         if end_lr is not None:
             print(f"LR annealing: {start_lr:g} -> {end_lr:g} over {num_episodes} episodes")
         if warmup_cycles > 0:
@@ -1371,7 +1419,9 @@ class Trainer:
         thread_collector = None
         if c_active and workers > 1 and not vec_active and threads_env:
             thread_collector = threaded_collect.ThreadedCollector(
-                workers, c_collect_backend,
+                workers,
+                c_collect_backend,
+                arena_slots=2 if pipeline_collect else 1,
             )
             pool = None
         elif vec_active and vec_shared:
@@ -1701,10 +1751,16 @@ class Trainer:
                     optimizer_cls=self._optimizer_cls,
                     optimizer_kwargs=self._optimizer_kwargs,
                     grad_clip=self.grad_clip,
+                    amp_bf16=self.amp_bf16,
                 )
             mlx_trainer = self._mlx_trainer
-            print(f"  MLX GPU master: ON (mx.compile, "
-                  f"eval_every={mlx_trainer.eval_every})", flush=True)
+            print(
+                f"  MLX GPU master: ON (mx.compile, K={mlx_trainer.superstep_k}, "
+                f"eval_every={mlx_trainer.eval_every}"
+                + (", amp=bf16" if mlx_trainer.amp_bf16 else "")
+                + ")",
+                flush=True,
+            )
 
         if resume_state is not None and resume_state.get("optimizer_state"):
             if mlx_trainer is not None:
@@ -1712,7 +1768,9 @@ class Trainer:
             else:
                 from tools.metrics_log import apply_torch_optimizer_state
                 apply_torch_optimizer_state(
-                    self.optimizer, self.agent.network, resume_state["optimizer_state"]
+                    self._ensure_torch_optimizer(),
+                    self.agent.network,
+                    resume_state["optimizer_state"],
                 )
 
         use_inmem_threaded = bool(
@@ -1722,6 +1780,7 @@ class Trainer:
         torch_synced = True
         weight_gen = 0
         cached_mem_weights = (None, -1)  # (MemoryWeights, weight_gen)
+        round_valid_idx = None
 
         def _ensure_torch_synced() -> None:
             nonlocal torch_synced
@@ -1736,7 +1795,11 @@ class Trainer:
                 if mw is not None and gen == weight_gen:
                     return mw
                 if mlx_trainer is not None:
-                    mw = mlx_trainer.export_weights_memory()
+                    use_zc_weights = (not use_pipeline) or threaded_collect.supports_reload_version()
+                    mw = mlx_trainer.export_weights_memory(
+                        copy=not use_zc_weights,
+                        already_evaled=True,
+                    )
                 else:
                     from mlx_trainer import get_weights_memory
                     mw = get_weights_memory(net)
@@ -1752,7 +1815,7 @@ class Trainer:
                 jacoby=bool(getattr(mode, "jacoby", False)),
                 max_plies=max_episode_plies,
                 use_arena=True,
-                slot_idx=r_idx % 2,
+                slot_idx=r_idx % thread_collector.arena_slots,
                 collect_batch_games=collect_batch_games,
             )
             round_seeds[r_idx] = h.seeds
@@ -1812,8 +1875,11 @@ class Trainer:
                     discarded += w_disc
                 return discarded
 
+            nonlocal round_valid_idx
+            round_valid_idx = None
             n_discarded = 0
             if thread_collector is not None:
+                use_indexed = (mlx_trainer is not None and not _dump_dir)
                 if use_pipeline:
                     if pending is None:
                         pending = _submit_threaded(round_size, round_idx)
@@ -1827,11 +1893,28 @@ class Trainer:
                         next_pending = _submit_threaded(
                             next_round_size, round_idx + 1)
                     ph["submit"] = time.perf_counter() - _t_submit
-                    p_enc, p_tgt, n_discarded, worker_rows = pending.get_assembled()
+                    done_handle = pending
+                    if use_indexed:
+                        p_enc, p_tgt, round_valid_idx, n_discarded, worker_rows = (
+                            done_handle.get_indexed()
+                        )
+                    else:
+                        p_enc, p_tgt, n_discarded, worker_rows = (
+                            done_handle.get_assembled()
+                        )
+                    ph["compact"] = done_handle.compact_s
                     pending = next_pending
                 else:
                     handle = _submit_threaded(round_size, round_idx)
-                    p_enc, p_tgt, n_discarded, worker_rows = handle.get_assembled()
+                    if use_indexed:
+                        p_enc, p_tgt, round_valid_idx, n_discarded, worker_rows = (
+                            handle.get_indexed()
+                        )
+                    else:
+                        p_enc, p_tgt, n_discarded, worker_rows = (
+                            handle.get_assembled()
+                        )
+                    ph["compact"] = handle.compact_s
                 if p_enc is not None and len(p_enc) > 0:
                     enc_chunks.append(p_enc)
                     tgt_chunks.append(p_tgt)
@@ -1955,19 +2038,24 @@ class Trainer:
             next_round_idx: int,
             eps_done: int,
             total_elapsed_s: float,
+            state_dict: Optional[dict] = None,
         ) -> Optional[dict]:
             if not resume_state_path:
                 return None
-            from tools.metrics_log import (
-                build_resume_payload, extract_torch_optimizer_state,
-            )
+            from tools.metrics_log import extract_torch_optimizer_state
             if mlx_trainer is not None:
                 opt_st = mlx_trainer.export_optimizer_state()
             else:
                 opt_st = extract_torch_optimizer_state(self.optimizer, self.agent.network)
-            return build_resume_payload(
+            sd = (
+                state_dict
+                if state_dict is not None
+                else {k: v.detach().cpu().clone() for k, v in self.agent.network.state_dict().items()}
+            )
+            return build_resume_payload_shared(
                 tool="train_batch",
                 net=self.agent.network,
+                state_dict=sd,
                 optimizer_state=opt_st,
                 schedule={
                     "episodes_done": int(eps_done),
@@ -2007,6 +2095,7 @@ class Trainer:
             )
             resume_payload = _build_resume_sidecar_payload(
                 ckpt_path, next_round_idx, eps_done, total_elapsed_s,
+                state_dict=model_payload["state_dict"],
             )
             sidecar_dst = resume_state_path if resume_payload is not None else None
             ckpt_writer.submit(
@@ -2049,8 +2138,9 @@ class Trainer:
                     current_lr = current_lr * (0.1 + 0.9 * warmup_frac)
 
                 if end_lr is not None or warmup_cycles > 0:
-                    for pg in self.optimizer.param_groups:
-                        pg["lr"] = current_lr
+                    if self.optimizer is not None:
+                        for pg in self.optimizer.param_groups:
+                            pg["lr"] = current_lr
                     if mlx_trainer is not None:
                         mlx_trainer.set_lr(current_lr)
 
@@ -2190,12 +2280,16 @@ class Trainer:
                 # (tests/test_train_step_bitwise.py).
                 pool_on_dev = ((os.environ.get("BG_POOL_ON_DEVICE") == "1"
                                 or graph_step is not None)
-                               and str(self.agent.device).startswith("cuda"))
+                               and torch.device(self.agent.device).type in ("cuda", "mps"))
                 # BG_COLLECT_SHM with the pool on the device: the chunks
                 # are slab views, copied to the device one by one below
                 # (no host concatenate unless the round is dumped).
                 shm_direct = shm is not None and pool_on_dev
-                n = sum(len(t) for t in tgt_chunks)
+                n = (
+                    len(round_valid_idx)
+                    if round_valid_idx is not None
+                    else sum(len(t) for t in tgt_chunks)
+                )
                 _t = time.perf_counter()
                 if shm_direct and not _dump_dir:
                     pool_enc = pool_tgt = None
@@ -2240,13 +2334,21 @@ class Trainer:
                         pool_enc_t = torch.from_numpy(pool_enc).to(_dev, dtype=torch.float32)
                         pool_tgt_t = torch.as_tensor(pool_tgt, dtype=torch.float32).to(_dev)
                     if phases_on:
-                        torch.cuda.synchronize(_dev)
+                        _dev_type = torch.device(_dev).type
+                        if _dev_type == "cuda":
+                            torch.cuda.synchronize(_dev)
+                        elif _dev_type == "mps" and hasattr(torch, "mps"):
+                            torch.mps.synchronize()
                 ph["h2d"] = time.perf_counter() - _t_train_start
                 ph["perm"] = ph["steps"] = 0.0
+                if mlx_trainer is not None:
+                    ph["mx_copy"] = ph["mx_gather"] = ph["mx_steps"] = 0.0
                 if mlx_trainer is not None and epochs_per_round > 1:
+                    _t_mxc = time.perf_counter()
                     mlx_pool_enc, mlx_pool_tgt = mlx_trainer.to_device_pool(
                         pool_enc, pool_tgt,
                     )
+                    ph["mx_copy"] += time.perf_counter() - _t_mxc
                 else:
                     mlx_pool_enc, mlx_pool_tgt = pool_enc, pool_tgt
                 round_loss_sum = 0.0
@@ -2267,6 +2369,7 @@ class Trainer:
                             round_losses = mlx_trainer.train_epoch(
                                 mlx_pool_enc, mlx_pool_tgt, perm, batch_size,
                                 return_batch_losses=True,
+                                valid_idx=round_valid_idx,
                             )
                             losses.extend(round_losses)
                             round_loss_sum += sum(round_losses)
@@ -2275,10 +2378,16 @@ class Trainer:
                             ep_avg, ep_nb = mlx_trainer.train_epoch(
                                 mlx_pool_enc, mlx_pool_tgt, perm, batch_size,
                                 return_batch_losses=False,
+                                valid_idx=round_valid_idx,
                             )
                             round_loss_sum += ep_avg * ep_nb
                             round_n_batches += ep_nb
                         ph["steps"] += time.perf_counter() - _t_steps
+                        _mp = getattr(mlx_trainer, "last_phases", None)
+                        if _mp:
+                            ph["mx_copy"] += _mp.get("mx_copy", 0.0)
+                            ph["mx_gather"] += _mp.get("mx_gather", 0.0)
+                            ph["mx_steps"] += _mp.get("mx_steps", 0.0)
                         continue
                     if pool_on_dev:
                         round_losses = []
@@ -2397,8 +2506,9 @@ class Trainer:
                               t_steps_end=time.perf_counter())
                     print(f"  phases round {round_idx + 1}: "
                           + " ".join(f"{k} {ph[k]:.4f}" for k in (
-                              "collect", "submit", "assemble", "dump",
-                              "h2d", "perm", "steps") if k in ph)
+                              "collect", "submit", "compact", "assemble", "dump",
+                              "h2d", "perm", "mx_copy", "mx_gather", "mx_steps",
+                              "steps") if k in ph)
                           + f" | rows {n} ({ph['mb']:.1f} MB)", flush=True)
                     if metrics_out is not None:
                         metrics_out.setdefault("round_phases", []).append(
@@ -2541,31 +2651,96 @@ class Trainer:
 
     # ── Online TD(0) training ────────────────────────────────────────
 
+    def _make_online_step_fn(self, lr: float):
+        """Return `(update_state_fn, update_encoded_fn)` honoring momentum /
+        non-SGD optimizers / grad_clip cleanly, while keeping plain SGD
+        (`momentum == 0`, no `grad_clip`) on `agent.td_update*` for parity."""
+        agent = self.agent
+        use_opt = (
+            self._optimizer_cls is not torch.optim.SGD
+            or float(self._optimizer_kwargs.get("momentum", 0.0)) != 0.0
+            or self.grad_clip is not None
+        )
+        if not use_opt:
+            return (
+                lambda st, tgt: agent.td_update(st, tgt, lr),
+                lambda feat, tgt: agent.td_update_encoded(feat, tgt, lr),
+            )
+
+        opt = self._ensure_torch_optimizer()
+        for pg in opt.param_groups:
+            pg["lr"] = lr
+        clip_val = self.grad_clip
+
+        def _step_encoded(features: np.ndarray, target: float) -> float:
+            t = agent._to_device(torch.from_numpy(features))
+            x = t.unsqueeze(0)
+            opt.zero_grad(set_to_none=True)
+            v = agent.network(x).squeeze()
+            v_val = float(v.detach().item())
+            td_error = target - v_val
+            loss = 0.5 * (v - float(target)) ** 2
+            loss.backward()
+            if clip_val is not None:
+                torch.nn.utils.clip_grad_norm_(agent.network.parameters(), clip_val)
+            opt.step()
+            return td_error * td_error
+
+        def _step_state(state: BoardState, target: float) -> float:
+            return _step_encoded(agent._encode(state), target)
+
+        return _step_state, _step_encoded
+
     def train_online(
         self,
         mode: GameMode,
         num_episodes: int,
         seed: Optional[int] = None,
         log_every: int = 100,
+        *,
+        max_loss_history: Optional[int] = None,
     ) -> List[float]:
-        """Online TD(0): one update per transition via the agent's
-        `td_update`. Uses the optimizer's `lr` but not the optimizer
-        itself. Pair with SGD.
+        """Online TD(0): one update per transition.
+
+        Honors `--momentum` / non-SGD optimizers / `grad_clip` via
+        `self.optimizer`, and falls back to CPU cleanly when `device='mlx'`.
+        `max_loss_history=0` bounds memory to a 100-step logging ring buffer
+        (recording exact step count in `self._last_online_steps`).
 
         Cubeful modes dispatch to the cubeful variant.
 
-        Returns a flat list of per-step squared TD errors.
+        Returns a flat list of per-step squared TD errors (bounded by
+        `max_loss_history` when set).
         """
+        if max_loss_history is not None and max_loss_history < 0:
+            raise ValueError(
+                f"max_loss_history must be >= 0 or None (got {max_loss_history!r})"
+            )
         mode.validate_agent(self.agent)
         if mode.initial_match_state() is not None:
             return self._train_online_cubeful_money(
                 mode, num_episodes, seed=seed, log_every=log_every,
+                max_loss_history=max_loss_history,
             )
 
         rng = random.Random(seed)
-        lr = self.optimizer.param_groups[0]["lr"]
-        losses: List[float] = []
+        lr = self._lr if self.optimizer is None else self.optimizer.param_groups[0]["lr"]
+        step_state, _ = self._make_online_step_fn(lr)
+        keep_losses = (max_loss_history is None or max_loss_history > 0)
+        losses: Optional[Union[List[float], deque]] = (
+            [] if max_loss_history is None
+            else (deque(maxlen=max_loss_history) if max_loss_history > 0 else None)
+        )
+        recent_ring: deque = deque(maxlen=100)
+        n_steps = 0
         agent = self.agent  # local alias
+
+        def _record(err_sq: float) -> None:
+            nonlocal n_steps
+            n_steps += 1
+            recent_ring.append(err_sq)
+            if keep_losses:
+                losses.append(err_sq)
 
         for episode in range(1, num_episodes + 1):
             state, dice = opening_roll(rng)
@@ -2578,22 +2753,22 @@ class Trainer:
                     if next_state.is_game_over():
                         outcome = mode.make_terminal_outcome(next_state)
                         target = agent.terminal_target(outcome)
-                        losses.append(agent.td_update(state, target, lr))
+                        _record(step_state(state, target))
                         break
-                    losses.append(agent.td_update(state, bootstrap, lr))
+                    _record(step_state(state, bootstrap))
                     state = next_state
                 else:
                     opp_view = switch_turn(state)
                     target = agent.bootstrap_target(opp_view)
-                    losses.append(agent.td_update(state, target, lr))
+                    _record(step_state(state, target))
                     state = opp_view
                 dice = (rng.randint(1, 6), rng.randint(1, 6))
 
             if log_every and episode % log_every == 0:
-                recent = losses[-100:] if losses else [0.0]
-                avg = sum(recent) / len(recent)
+                avg = (sum(recent_ring) / len(recent_ring)) if recent_ring else 0.0
                 print(f"Episode {episode:6d} | recent step loss {avg:.4f}")
 
+        self._last_online_steps = n_steps
         if losses is None:
             return []
         return losses if isinstance(losses, list) else list(losses)
@@ -2604,15 +2779,30 @@ class Trainer:
         num_episodes: int,
         seed: Optional[int] = None,
         log_every: int = 100,
+        *,
+        max_loss_history: Optional[int] = None,
     ) -> List[float]:
         """Online TD(0) for cubeful money games. Same per-turn samples
-        as _collect_episode_cubeful_money, but each is applied with
-        `td_update_encoded` as soon as it is produced.
+        as _collect_episode_cubeful_money, applied immediately per transition.
         """
         rng = random.Random(seed)
-        lr = self.optimizer.param_groups[0]["lr"]
-        losses: List[float] = []
+        lr = self._lr if self.optimizer is None else self.optimizer.param_groups[0]["lr"]
+        _, step_encoded = self._make_online_step_fn(lr)
+        keep_losses = (max_loss_history is None or max_loss_history > 0)
+        losses: Optional[Union[List[float], deque]] = (
+            [] if max_loss_history is None
+            else (deque(maxlen=max_loss_history) if max_loss_history > 0 else None)
+        )
+        recent_ring: deque = deque(maxlen=100)
+        n_steps = 0
         agent = self.agent
+
+        def _record(err_sq: float) -> None:
+            nonlocal n_steps
+            n_steps += 1
+            recent_ring.append(err_sq)
+            if keep_losses:
+                losses.append(err_sq)
 
         for episode in range(1, num_episodes + 1):
             state, dice = opening_roll(rng)
@@ -2638,23 +2828,15 @@ class Trainer:
                             state, match_state, hint=offer,
                         )
                         if takes:
-                            losses.append(
-                                agent.td_update_encoded(
-                                    cube_enc, v_double_take, lr)
-                            )
+                            _record(step_encoded(cube_enc, v_double_take))
                             match_state = match_state.after_take(player)
                         else:
-                            losses.append(
-                                agent.td_update_encoded(cube_enc, 1.0, lr)
-                            )
+                            _record(step_encoded(cube_enc, 1.0))
                             break
                     else:
                         # No double: target = checker-phase value.
                         v_no_double = offer._cache[f"v_no_double_{ply_tag}"]
-                        losses.append(
-                            agent.td_update_encoded(
-                                cube_enc, v_no_double, lr)
-                        )
+                        _record(step_encoded(cube_enc, v_no_double))
 
                 # ── Checker decision phase ─────────────────────
                 post_persp = cube_perspective(match_state.cube_owner, player)
@@ -2671,13 +2853,9 @@ class Trainer:
                             next_state, match_state,
                         )
                         target = agent.terminal_target(outcome)
-                        losses.append(
-                            agent.td_update_encoded(enc, target, lr)
-                        )
+                        _record(step_encoded(enc, target))
                         break
-                    losses.append(
-                        agent.td_update_encoded(enc, bootstrap, lr)
-                    )
+                    _record(step_encoded(enc, bootstrap))
                     state = next_state
                 else:
                     opp_view = switch_turn(state)
@@ -2689,19 +2867,17 @@ class Trainer:
                         opp_view, opp_persp,
                         is_cube_action=opp_cube_action,
                     )
-                    losses.append(
-                        agent.td_update_encoded(enc, -v_opp, lr)
-                    )
+                    _record(step_encoded(enc, -v_opp))
                     state = opp_view
 
                 dice = (rng.randint(1, 6), rng.randint(1, 6))
                 is_opening = False
 
             if log_every and episode % log_every == 0:
-                recent = losses[-100:] if losses else [0.0]
-                avg = sum(recent) / len(recent)
+                avg = (sum(recent_ring) / len(recent_ring)) if recent_ring else 0.0
                 print(f"Episode {episode:6d} | recent step loss {avg:.4f}")
 
+        self._last_online_steps = n_steps
         if losses is None:
             return []
         return losses if isinstance(losses, list) else list(losses)
