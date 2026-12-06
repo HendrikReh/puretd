@@ -799,6 +799,18 @@ impl Engine {
         Ok((val, sec))
     }
 
+    #[inline]
+    fn inner_filters_for(&self, plies: u8, level1_filter: MoveFilter) -> [MoveFilter; 2] {
+        if plies >= 3 {
+            [
+                self.config.level2_filter.unwrap_or(level1_filter),
+                level1_filter,
+            ]
+        } else {
+            [level1_filter, level1_filter]
+        }
+    }
+
     /// Top-level `W(board, cubes, plies)` entry that dispatches `plies >= 2` through the
     /// parallel flat worklist when `self.threads() > 1 && dedup`.
     #[allow(clippy::too_many_arguments)]
@@ -810,6 +822,32 @@ impl Engine {
         short_circuit_bearoff: bool,
         dedup: bool,
         level1_filter: MoveFilter,
+        cancel: Option<&CancelToken>,
+        scratch: &mut SearchScratch,
+    ) -> Result<([f64; MAX_MONEY_CTXS], [f64; MAX_MONEY_CTXS]), SearchError> {
+        let inner_filters = self.inner_filters_for(plies, level1_filter);
+        self.eval_post_cube_entry_filters(
+            board,
+            cubes,
+            plies,
+            short_circuit_bearoff,
+            dedup,
+            inner_filters,
+            cancel,
+            scratch,
+        )
+    }
+
+    /// Top-level `W(board, cubes, plies)` entry with explicit `[d2_filter, d3_filter]`.
+    #[allow(clippy::too_many_arguments)]
+    fn eval_post_cube_entry_filters(
+        &self,
+        board: &BoardState,
+        cubes: &[CubeState],
+        plies: u8,
+        short_circuit_bearoff: bool,
+        dedup: bool,
+        inner_filters: [MoveFilter; 2],
         cancel: Option<&CancelToken>,
         scratch: &mut SearchScratch,
     ) -> Result<([f64; MAX_MONEY_CTXS], [f64; MAX_MONEY_CTXS]), SearchError> {
@@ -825,7 +863,7 @@ impl Engine {
                 cubes,
                 plies,
                 short_circuit_bearoff,
-                level1_filter,
+                inner_filters,
                 &mut tasks,
                 &mut scratch.eval,
                 &mut scratch.bearoff,
@@ -833,7 +871,7 @@ impl Engine {
             )?;
             if !tasks.is_empty() {
                 let results =
-                    self.execute_flat_tasks(&tasks, short_circuit_bearoff, level1_filter, cancel)?;
+                    self.execute_flat_tasks(&tasks, short_circuit_bearoff, inner_filters, cancel)?;
                 self.finalize_l1_plan(&mut plan, &results, true);
             } else if plan.n_miss > 0 {
                 // All 21 rolls were purely terminal (no child tasks to run).
@@ -849,7 +887,7 @@ impl Engine {
             plies,
             short_circuit_bearoff,
             dedup,
-            level1_filter,
+            inner_filters,
             cancel,
             &mut scratch.eval,
             &mut scratch.bearoff,
@@ -991,7 +1029,7 @@ impl Engine {
         plies: u8,
         short_circuit_bearoff: bool,
         dedup: bool,
-        level1_filter: MoveFilter,
+        inner_filters: [MoveFilter; 2],
         cancel: Option<&CancelToken>,
         eval: &mut EvalScratch,
         bo_scratch: &mut BearoffScratch,
@@ -1038,7 +1076,7 @@ impl Engine {
                 plies,
                 short_circuit_bearoff,
                 dedup,
-                level1_filter,
+                inner_filters,
                 cancel,
                 eval,
                 bo_scratch,
@@ -1055,7 +1093,7 @@ impl Engine {
             plies,
             short_circuit_bearoff,
             dedup,
-            level1_filter,
+            inner_filters,
             cancel,
             eval,
             bo_scratch,
@@ -1095,7 +1133,7 @@ impl Engine {
         plies: u8,
         short_circuit_bearoff: bool,
         dedup: bool,
-        level1_filter: MoveFilter,
+        inner_filters: [MoveFilter; 2],
         cancel: Option<&CancelToken>,
         eval: &mut EvalScratch,
         bo_scratch: &mut BearoffScratch,
@@ -1128,7 +1166,12 @@ impl Engine {
             1
         };
         let chash = self.effective_config_hash(short_circuit_bearoff);
-        let fhash = filter_hash(plies, &[level1_filter]);
+        let fhash = filter_hash(plies, &inner_filters);
+        let active_filter = if plies >= 3 {
+            inner_filters[1]
+        } else {
+            inner_filters[0]
+        };
 
         let mut out_vals = [0.0f64; MAX_MONEY_CTXS];
         let mut out_secs = [0.0f64; MAX_MONEY_CTXS];
@@ -1347,7 +1390,7 @@ impl Engine {
                             plies - 1,
                             short_circuit_bearoff,
                             dedup,
-                            level1_filter,
+                            inner_filters,
                             cancel,
                             eval,
                             bo_scratch,
@@ -1394,7 +1437,7 @@ impl Engine {
                 }
                 cur.roll_keep[m].clear();
                 cur.roll_keep[m].resize(nr, false);
-                let _ = level1_filter.apply(
+                let _ = active_filter.apply(
                     &cur.roll_scores[..nr],
                     &cur.roll_term[..nr],
                     &mut cur.filter_order,
@@ -1445,7 +1488,7 @@ impl Engine {
                     plies - 1,
                     short_circuit_bearoff,
                     dedup,
-                    level1_filter,
+                    inner_filters,
                     cancel,
                     eval,
                     bo_scratch,
@@ -1621,7 +1664,7 @@ impl Engine {
         cubes: &[CubeState],
         plies: u8,
         short_circuit_bearoff: bool,
-        level1_filter: MoveFilter,
+        inner_filters: [MoveFilter; 2],
         tasks: &mut Vec<FlatChildTask>,
         eval: &mut EvalScratch,
         bo_scratch: &mut BearoffScratch,
@@ -1633,7 +1676,12 @@ impl Engine {
             1
         };
         let chash = self.effective_config_hash(short_circuit_bearoff);
-        let fhash = filter_hash(plies, &[level1_filter]);
+        let fhash = filter_hash(plies, &inner_filters);
+        let active_filter = if plies >= 3 {
+            inner_filters[1]
+        } else {
+            inner_filters[0]
+        };
 
         let mut plan = L1Plan {
             board: *board,
@@ -1739,7 +1787,7 @@ impl Engine {
                 }
                 cur.roll_keep[m].clear();
                 cur.roll_keep[m].resize(nr, false);
-                let _ = level1_filter.apply(
+                let _ = active_filter.apply(
                     &cur.roll_scores[..nr],
                     &cur.roll_term[..nr],
                     &mut cur.filter_order,
@@ -1797,7 +1845,7 @@ impl Engine {
         &self,
         tasks: &[FlatChildTask],
         short_circuit_bearoff: bool,
-        level1_filter: MoveFilter,
+        inner_filters: [MoveFilter; 2],
         cancel: Option<&CancelToken>,
     ) -> Result<Vec<FlatTaskResult>, SearchError> {
         check_cancel(cancel)?;
@@ -1837,7 +1885,7 @@ impl Engine {
                                 task.depth_child,
                                 short_circuit_bearoff,
                                 true,
-                                level1_filter,
+                                inner_filters,
                                 cancel,
                                 &mut scratch.eval,
                                 &mut scratch.bearoff,
@@ -2504,8 +2552,17 @@ impl Engine {
                 });
                 Ok(moves2)
             }
-            AnalysisPreset::Analysis2Ply | AnalysisPreset::Exact => {
-                let d1_filter = if preset == AnalysisPreset::Exact {
+            AnalysisPreset::Analysis2Ply
+            | AnalysisPreset::Exact
+            | AnalysisPreset::Analysis3PlyCube => {
+                // Phase 6 falsification gate dropped 3-ply checker search: Analysis3PlyCube
+                // runs Analysis2Ply for checker play.
+                let eff_preset = if preset == AnalysisPreset::Analysis3PlyCube {
+                    AnalysisPreset::Analysis2Ply
+                } else {
+                    preset
+                };
+                let d1_filter = if eff_preset == AnalysisPreset::Exact {
                     MoveFilter::ALL
                 } else {
                     MoveFilter::analysis_1ply()
@@ -2544,8 +2601,8 @@ impl Engine {
                     dice,
                     cube,
                     2,
-                    preset.root_filter(),
-                    preset.level1_filter(),
+                    eff_preset.root_filter(),
+                    eff_preset.level1_filter(),
                     Some((&prior_scores, &prior_sec)),
                     Some(cancel),
                     &mut scratch,
@@ -2966,7 +3023,7 @@ impl Engine {
                             1,
                             true,
                             true,
-                            MoveFilter::ALL,
+                            [MoveFilter::ALL; 2],
                             cancel,
                             &mut scratch.eval,
                             &mut scratch.bearoff,
@@ -2988,6 +3045,47 @@ impl Engine {
         Ok(out)
     }
 
+    /// Evaluate a caller-selected list of non-terminal post-move candidate boards at `plies >= 2`
+    /// using the flat parallel worklist (for progressive `2 -> 3` ply root screening prototypes).
+    /// Returns `(opp_val, opp_sec)` per candidate (mover's value is `flip_scalar(mode, opp_val)`).
+    pub fn eval_candidates_at_depth(
+        &self,
+        cands: &[(usize, BoardState)],
+        cube: Option<CubeState>,
+        plies: u8,
+        scratch: &mut SearchScratch,
+    ) -> Result<Vec<(f64, f64)>, SearchError> {
+        Self::check_depth(plies)?;
+        if cands.is_empty() {
+            return Ok(Vec::new());
+        }
+        if plies >= 2 && self.use_parallel_pool() {
+            self.eval_candidates_deep_parallel(
+                cands,
+                cube,
+                plies,
+                self.config.level1_filter,
+                None,
+                scratch,
+            )
+        } else {
+            let mut out = Vec::with_capacity(cands.len());
+            for &(_, rs) in cands {
+                out.push(self.eval_pre_cube_entry(
+                    &rs,
+                    cube,
+                    plies,
+                    true,
+                    true,
+                    self.config.level1_filter,
+                    None,
+                    scratch,
+                )?);
+            }
+            Ok(out)
+        }
+    }
+
     /// Flat-parallel `plies >= 2` evaluation across all kept root candidates:
     /// 1. Build an `L1Plan` per candidate (parallel across candidates when `cands.len() >= 2`).
     /// 2. Execute ONE flat `rayon` worklist across all `(cand, roll, child)` tasks.
@@ -3003,6 +3101,7 @@ impl Engine {
         scratch: &mut SearchScratch,
     ) -> Result<Vec<(f64, f64)>, SearchError> {
         check_cancel(cancel)?;
+        let inner_filters = self.inner_filters_for(plies, level1_filter);
         let n = cands.len();
         let fold_cube = self.mode.is_cubeful()
             && self.config.cube_levels != CubeLevels::None
@@ -3036,7 +3135,7 @@ impl Engine {
                                     cube,
                                     plies,
                                     fold_cube,
-                                    level1_filter,
+                                    inner_filters,
                                     &mut wscratch.eval,
                                     &mut wscratch.bearoff,
                                     &mut wscratch.depths[0],
@@ -3064,7 +3163,7 @@ impl Engine {
                 cube,
                 plies,
                 fold_cube,
-                level1_filter,
+                inner_filters,
                 &mut scratch.eval,
                 &mut scratch.bearoff,
                 &mut scratch.depths[0],
@@ -3091,7 +3190,7 @@ impl Engine {
         }
 
         // Phase B: execute ALL child tasks across all candidates in ONE flat parallel pass!
-        let task_results = self.execute_flat_tasks(&all_tasks, true, level1_filter, cancel)?;
+        let task_results = self.execute_flat_tasks(&all_tasks, true, inner_filters, cancel)?;
 
         // Phase C: deterministic per-candidate reduction + W -> V fold.
         let mut out = Vec::with_capacity(n);
@@ -3134,7 +3233,7 @@ impl Engine {
         cube: Option<CubeState>,
         plies: u8,
         fold_cube: bool,
-        level1_filter: MoveFilter,
+        inner_filters: [MoveFilter; 2],
         eval: &mut EvalScratch,
         bo_scratch: &mut BearoffScratch,
         cur: &mut DepthScratch,
@@ -3161,7 +3260,7 @@ impl Engine {
                 &cl.w_cubes[..cl.w_len],
                 plies,
                 true,
-                level1_filter,
+                inner_filters,
                 &mut local_tasks,
                 eval,
                 bo_scratch,
@@ -3180,7 +3279,7 @@ impl Engine {
                 &[],
                 plies,
                 true,
-                level1_filter,
+                inner_filters,
                 &mut local_tasks,
                 eval,
                 bo_scratch,
@@ -3220,7 +3319,27 @@ impl Engine {
         plies: u8,
         scratch: &mut SearchScratch,
     ) -> Result<CubeEval, SearchError> {
-        self.analyze_cube_impl(board, cube, plies, self.config.level1_filter, None, scratch)
+        let inner = self.inner_filters_for(plies, self.config.level1_filter);
+        self.analyze_cube_impl(board, cube, plies, inner, None, scratch)
+    }
+
+    /// Full money-game cube analysis under a named [`AnalysisPreset`] (including
+    /// [`AnalysisPreset::Analysis3PlyCube`], which uses `L1 = 1..3/0.06` and `L2 = 1..2/0.04`).
+    pub fn analyze_cube_preset(
+        &self,
+        board: &BoardState,
+        cube: CubeState,
+        preset: AnalysisPreset,
+        scratch: &mut SearchScratch,
+    ) -> Result<CubeEval, SearchError> {
+        self.analyze_cube_impl(
+            board,
+            cube,
+            preset.max_depth(),
+            preset.inner_filters(),
+            None,
+            scratch,
+        )
     }
 
     /// Cancellable money-game cube analysis at `plies` (`0..=MAX_DEPTH`).
@@ -3232,18 +3351,13 @@ impl Engine {
         cancel: &CancelToken,
         scratch: &mut SearchScratch,
     ) -> Result<CubeEval, SearchError> {
-        self.analyze_cube_impl(
-            board,
-            cube,
-            plies,
-            self.config.level1_filter,
-            Some(cancel),
-            scratch,
-        )
+        let inner = self.inner_filters_for(plies, self.config.level1_filter);
+        self.analyze_cube_impl(board, cube, plies, inner, Some(cancel), scratch)
     }
 
     /// Iterative-deepening streaming cube analysis (`1-ply` then `2-ply` for `Analysis2Ply`
-    /// and `Exact`; single pass for `Analysis1Ply` and `Play2Ply`).
+    /// and `Exact`; `1-ply` -> `2-ply` -> `3-ply` for `Analysis3PlyCube`; single pass for
+    /// `Analysis1Ply` and `Play2Ply`).
     ///
     /// `on_depth` is invoked strictly on the calling thread between passes; respects `cancel`.
     pub fn analyze_cube_streaming<F>(
@@ -3265,7 +3379,7 @@ impl Engine {
                     board,
                     cube,
                     1,
-                    MoveFilter::ALL,
+                    [MoveFilter::ALL; 2],
                     Some(cancel),
                     &mut scratch,
                 )?;
@@ -3282,7 +3396,7 @@ impl Engine {
                     board,
                     cube,
                     2,
-                    preset.level1_filter(),
+                    preset.inner_filters(),
                     Some(cancel),
                     &mut scratch,
                 )?;
@@ -3299,7 +3413,7 @@ impl Engine {
                     board,
                     cube,
                     1,
-                    MoveFilter::ALL,
+                    [MoveFilter::ALL; 2],
                     Some(cancel),
                     &mut scratch,
                 )?;
@@ -3314,7 +3428,7 @@ impl Engine {
                     board,
                     cube,
                     2,
-                    preset.level1_filter(),
+                    preset.inner_filters(),
                     Some(cancel),
                     &mut scratch,
                 )?;
@@ -3326,6 +3440,53 @@ impl Engine {
                 });
                 Ok(ev2)
             }
+            AnalysisPreset::Analysis3PlyCube => {
+                let ev1 = self.analyze_cube_impl(
+                    board,
+                    cube,
+                    1,
+                    [MoveFilter::ALL; 2],
+                    Some(cancel),
+                    &mut scratch,
+                )?;
+                check_cancel(Some(cancel))?;
+                on_depth(DepthUpdate {
+                    depth: 1,
+                    moves: Vec::new(),
+                    cube: Some(ev1.decision),
+                });
+                check_cancel(Some(cancel))?;
+                let ev2 = self.analyze_cube_impl(
+                    board,
+                    cube,
+                    2,
+                    AnalysisPreset::Analysis2Ply.inner_filters(),
+                    Some(cancel),
+                    &mut scratch,
+                )?;
+                check_cancel(Some(cancel))?;
+                on_depth(DepthUpdate {
+                    depth: 2,
+                    moves: Vec::new(),
+                    cube: Some(ev2.decision),
+                });
+                check_cancel(Some(cancel))?;
+                let ev3 = self.analyze_cube_impl(
+                    board,
+                    cube,
+                    3,
+                    preset.inner_filters(),
+                    Some(cancel),
+                    &mut scratch,
+                )?;
+                check_cancel(Some(cancel))?;
+                on_depth(DepthUpdate {
+                    depth: 3,
+                    moves: Vec::new(),
+                    cube: Some(ev3.decision),
+                });
+                Ok(ev3)
+            }
         }
     }
 
@@ -3334,7 +3495,7 @@ impl Engine {
         board: &BoardState,
         cube: CubeState,
         plies: u8,
-        level1_filter: MoveFilter,
+        inner_filters: [MoveFilter; 2],
         cancel: Option<&CancelToken>,
         scratch: &mut SearchScratch,
     ) -> Result<CubeEval, SearchError> {
@@ -3353,13 +3514,13 @@ impl Engine {
 
         let persp = cube.persp_for(board.turn);
         if persp == CubePerspective::Theirs {
-            let (w, _) = self.eval_post_cube_entry(
+            let (w, _) = self.eval_post_cube_entry_filters(
                 board,
                 &[cube],
                 plies,
                 true,
                 true,
-                level1_filter,
+                inner_filters,
                 cancel,
                 scratch,
             )?;
@@ -3373,13 +3534,13 @@ impl Engine {
         }
 
         let cubes = [cube, cube.after_take(board.turn)];
-        let (w, _) = self.eval_post_cube_entry(
+        let (w, _) = self.eval_post_cube_entry_filters(
             board,
             &cubes,
             plies,
             true,
             true,
-            level1_filter,
+            inner_filters,
             cancel,
             scratch,
         )?;
