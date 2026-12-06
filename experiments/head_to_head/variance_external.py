@@ -400,7 +400,7 @@ class RustRunner:
     def __init__(self, specs, every, cubeful, jacoby, gnubg_plies=0,
                  native_plies=(0, 0), root_filter=0.0, *,
                  single_pass=False, rust_preset=None, rust_threads=1,
-                 rust_cache_mb=16):
+                 rust_cache_mb=16, batch_threads=1):
         from multiprocessing.util import Finalize
         from puretd_rs import RustAgent
 
@@ -411,6 +411,7 @@ class RustRunner:
         self.jacoby = jacoby
         self.native_plies = tuple(native_plies)
         self.single_pass = bool(single_pass)
+        self.batch_threads = max(1, int(batch_threads))
         self.has_external = any(s in GNUBG_SIDES for s in specs[:2])
         if self.has_external:
             from third_party_opponents.gnubg import gnubg_external as G
@@ -509,7 +510,7 @@ class RustRunner:
                         plies2=self.native_plies[1],
                         every=self.every,
                         single_pass=self.single_pass,
-                        threads=1,
+                        threads=getattr(self, "batch_threads", 1),
                         pair_start=start,
                     )
                     return start, data

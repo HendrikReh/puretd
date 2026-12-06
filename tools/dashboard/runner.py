@@ -22,9 +22,17 @@ import time
 from typing import Any
 
 from .advisor import POWER_PROFILES
-from .registry import compute_l2_footprint, compute_params, inspect_checkpoint, read_run_detail
+from .registry import (
+    compute_l2_footprint,
+    compute_params,
+    inspect_checkpoint,
+    read_run_detail,
+    recommended_collect_workers,
+)
 
 GRACEFUL_STOP_TIMEOUT_S = 20.0
+AUTO_EVAL_CONCURRENT_MAX_WORKERS = 4
+DEFAULT_CORUN_MLX_CACHE_LIMIT_MB = 4096
 
 
 ALLOWED_TOOLS: frozenset[str] = frozenset({
@@ -127,10 +135,17 @@ def _job_resource_classes(
 ALLOWED_ENV_KEYS: frozenset[str] = frozenset({
     "BG_COLLECT_CHUNK_EPS",
     "BG_COLLECT_THREADS",
+    "BG_EVAL_QOS",
+    "BG_MLX_CACHE_LIMIT_MB",
     "BG_MLX_EVAL_EVERY",
+    "BG_MLX_SUPERSTEP_K",
+    "BG_ROUND_PHASES",
+    "BG_ROUND_TIMING",
     "GNUBG_CMD",
     "OMP_NUM_THREADS",
     "OPENBLAS_NUM_THREADS",
+    "RAYON_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
 })
 
 
@@ -357,8 +372,17 @@ def estimate_job(
     grad_clip = float(payload.get("grad_clip") if payload.get("grad_clip") not in (None, "") else 1.0)
     save_every = int(float(payload.get("save_every") or 0))
     warmup_cycles = int(float(payload.get("warmup_cycles") or 0))
-    workers = max(1, min(64, int(float(payload.get("workers") or (os.cpu_count() or 14)))))
     device = str(payload.get("device") or "mlx").strip().lower()
+    c_collect_backend = str(payload.get("c_collect_backend") or "neon").strip().lower()
+    if payload.get("workers") not in (None, ""):
+        workers = max(1, min(64, int(float(payload["workers"]))))
+    elif tool in ("train_batch", "train_prob5", "collect_positions"):
+        workers = recommended_collect_workers(
+            input_size, hidden_sizes, output_size,
+            backend=c_collect_backend, oneply=oneply, device=device,
+        )
+    else:
+        workers = max(1, min(64, os.cpu_count() or 14))
     pipeline_collect = bool(payload.get("pipeline_collect", True))
     boltzmann_temp = float(payload.get("boltzmann_temp") or 0.0)
     oneply_acting = bool(payload.get("oneply_acting", False))
@@ -459,8 +483,12 @@ def estimate_job(
         if save_every > 0:
             argv.extend(["--save-every", str(save_every)])
         argv.extend(["--workers", str(workers), "--device", device])
+        if c_collect_backend in ("cblas", "simd", "ref", "torch"):
+            argv.extend(["--c-collect-backend", c_collect_backend])
         if pipeline_collect:
             argv.append("--pipeline-collect")
+        if workers > 1:
+            env.setdefault("VECLIB_MAXIMUM_THREADS", "1")
 
         out_pt = save_path or f"working_models/{tool}_{'_'.join(str(h) for h in hidden_sizes)}.pt"
         argv.extend(["--save", out_pt])
@@ -587,6 +615,8 @@ def estimate_job(
         ]
         if oneply:
             argv.append("--oneply")
+        if workers > 1:
+            env.setdefault("VECLIB_MAXIMUM_THREADS", "1")
         if metrics_log_path:
             argv.extend(["--metrics-log", metrics_log_path])
         if strict_inputs and not (repo_root / model_pt).is_file():
@@ -639,6 +669,8 @@ def estimate_job(
             argv.extend(["--checkpoint-every", str(max(1, int(float(payload["checkpoint_every"]))))])
         if metrics_log_path:
             argv.extend(["--metrics-log", metrics_log_path])
+        if workers > 1:
+            env.setdefault("VECLIB_MAXIMUM_THREADS", "1")
         if strict_inputs and not (repo_root / model_bin).is_file():
             errors.append({"code": "missing_input", "message": f"BGNV teacher .bin not found: {model_bin} (run export_bgnv first)"})
         if broad == 0 and hard > 0:
@@ -728,6 +760,8 @@ def estimate_job(
                 argv.extend(["--rust-preset", "play-2ply"])
         if metrics_log_path:
             argv.extend(["--metrics-log", metrics_log_path])
+        if eval_workers > 1:
+            env.setdefault("VECLIB_MAXIMUM_THREADS", "1")
         if side2 in ("gnubg-ext", "gnubg-ext-full"):
             gnubg_bin = os.environ.get("GNUBG_CMD") or "/Users/hendrik/.local/bin/gnubg"
             if Path(gnubg_bin).is_file():
@@ -1261,8 +1295,27 @@ class JobManager:
         metrics_abs = self.repo_root / metrics_rel
         log_abs = run_dir / "stdout.log"
 
+        effective_env = dict(est["env"])
+        w_flag = _extract_cli_flag(est["argv"], "--workers") or _extract_cli_flag(est["argv"], "--threads")
+        try:
+            is_multi_worker = w_flag is not None and int(w_flag) > 1
+        except ValueError:
+            is_multi_worker = False
+        if is_multi_worker:
+            effective_env.setdefault("VECLIB_MAXIMUM_THREADS", "1")
+        if "gpu" in req_resources:
+            with self._lock:
+                has_corunning_cpu = any(
+                    rid != safe_rid
+                    and (j.get("active") or j.get("status") == "starting")
+                    and "cpu" in (j.get("resources") or ())
+                    for rid, j in self._jobs.items()
+                )
+            if has_corunning_cpu or pce_cfg is not None or ("cpu" in req_resources and allow_concurrent):
+                effective_env.setdefault("BG_MLX_CACHE_LIMIT_MB", str(DEFAULT_CORUN_MLX_CACHE_LIMIT_MB))
+
         proc_env = os.environ.copy()
-        proc_env.update(est["env"])
+        proc_env.update(effective_env)
         proc_env["BG_METRICS_LOG"] = str(metrics_abs)
         proc_env["BG_RUN_ID"] = safe_rid
         proc_env["PYTHONUNBUFFERED"] = "1"
@@ -1299,7 +1352,7 @@ class JobManager:
             "exit_code": None,
             "command": est["command"],
             "argv": est["argv"],
-            "env": est["env"],
+            "env": effective_env,
             "resources": sorted(req_resources),
             "depends_on": list(dep_ids),
             "cancel_reason": None,
@@ -1353,7 +1406,7 @@ class JobManager:
             "pid": proc.pid,
             "command": est["command"],
             "argv": est["argv"],
-            "env": est["env"],
+            "env": effective_env,
             "metrics_path": metrics_rel,
             "log_path": f"runs/{safe_rid}/stdout.log",
             "status": "running",
@@ -1886,13 +1939,24 @@ class JobManager:
 
         # Serialize multiple auto-evals for the same training run if a prior one is still pending
         depends_on: list[str] = []
-        if prev_eval_ids:
-            last_eval_id = prev_eval_ids[-1]
-            with self._lock:
+        training_active = False
+        with self._lock:
+            if prev_eval_ids:
+                last_eval_id = prev_eval_ids[-1]
                 last_info = self._jobs.get(last_eval_id)
                 if last_info and (last_info.get("active") or last_info.get("status") in ("queued", "starting")):
                     depends_on = [last_eval_id]
+            training_active = any(
+                (j.get("active") or j.get("status") == "starting")
+                and j.get("tool") in ("train_batch", "train_prob5", "distill")
+                for j in self._jobs.values()
+            )
 
+        eval_workers = (
+            min(int(cfg["workers"]), AUTO_EVAL_CONCURRENT_MAX_WORKERS)
+            if training_active
+            else int(cfg["workers"])
+        )
         eval_seq = len(prev_eval_ids) + 1
         eval_payload: dict[str, Any] = {
             "tool": "variance",
@@ -1902,11 +1966,12 @@ class JobManager:
             "reference": cfg["reference"],
             "pairs": cfg["pairs"],
             "backend": cfg["backend"],
-            "workers": cfg["workers"],
+            "workers": eval_workers,
             "allow_concurrent": True,
             "caffeinate": False,
             "run_id": f"{run_id}_eval_{eval_seq}",
             "stage_id": stage_id,
+            "env_overrides": {"BG_EVAL_QOS": "utility"},
         }
         if depends_on:
             eval_payload["depends_on"] = depends_on

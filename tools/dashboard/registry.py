@@ -115,6 +115,51 @@ def compute_l2_footprint(
     }
 
 
+WIDE_NET_WEIGHT_THRESHOLD_MB = 3.0
+
+
+def _host_core_counts() -> tuple[int, int]:
+    """Return `(p_cores, total_physical_cores)` for Apple Silicon / host CPU."""
+    try:
+        from gpu_context import p_cores as _p_cores, physical_cores as _phys_cores
+        total = max(1, int(_phys_cores()))
+        p_cnt = max(1, min(int(_p_cores()), total))
+        return p_cnt, total
+    except Exception:
+        total = max(1, os.cpu_count() or 14)
+        p_cnt = min(10, total) if sys.platform == "darwin" else total
+        return p_cnt, total
+
+
+def recommended_collect_workers(
+    input_size: int,
+    hidden_sizes: list[int],
+    output_size: int,
+    *,
+    backend: str = "neon",
+    oneply: bool = False,
+    device: str = "mlx",
+) -> int:
+    """Topology-aware default collector workers on Apple Silicon.
+
+    - Wide models (`weights_mb > 3.0`, e.g. `5L-wide` `[768,768,512,256,256]`
+      or `1024`-wide) or `--c-collect-backend cblas` (AMX) use P-cores only
+      (`p_cores` = 10 for 1-ply/CPU, `p_cores - 1` = 9 for 0-ply MLX or >6 MB
+      nets) to avoid E-core stragglers, L2 eviction, and MLX dispatch starvation.
+    - Compact `neon` models (`weights_mb <= 3.0`, e.g. 4L `[512,512,256,256]`)
+      use all physical cores (14 on M4 Pro).
+    """
+    p_cnt, total = _host_core_counts()
+    b = str(backend or "neon").strip().lower()
+    l2 = compute_l2_footprint(input_size, hidden_sizes, output_size)
+    weights_mb = float(l2["weights_mb"])
+    if b == "cblas" or weights_mb > WIDE_NET_WEIGHT_THRESHOLD_MB:
+        if (not oneply and str(device or "").strip().lower() == "mlx") or weights_mb > 6.0:
+            return max(1, p_cnt - 1) if p_cnt > 1 else 1
+        return max(1, p_cnt)
+    return max(1, total)
+
+
 def estimate_0ply_rel_cost(
     input_size: int,
     hidden_sizes: list[int],
@@ -2009,6 +2054,17 @@ def _build_track_pipeline(
     train_tool = "train_batch" if is_cf else "train_prob5"
     game_mode = "cubeful-money" if is_cf else "cubeless-money"
     neon_workers = max(1, os.cpu_count() or 14)
+    in_dim = 200 if is_cf else 196
+    out_dim = 1 if is_cf else 5
+    w_4l_1ply = recommended_collect_workers(
+        in_dim, [512, 512, 256, 256], out_dim, backend="neon", oneply=True, device="mlx"
+    )
+    w_5lw_0ply = recommended_collect_workers(
+        in_dim, [768, 768, 512, 256, 256], out_dim, backend="neon", oneply=False, device="mlx"
+    )
+    w_5lw_1ply = recommended_collect_workers(
+        in_dim, [768, 768, 512, 256, 256], out_dim, backend="neon", oneply=True, device="mlx"
+    )
 
     incumbent_4l = (
         "best_models/cubeful_money_512_512_256_256.pt"
@@ -2131,7 +2187,7 @@ def _build_track_pipeline(
                 f"{'--game-mode cubeful-money --jacoby ' if is_cf else ''}"
                 f"--oneply --num-episodes 10000000 --episodes-per-round 4000 --batch-size 256 "
                 f"--lr {lr_polish[0]} --end-lr {lr_polish[1]} --grad-clip 1.0 "
-                f"--save-every 2000000 --auto-resume --save-every-minutes 15 --workers 14 --device mlx --pipeline-collect --save {p0_polish}"
+                f"--save-every 2000000 --auto-resume --save-every-minutes 15 --workers {w_4l_1ply} --device mlx --pipeline-collect --save {p0_polish}"
             ),
             "composer_preset": {
                 "tool": train_tool,
@@ -2146,7 +2202,7 @@ def _build_track_pipeline(
                 "end_lr": lr_polish[1],
                 "grad_clip": 1.0,
                 "save_every": 2_000_000,
-                "workers": 14,
+                "workers": w_4l_1ply,
                 "device": "mlx",
                 "pipeline_collect": True,
                 "save_path": p0_polish,
@@ -2201,7 +2257,7 @@ def _build_track_pipeline(
                 f"{'--game-mode cubeful-money --jacoby ' if is_cf else ''}"
                 f"--num-episodes 15000000 --episodes-per-round 4000 --batch-size 256 "
                 f"--lr {lr_absorb[0]} --end-lr {lr_absorb[1]} --grad-clip 1.0 "
-                f"--save-every 5000000 --auto-resume --save-every-minutes 15 --workers 14 --device mlx --pipeline-collect --save {p1_expand}"
+                f"--save-every 5000000 --auto-resume --save-every-minutes 15 --workers {w_5lw_0ply} --device mlx --pipeline-collect --save {p1_expand}"
             ),
             "composer_preset": {
                 "tool": train_tool,
@@ -2217,7 +2273,7 @@ def _build_track_pipeline(
                 "end_lr": lr_absorb[1],
                 "grad_clip": 1.0,
                 "save_every": 5_000_000,
-                "workers": 14,
+                "workers": w_5lw_0ply,
                 "device": "mlx",
                 "pipeline_collect": True,
                 "save_path": p1_expand,
@@ -2247,7 +2303,7 @@ def _build_track_pipeline(
                 f"{'--game-mode cubeful-money --jacoby ' if is_cf else ''}"
                 f"--oneply --num-episodes 35000000 --episodes-per-round 4000 --batch-size 256 "
                 f"--lr {lr_1ply[0]} --end-lr {lr_1ply[1]} --grad-clip 1.0 "
-                f"--save-every 5000000 --auto-resume --save-every-minutes 15 --workers 14 --device mlx --pipeline-collect --save {p1_1ply}"
+                f"--save-every 5000000 --auto-resume --save-every-minutes 15 --workers {w_5lw_1ply} --device mlx --pipeline-collect --save {p1_1ply}"
             ),
             "composer_preset": {
                 "tool": train_tool,
@@ -2262,7 +2318,7 @@ def _build_track_pipeline(
                 "end_lr": lr_1ply[1],
                 "grad_clip": 1.0,
                 "save_every": 5_000_000,
-                "workers": 14,
+                "workers": w_5lw_1ply,
                 "device": "mlx",
                 "pipeline_collect": True,
                 "save_path": p1_1ply,
@@ -2374,7 +2430,7 @@ def _build_track_pipeline(
                 f"{'--game-mode cubeful-money --jacoby ' if is_cf else ''}"
                 f"--oneply --num-episodes 8000000 --episodes-per-round 4000 --batch-size 256 "
                 f"--lr {lr_polish[0]} --end-lr {lr_polish[1]} --grad-clip 1.0 "
-                f"--save-every 2000000 --auto-resume --save-every-minutes 15 --workers 14 --device mlx --pipeline-collect --save {p2_polish}"
+                f"--save-every 2000000 --auto-resume --save-every-minutes 15 --workers {w_5lw_1ply} --device mlx --pipeline-collect --save {p2_polish}"
             ),
             "composer_preset": {
                 "tool": train_tool,
@@ -2389,7 +2445,7 @@ def _build_track_pipeline(
                 "end_lr": lr_polish[1],
                 "grad_clip": 1.0,
                 "save_every": 2_000_000,
-                "workers": 14,
+                "workers": w_5lw_1ply,
                 "device": "mlx",
                 "pipeline_collect": True,
                 "save_path": p2_polish,

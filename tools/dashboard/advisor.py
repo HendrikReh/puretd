@@ -14,11 +14,29 @@ import re
 import statistics
 from typing import Any
 
-from .registry import compute_l2_footprint
+from .registry import compute_l2_footprint, recommended_collect_workers
 
 
 def _default_neon_workers() -> int:
     return max(1, os.cpu_count() or 14)
+
+
+def _hidden_from_run(run: dict[str, Any] | None) -> list[int]:
+    if not isinstance(run, dict):
+        return [512, 512, 256, 256]
+    hs = run.get("hidden_sizes")
+    if isinstance(hs, list) and hs:
+        try:
+            return [int(x) for x in hs]
+        except (ValueError, TypeError):
+            pass
+    arch_lbl = str(run.get("arch_label") or "")
+    m = re.search(r"\[([0-9,\s]+)\]", arch_lbl)
+    if m:
+        vals = [int(x.strip()) for x in m.group(1).split(",") if x.strip().isdigit()]
+        if vals:
+            return vals
+    return [512, 512, 256, 256]
 
 
 # ---------------------------------------------------------------------------
@@ -316,6 +334,19 @@ def build_advisor(
         run_id = target_run.get("run_id", "")
         run_tool = target_run.get("tool", train_tool)
         is_training_run = run_tool in ("train_batch", "train_prob5", "distill")
+        run_hidden = _hidden_from_run(target_run)
+        run_in = 200 if is_cf else 196
+        run_out = 1 if is_cf else 5
+        run_backend = str(target_run.get("collector_backend") or "neon").strip().lower()
+        rec_backend = "cblas" if run_backend == "cblas" else "neon"
+        rec_workers_cur = recommended_collect_workers(
+            run_in, run_hidden, run_out,
+            backend=rec_backend, oneply=bool(target_run.get("oneply")), device="mlx",
+        )
+        rec_workers_1ply = recommended_collect_workers(
+            run_in, run_hidden, run_out,
+            backend=rec_backend, oneply=True, device="mlx",
+        )
 
         # 1. NaN / Inf or Loss Spike
         recent = series[-8:]
@@ -365,7 +396,7 @@ def build_advisor(
                         "lr": safe_lr,
                         "end_lr": round(safe_lr * 0.05, 9),
                         "grad_clip": 1.0,
-                        "workers": 14,
+                        "workers": rec_workers_cur,
                         "device": "mlx",
                         "pipeline_collect": True,
                     },
@@ -375,7 +406,7 @@ def build_advisor(
 
         # 2. Accidental Python Collector Fallback
         cb = target_run.get("collector_backend")
-        if is_training_run and run_tool in ("train_batch", "train_prob5") and cb and str(cb).lower() != "neon":
+        if is_training_run and run_tool in ("train_batch", "train_prob5") and cb and str(cb).lower() not in ("neon", "cblas"):
             items.append({
                 "id": "python_collector_fallback",
                 "severity": "critical",
@@ -399,7 +430,7 @@ def build_advisor(
                         "oneply": bool(target_run.get("oneply")),
                         "boltzmann_temp": 0.0,
                         "oneply_acting": False,
-                        "workers": 14,
+                        "workers": rec_workers_cur,
                         "device": "mlx",
                         "pipeline_collect": True,
                     },
@@ -440,7 +471,7 @@ def build_advisor(
                             "end_lr": 2e-7 if run_tool == "train_batch" else 1.5e-6,
                             "grad_clip": 1.0,
                             "save_every": 3_000_000,
-                            "workers": 14,
+                            "workers": rec_workers_1ply,
                             "device": "mlx",
                             "pipeline_collect": True,
                         },
@@ -453,6 +484,14 @@ def build_advisor(
         is_5l_plus = any(tok in arch_lbl for tok in ("5L", "6L", "768", "1024"))
         cmd_str = str(target_run.get("command") or "")
         if target_run.get("oneply") and is_5l_plus and "BG_COLLECT_CHUNK_EPS=4" not in cmd_str:
+            wide_1ply_workers = recommended_collect_workers(
+                run_in,
+                run_hidden if len(run_hidden) >= 5 or max(run_hidden) >= 768 else [768, 768, 512, 256, 256],
+                run_out,
+                backend=rec_backend,
+                oneply=True,
+                device="mlx",
+            )
             items.append({
                 "id": "ecore_chunk_straggler",
                 "severity": "warning",
@@ -464,7 +503,7 @@ def build_advisor(
                 ),
                 "recommendation": (
                     "Default 1-ply chunk size (8 eps) causes M4 Pro's 4 E-cores to straggle behind the 10 P-cores "
-                    "at round barriers. Export `BG_COLLECT_CHUNK_EPS=4` to tighten round completion."
+                    "at round barriers. Export `BG_COLLECT_CHUNK_EPS=4` and use P-core workers to tighten round completion."
                 ),
                 "composer_action": {
                     "label": "Apply Chunk=4 Preset",
@@ -473,7 +512,7 @@ def build_advisor(
                         "game_mode": game_mode,
                         "base_ckpt": target_run.get("base_ckpt") or "best_models/experimental/cubeful_money_768_768_256_256_256.pt",
                         "oneply": True,
-                        "workers": 14,
+                        "workers": wide_1ply_workers,
                         "device": "mlx",
                         "pipeline_collect": True,
                         "env_overrides": {"BG_COLLECT_CHUNK_EPS": "4"},
@@ -516,7 +555,7 @@ def build_advisor(
                             "game_mode": game_mode,
                             "device": "mlx",
                             "pipeline_collect": True,
-                            "workers": 14,
+                            "workers": rec_workers_cur,
                         },
                     },
                     "power_action": None,
@@ -737,6 +776,10 @@ def build_advisor(
 
     # 11. 5L-Wide M4 Pro L2 Sweet Spot Health Check
     l2_5lw = compute_l2_footprint(200 if is_cf else 196, [768, 768, 512, 256, 256], 1 if is_cf else 5)
+    w_5lw_0ply = recommended_collect_workers(
+        200 if is_cf else 196, [768, 768, 512, 256, 256], 1 if is_cf else 5,
+        backend="neon", oneply=False, device="mlx",
+    )
     items.append({
         "id": "l2_headroom",
         "severity": "healthy",
@@ -766,7 +809,7 @@ def build_advisor(
                 "end_lr": 2e-6 if is_cf else 1e-5,
                 "grad_clip": 1.0,
                 "save_every": 5_000_000,
-                "workers": 14,
+                "workers": w_5lw_0ply,
                 "device": "mlx",
                 "pipeline_collect": True,
                 "save_path": f"working_models/gm_{'cf' if is_cf else 'p5'}_5lw_absorb.pt",

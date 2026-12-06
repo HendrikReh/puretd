@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from contextlib import ExitStack
+import ctypes
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -151,12 +152,68 @@ def _chunk(args):
     return _chunk_native(args, _ENGINES, _SINGLE_PASS, cpu_clock=time.process_time)
 
 
+# macOS pthread QoS classes (<sys/qos.h>) for in-process evaluation threads.
+_QOS_CLASS_USER_INITIATED = 0x19
+_QOS_CLASS_DEFAULT = 0x15
+_QOS_CLASS_UTILITY = 0x11
+_QOS_CLASS_BACKGROUND = 0x09
+
+_QOS_FN_LOCK = threading.Lock()
+_QOS_FN = None
+_QOS_FN_PROBED = False
+
+
+def _get_macos_qos_fn():
+    global _QOS_FN, _QOS_FN_PROBED
+    if _QOS_FN_PROBED:
+        return _QOS_FN
+    with _QOS_FN_LOCK:
+        if _QOS_FN_PROBED:
+            return _QOS_FN
+        if sys.platform == "darwin":
+            for lib_name in ("/usr/lib/libSystem.B.dylib", None):
+                try:
+                    lib = ctypes.CDLL(lib_name)
+                    fn = lib.pthread_set_qos_class_self_np
+                    fn.argtypes = [ctypes.c_uint, ctypes.c_int]
+                    fn.restype = ctypes.c_int
+                    _QOS_FN = fn
+                    break
+                except (OSError, AttributeError):
+                    continue
+        _QOS_FN_PROBED = True
+        return _QOS_FN
+
+
+def _resolve_eval_qos_class() -> int:
+    raw = os.environ.get("BG_EVAL_QOS", "").strip().lower()
+    if raw == "utility":
+        return _QOS_CLASS_UTILITY
+    if raw == "background":
+        return _QOS_CLASS_BACKGROUND
+    if raw == "default":
+        return _QOS_CLASS_DEFAULT
+    return _QOS_CLASS_USER_INITIATED
+
+
+def _apply_eval_thread_qos() -> bool:
+    """Apply macOS QoS class (USER_INITIATED default, UTILITY when BG_EVAL_QOS=utility)."""
+    fn = _get_macos_qos_fn()
+    if fn is None:
+        return False
+    try:
+        return int(fn(_resolve_eval_qos_class(), 0)) == 0
+    except OSError:
+        return False
+
+
 class _ThreadedNeonRunner:
-    """In-process ThreadPoolExecutor runner for --backend neon.
+    """In-process ThreadPoolExecutor runner for --backend neon and --backend cblas.
 
     Each worker thread owns its own thread-confined C ``Engine`` instances
-    while sharing one immutable ``Arc<Model>`` per unique weight file via
-    ``rust/puretd-capi-neon``'s weight cache (keeping packed weights in L2).
+    while sharing one immutable weight cache (``Arc<Model>`` in
+    ``rust/puretd-capi-neon`` or refcounted ``cblas_weights`` + single-threaded
+    Accelerate in ``c_api/backend_cblas.c``), keeping weights in shared L2.
     """
 
     def __init__(self, bins, backend, every, cubeful, jacoby, native_plies,
@@ -468,6 +525,7 @@ def main(argv=None):
             ap.error(str(exc))
     for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
         os.environ[name] = "1"
+    os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "1")
     os.environ.setdefault("BGC_BF16", "0")
 
     torch_version = None
@@ -644,9 +702,17 @@ def main(argv=None):
     print(f"{a.pairs} pairs; {a.workers} workers; backend={a.backend}; "
           f"single_pass={a.single_pass}; reference={Path(_spec_parts(a.reference)[1]).name}; "
           f"every={a.every}; plies={meta['plies']}", flush=True)
-    use_neon_threads = (a.backend == "neon" and not has_external and a.workers > 1)
+    use_inproc_c_threads = (a.backend in ("neon", "cblas") and not has_external and a.workers > 1)
+    use_rust_inproc = (
+        a.backend == "rust"
+        and not has_external
+        and a.workers > 1
+        and getattr(sys.modules.get("puretd_rs"), "play_batch_vr", None) is not None
+    )
     try:
         if a.workers == 1:
+            if os.environ.get("BG_EVAL_QOS", "").strip():
+                _apply_eval_thread_qos()
             _init_worker(bins, a.backend, a.every, cubeful, a.jacoby, a.plies,
                          native_plies, root_filter, a.single_pass, rust_preset,
                          rust_threads or 1, a.rust_cache_mb)
@@ -683,14 +749,55 @@ def main(argv=None):
                         except Exception:
                             pass
                     _ENGINES = None
-        elif use_neon_threads:
+        elif use_rust_inproc:
+            from experiments.head_to_head.variance_external import RustRunner
+            if os.environ.get("BG_EVAL_QOS", "").strip():
+                _apply_eval_thread_qos()
+            inproc_chunk = (
+                max(a.chunk_pairs, a.workers * 2)
+                if any(n >= 1 for n in native_plies)
+                else max(a.chunk_pairs, a.workers * 25)
+            )
+            rust_tasks = [
+                (a.seed, i, min(inproc_chunk, a.pair_start + a.pairs - i))
+                for i in range(a.pair_start, a.pair_start + a.pairs, inproc_chunk)
+            ]
+            runner = RustRunner(
+                bins, a.every, cubeful, a.jacoby, a.plies,
+                native_plies, root_filter, single_pass=a.single_pass,
+                rust_preset=rust_preset, rust_threads=rust_threads or 1,
+                rust_cache_mb=a.rust_cache_mb, batch_threads=a.workers,
+            )
+            try:
+                for task in rust_tasks:
+                    start, data = runner.chunk(task, pair_seed)
+                    batches.append((start, data))
+                    done += len(data["raw"])
+                    now = time.perf_counter()
+                    if now - last >= 15 or done == a.pairs:
+                        el = now - started
+                        eta = el / max(done, 1) * max(a.pairs - done, 0)
+                        print(f"  {done}/{a.pairs} pairs in {el:.1f}s", flush=True)
+                        mlog.progress(
+                            items=done,
+                            total_items=a.pairs,
+                            items_per_sec=round(done / max(el, 1e-9), 2),
+                            elapsed_s=round(el, 3),
+                            eta_s=round(eta, 2),
+                        )
+                        last = now
+            finally:
+                runner.close()
+        elif use_inproc_c_threads:
             runner = _ThreadedNeonRunner(
                 bins, a.backend, a.every, cubeful, a.jacoby,
                 native_plies, root_filter, a.single_pass,
             )
             try:
                 with ThreadPoolExecutor(
-                    max_workers=a.workers, thread_name_prefix="puretd-vr-neon"
+                    max_workers=a.workers,
+                    thread_name_prefix=f"puretd-vr-{a.backend}",
+                    initializer=_apply_eval_thread_qos,
                 ) as pool:
                     futures = [pool.submit(runner.chunk, task) for task in tasks]
                     for f in as_completed(futures):

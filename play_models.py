@@ -14,8 +14,8 @@ Usage examples:
 """
 
 import os
-if "OMP_NUM_THREADS" not in os.environ:
-    os.environ["OMP_NUM_THREADS"] = "1"
+for _env_k in ("OMP_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
+    os.environ.setdefault(_env_k, "1")
 
 import argparse
 import random
@@ -443,6 +443,8 @@ def preflight_side(spec, spec_type, *, twoply_k=0, rust_api=False):
 
 # Side types the C API plays (CAgent) unless --python-api.
 _C_SIDE_TYPES = ("model", "janowski")
+# Side types puretd_rs plays natively in Rust without Python callbacks.
+_RUST_NATIVE_SIDE_TYPES = ("model", "janowski", "bo")
 
 
 def resolve_c_api(c_api, sides, *, cubeful, bf16, backend=None, log=print):
@@ -702,6 +704,154 @@ def _preexport_c_side(spec: str, spec_type: str, *, c_api: bool,
     return spec
 
 
+def _preexport_rust_side(spec: str, spec_type: str, *,
+                         out_dir: str, cache: dict) -> str:
+    """Pre-export a Rust-native checkpoint side once in the parent so spawned
+    workers open the .bin directly without repeating .pt -> .bin export."""
+    if spec_type == "model":
+        return _export_c_bin_fast(spec, out_dir=out_dir, cache=cache)
+    if spec_type in ("janowski", "bo"):
+        pfx, raw = spec.split(":", 1)
+        return f"{pfx}:{_export_c_bin_fast(raw, out_dir=out_dir, cache=cache)}"
+    return spec
+
+
+def _play_matches_rust_inproc(
+    model1_path, model2_path, num_games, workers, *,
+    model1_type, model2_type, cubeless_money, cubeful, jacoby,
+    oneply1, oneply2, twoply_k1, twoply_k2, bf16, paired_dice,
+    seed_base, cube_cap, plies1, plies2, rust_preset,
+    rust_threads, rust_cache_mb,
+):
+    """Run Rust-vs-Rust H2H games in-process via ``puretd_rs.play_batch_vr``
+    (zero per-turn Python/PyO3 crossings and zero multi-process weight/cache
+    duplication). Returns ``None`` if ``play_batch_vr`` is unavailable or
+    unsupported for this configuration."""
+    try:
+        import puretd_rs
+    except ImportError:
+        return None
+    batch_fn = getattr(puretd_rs, "play_batch_vr", None)
+    if batch_fn is None:
+        return None
+
+    eff_p1 = (plies1 if plies1 is not None
+              else (2 if twoply_k1 else (1 if oneply1 else 0)))
+    eff_p2 = (plies2 if plies2 is not None
+              else (2 if twoply_k2 else (1 if oneply2 else 0)))
+    inner_threads = 1 if workers > 1 else rust_threads
+
+    agent1 = _build_side(
+        model1_path, model1_type, plies=0, sage_plies=1,
+        cubeless_money=cubeless_money, cubeful=cubeful,
+        oneply=oneply1, twoply_k=twoply_k1, bf16=bf16,
+        rust_api=True, side_plies=plies1, rust_preset=rust_preset,
+        rust_threads=inner_threads, rust_cache_mb=rust_cache_mb,
+    )
+    shared = (
+        model1_path == model2_path
+        and model1_type == model2_type
+        and eff_p1 == eff_p2
+        and twoply_k1 == twoply_k2
+    )
+    agent2 = None
+    try:
+        agent2 = agent1 if shared else _build_side(
+            model2_path, model2_type, plies=0, sage_plies=1,
+            cubeless_money=cubeless_money, cubeful=cubeful,
+            oneply=oneply2, twoply_k=twoply_k2, bf16=bf16,
+            rust_api=True, side_plies=plies2, rust_preset=rust_preset,
+            rust_threads=inner_threads, rust_cache_mb=rust_cache_mb,
+        )
+        # play_batch_vr requires non-cubeful engines when cubeful=False.
+        if not cubeful and (getattr(agent1, "is_cubeful", False) or getattr(agent2, "is_cubeful", False)):
+            return None
+
+        start_time = time.time()
+        if paired_dice:
+            n_pairs = num_games // 2
+            pair_seeds = [pair_seed(seed_base, pid) & 0xFFFFFFFFFFFFFFFF for pid in range(n_pairs)]
+        else:
+            pair_seeds = [int.from_bytes(os.urandom(8), "little") for _ in range(num_games)]
+
+        try:
+            data = batch_fn(
+                agent1,
+                agent2,
+                None,
+                pair_seeds,
+                cubeful=cubeful,
+                jacoby=jacoby,
+                plies1=eff_p1,
+                plies2=eff_p2,
+                every=1,
+                single_pass=True,
+                threads=workers,
+                cube_cap=cube_cap,
+                pair_start=0,
+            )
+        except NotImplementedError:
+            return None
+
+        raw = data["raw"]
+        turns = data["turns"]
+        cube_value = data["cube_value"]
+        ended_by_drop = data["ended_by_drop"]
+
+        total_a1 = 0
+        total_a2 = 0
+        total_eq = 0
+        all_per_game = []
+        if paired_dice:
+            n_pairs = num_games // 2
+            diag = {
+                "seed_base": seed_base,
+                "pair_id": [],
+                "a1_is_white": [],
+                "n_rolls": [],
+                "cube_value": [],
+                "ended_by_drop": [],
+            }
+            for p in range(n_pairs):
+                for leg, a1_white in ((0, True), (1, False)):
+                    signed = int(round(float(raw[p, leg])))
+                    if signed > 0:
+                        total_a1 += 1
+                    else:
+                        total_a2 += 1
+                    total_eq += signed
+                    all_per_game.append(signed)
+                    diag["pair_id"].append(p)
+                    diag["a1_is_white"].append(a1_white)
+                    diag["n_rolls"].append(int(turns[p, leg]))
+                    diag["cube_value"].append(int(cube_value[p, leg]))
+                    diag["ended_by_drop"].append(bool(ended_by_drop[p, leg]))
+        else:
+            diag = None
+            for i in range(num_games):
+                leg = 0 if random.random() < 0.5 else 1
+                signed = int(round(float(raw[i, leg])))
+                if signed > 0:
+                    total_a1 += 1
+                else:
+                    total_a2 += 1
+                total_eq += signed
+                all_per_game.append(signed)
+
+        elapsed = time.time() - start_time
+        print(f"  {num_games} games completed in {elapsed:.1f}s "
+              f"({num_games/max(elapsed, 1e-9):.0f} games/sec, {workers} workers"
+              f"{', paired dice' if paired_dice else ''})")
+        return total_a1, total_a2, total_eq, all_per_game, [], diag
+    finally:
+        for ag in (agent1, None if shared else agent2):
+            if ag is not None and hasattr(ag, "close"):
+                try:
+                    ag.close()
+                except Exception:
+                    pass
+
+
 def _plan_dynamic_chunks(total_units: int, workers: int,
                          max_chunk: int = 250) -> list:
     """Split ``total_units`` into guided/tapering ``(start, count)`` chunks.
@@ -759,6 +909,7 @@ def _init_match_worker(worker_cfg):
     import atexit
     _seed_worker_rng()
     os.environ["OMP_NUM_THREADS"] = "1"
+    os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "1")
     if "torch" in sys.modules:
         sys.modules["torch"].set_num_threads(1)
     (model1_path, model2_path, model1_type, model2_type, plies, sage_plies,
@@ -867,6 +1018,7 @@ def _play_matches_chunk(task):
 def _play_matches_worker(args):
     """Pool worker: build both sides and play `num_games` games."""
     os.environ["OMP_NUM_THREADS"] = "1"
+    os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "1")
     try:
         import torch as _torch
         _torch.set_num_threads(1)
@@ -1048,6 +1200,7 @@ def _play_matches_parallel_ex(
     import tempfile
 
     workers = max(1, int(workers))
+    seed_base = None
     if paired_dice:
         if num_games % 2:
             raise ValueError(
@@ -1056,6 +1209,30 @@ def _play_matches_parallel_ex(
         # High-entropy per-run base: distinct pairs across chunks, workers
         # and machines even when the same command is replayed everywhere.
         seed_base = _seed_base if _seed_base is not None else os.urandom(16).hex()
+
+    # Fast path: Rust-vs-Rust native in-process batch play via puretd_rs.play_batch_vr
+    # (eliminates per-turn Python/PyO3 crossings and multi-process weight/cache duplication).
+    capture_extremes = extreme_threshold > 0 and cubeful
+    if (
+        rust_api
+        and not capture_extremes
+        and model1_type in _RUST_NATIVE_SIDE_TYPES
+        and model2_type in _RUST_NATIVE_SIDE_TYPES
+    ):
+        fast_rust = _play_matches_rust_inproc(
+            model1_path, model2_path, num_games, workers,
+            model1_type=model1_type, model2_type=model2_type,
+            cubeless_money=cubeless_money, cubeful=cubeful, jacoby=jacoby,
+            oneply1=oneply1, oneply2=oneply2,
+            twoply_k1=twoply_k1, twoply_k2=twoply_k2, bf16=bf16,
+            paired_dice=paired_dice, seed_base=seed_base, cube_cap=cube_cap,
+            plies1=plies1, plies2=plies2, rust_preset=rust_preset,
+            rust_threads=rust_threads, rust_cache_mb=rust_cache_mb,
+        )
+        if fast_rust is not None:
+            return fast_rust
+
+    if paired_dice:
         n_pairs = num_games // 2
         chunks = _plan_dynamic_chunks(n_pairs, workers, max_chunk=250)
         chunk_tasks = [
@@ -1081,12 +1258,16 @@ def _play_matches_parallel_ex(
     with tempfile.TemporaryDirectory(prefix="puretd_hh_bin_") as bin_dir:
         export_cache = {}
         worker_m1 = (
-            model1_path if rust_api
+            _preexport_rust_side(model1_path, model1_type,
+                                 out_dir=bin_dir, cache=export_cache)
+            if rust_api
             else _preexport_c_side(model1_path, model1_type, c_api=c_api,
                                    out_dir=bin_dir, cache=export_cache)
         )
         worker_m2 = (
-            model2_path if rust_api
+            _preexport_rust_side(model2_path, model2_type,
+                                 out_dir=bin_dir, cache=export_cache)
+            if rust_api
             else _preexport_c_side(model2_path, model2_type, c_api=c_api,
                                    out_dir=bin_dir, cache=export_cache)
         )

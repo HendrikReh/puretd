@@ -5,10 +5,32 @@ timer used by the fixed-pool benchmarks. Import side effects: sets
 OMP/MKL/torch to 1 thread and pins the process to one core (BENCH_NO_PIN=1 /
 BENCH_CORE=N to override).
 """
+import ctypes
 import os
 import sys
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "1")
+
+_QOS_CLASS_USER_INITIATED = 0x19
+
+
+def _set_macos_qos_user_initiated() -> bool:
+    """Hint macOS scheduler to keep this benchmark thread on a P-core."""
+    if sys.platform != "darwin":
+        return False
+    for lib_name in ("/usr/lib/libSystem.B.dylib", None):
+        try:
+            lib = ctypes.CDLL(lib_name)
+            fn = lib.pthread_set_qos_class_self_np
+            fn.argtypes = [ctypes.c_uint, ctypes.c_int]
+            fn.restype = ctypes.c_int
+            return int(fn(_QOS_CLASS_USER_INITIATED, 0)) == 0
+        except (OSError, AttributeError):
+            continue
+    return False
+
+
 # Pin to a single core (equivalent to `taskset -c 8`) so timing is not perturbed
 # by other load. Override: BENCH_CORE=N / BENCH_NO_PIN=1.
 if not os.environ.get("BENCH_NO_PIN"):
@@ -38,9 +60,14 @@ if not os.environ.get("BENCH_NO_PIN"):
                 print("[bench] BENCH_CORE unset; pinned to core %d" % _core,
                       file=sys.stderr)
         except (AttributeError, OSError):
-            print("[bench] cannot pin on this platform; running unpinned "
-                  "(results are NOT comparable across engines/hosts)",
-                  file=sys.stderr)
+            if _set_macos_qos_user_initiated():
+                print("[bench] sched_setaffinity unavailable on macOS; "
+                      "applied QOS_CLASS_USER_INITIATED (P-core preference)",
+                      file=sys.stderr)
+            else:
+                print("[bench] cannot pin on this platform; running unpinned "
+                      "(results are NOT comparable across engines/hosts)",
+                      file=sys.stderr)
 import time
 import random
 

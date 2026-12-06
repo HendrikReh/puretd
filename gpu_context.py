@@ -8,6 +8,8 @@ shared-context collector (gpu_eval_server.py) has no per-worker VRAM term.
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 import time
 from typing import Optional, Tuple
 
@@ -74,14 +76,46 @@ def shared_context_min_free_bytes(batch_games: int) -> int:
     return SHARED_SERVER_BASE_BYTES + rows * SHARED_BYTES_PER_ROW
 
 
+_SYSCTL_CACHE: dict[str, Optional[int]] = {}
+
+
+def _sysctl_int(key: str) -> Optional[int]:
+    """Read an integer macOS sysctl value (cached), returning None on failure."""
+    if sys.platform != "darwin":
+        return None
+    if key in _SYSCTL_CACHE:
+        return _SYSCTL_CACHE[key]
+    val: Optional[int] = None
+    try:
+        out = subprocess.check_output(
+            ["sysctl", "-n", key],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+        ).strip()
+        parsed = int(out)
+        if parsed > 0:
+            val = parsed
+    except (OSError, subprocess.SubprocessError, ValueError):
+        val = None
+    _SYSCTL_CACHE[key] = val
+    return val
+
+
 def physical_cores() -> int:
-    """Physical core count (from /proc/cpuinfo), limited to this
-    process's CPU affinity. Falls back to `os.cpu_count()`."""
+    """Physical core count (`sysctl -n hw.physicalcpu` on macOS,
+    `/proc/cpuinfo` on Linux), limited to this process's CPU affinity.
+    Falls back to `os.cpu_count()`."""
     logical = os.cpu_count() or 1
     try:
         logical = min(logical, len(os.sched_getaffinity(0)))
     except (AttributeError, OSError):
         pass
+    if sys.platform == "darwin":
+        phys = _sysctl_int("hw.physicalcpu")
+        if phys is not None:
+            return max(1, min(phys, logical))
+        return logical
     try:
         seen = set()
         phys = core = None
@@ -102,6 +136,17 @@ def physical_cores() -> int:
     except OSError:
         pass
     return logical
+
+
+def p_cores() -> int:
+    """Performance (P-core) physical core count on Apple Silicon macOS
+    (`sysctl -n hw.perflevel0.physicalcpu`), falling back to
+    :func:`physical_cores` on other platforms."""
+    if sys.platform == "darwin":
+        n = _sysctl_int("hw.perflevel0.physicalcpu")
+        if n is not None:
+            return max(1, min(n, physical_cores()))
+    return physical_cores()
 
 
 def set_allocator_env() -> bool:

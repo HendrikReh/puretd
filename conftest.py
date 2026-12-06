@@ -7,7 +7,7 @@ import pytest
 # tiny-net Python 1-ply tests run 10-80x slower with one thread per core.
 # Inherited by spawned workers and CLI subprocesses. Override with
 # OMP_NUM_THREADS=n pytest ...
-for _v in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+for _v in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
     os.environ.setdefault(_v, "4")
 
 try:
