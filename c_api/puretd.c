@@ -82,9 +82,12 @@ struct bgc_engine {
     unsigned char *ckeep; /* root filter survivors, MAX_PLAYS */
     int row_exact;      /* bgc_backend_row_exact(): per-row results batch-independent */
     int uses_delta;     /* active backend actually uses forward_delta's parent row */
-    /* expand21's cross-roll row dedup (row-exact backends): packed board
-       per row (4 words), open-addressing table row index + generation */
+    /* expand21's cross-roll row dedup (row-exact backends, or during collect):
+       packed board per row (4 words), open-addressing table row index + gen */
     int dedup;          /* row_exact and not BGC_EXPAND_DEDUP=0 (read at open) */
+    int dedup_env_off;  /* cached BGC_EXPAND_DEDUP=0 (read once at open) */
+    int nonexact_reuse_env_off; /* cached BGC_ALLOW_NONEXACT_REUSE=0 (read once at open) */
+    int allow_nonexact_reuse;   /* temporary flag inside bgc_collect* */
     float *xpar;        /* forward_succ's parent row (ldx floats, aligned) */
     int bf16;           /* -DBGC_BF16 build with the bf16 forward usable: value1's rows */
     int bf16_now;       /* forward_p: this forward is value1's (bf16) */
@@ -179,6 +182,10 @@ static int ensure_rows(bgc_engine *e, int n) {
     if (k) e->rkey = k;
     if (!x || !y || !v || !k) { free(x); free(y); free(v); return -1; }
     if (e->x) memcpy(x, e->x, (size_t)e->cap_rows * e->ldx * sizeof(float));
+    /* Zero newly allocated rows once so pad columns (in_size..ldx-1) stay zero
+       forever and encode_base does not memset pad/cube columns on every row. */
+    memset(x + (size_t)e->cap_rows * e->ldx, 0,
+           (size_t)(cap - e->cap_rows) * e->ldx * sizeof(float));
     free(e->x); free(e->y); free(e->v);
     e->x = x; e->y = y; e->v = v;
     e->cap_rows = cap;
@@ -199,11 +206,11 @@ static int ensure_rep(bgc_engine *e, int n) {
     return 0;
 }
 
-/* Row r = base encoding of s, pad and cube columns zero. */
+/* Row r = base encoding of s (pad columns stay zero from ensure_rows;
+   cubeful callers always overwrite cube columns via cube_cols / set_cube_cols
+   or use bgc_i_forward_cubeful2 which reads only 0..nb-1). */
 static void encode_base(bgc_engine *e, int r, const BoardState *s) {
-    float *row = e->x + (size_t)r * e->ldx;
-    e->enc.base->encode(s, row);
-    memset(row + e->nb, 0, (size_t)(e->ldx - e->nb) * sizeof(float));
+    e->enc.base->encode(s, e->x + (size_t)r * e->ldx);
 }
 
 /* Packed board: points, bar, off, turn as bytes (a base encoder's inputs). */
@@ -309,6 +316,69 @@ static int route_rows(bgc_engine *e, int r0, int r1, int on) {
 #pragma weak bgc_backend_forward_bf16
 #endif
 
+/* Weak default fallbacks for optional backend hooks (overridden by strong
+ * definitions in backends that support them: neon, cblas). */
+__attribute__((weak))
+int bgc_backend_reload_version(bgc_backend *b, uint64_t version_id) {
+    (void)b;
+    (void)version_id;
+    return -1;
+}
+
+__attribute__((weak))
+int bgc_backend_prewarm(const NNModel *m, uint64_t version_id) {
+    (void)m;
+    (void)version_id;
+    return BGC_PREWARM_UNSUPPORTED;
+}
+
+__attribute__((weak))
+int bgc_backend_forward_cubeful2(bgc_backend *b, const float *x_base, int ldx, int n,
+                                 int persp0, int ica0, int persp1, int ica1,
+                                 float *out0, float *out1) {
+    (void)b; (void)x_base; (void)ldx; (void)n;
+    (void)persp0; (void)ica0; (void)persp1; (void)ica1;
+    (void)out0; (void)out1;
+    return 0;
+}
+
+int bgc_i_forward_cubeful2(bgc_engine *e, int r0, int n,
+                           int persp0, int ica0, int persp1, int ica1,
+                           float *out0, float *out1) {
+    if (e->kind != BGC_KIND_CUBEFUL || e->nb != 196 || e->in_size != 200 || e->out_dim != 1)
+        return 0;
+#ifdef BGC_BF16
+    if (e->bf16_now) return 0;
+#endif
+    if (n <= 0) return 1;
+    PROF_T0(t0);
+    int ok = bgc_backend_forward_cubeful2(
+        e->be, e->x + (size_t)r0 * e->ldx, e->ldx, n,
+        persp0, ica0, persp1, ica1, out0, out1);
+    if (ok) {
+        PROF_ADD(t0, BGC_PT_FORWARD, 2 * n);
+    }
+    return ok;
+}
+
+bgc_reuse_state bgc_i_collect_reuse_enter(bgc_engine *e, int nonexact_reuse) {
+    bgc_reuse_state saved = { e->dedup, e->allow_nonexact_reuse };
+    if (!e->row_exact) {
+        const int allow = (nonexact_reuse > 0)
+                          || (nonexact_reuse == 0 && !e->nonexact_reuse_env_off);
+        if (allow) {
+            if (!e->dedup_env_off) e->dedup = 1;
+            e->allow_nonexact_reuse = 1;
+        }
+    }
+    return saved;
+}
+
+void bgc_i_collect_reuse_leave(bgc_engine *e, bgc_reuse_state saved) {
+    e->dedup = saved.dedup;
+    e->allow_nonexact_reuse = saved.allow_nonexact_reuse;
+}
+
 /* Forward rows [r0, r0+n) in chunks; fills v (prob5: clamped equity).
  * par: NULL, or the rows' common parent row (bgc_backend_forward_delta). */
 static void forward_p(bgc_engine *e, int r0, int n, const float *par) {
@@ -353,7 +423,6 @@ static void forward_succ(bgc_engine *e, int r0, int n, const BoardState *X, int 
     BoardState back = *X;
     board_switch_turn(&back);
     e->enc.base->encode(&back, e->xpar);
-    memset(e->xpar + e->nb, 0, (size_t)(e->ldx - e->nb) * sizeof(float));
     if (e->kind == BGC_KIND_CUBEFUL) cube_cols(e->xpar + e->nb, persp, ica);
     forward_p(e, r0, n, e->xpar);
 }
@@ -533,8 +602,7 @@ static void update_backend_flags(bgc_engine *e) {
     } else {
         e->uses_delta = 1;
     }
-    const char *dd = getenv("BGC_EXPAND_DEDUP");     /* "0": off (tests, A/B) */
-    e->dedup = e->row_exact && !(dd && !strcmp(dd, "0"));
+    e->dedup = e->row_exact && !e->dedup_env_off;
 #ifdef BGC_BF16
     e->bf16 = bgc_backend_bf16 && bgc_backend_forward_bf16 && bgc_backend_bf16(e->be);
 #endif
@@ -570,6 +638,11 @@ static bgc_engine *open_engine_from_model(const NNModel *m, const bgc_encoder *e
     e->cpass = malloc((size_t)MAX_PLAYS * 21);
     e->ckeep = malloc(MAX_PLAYS);
     e->xpar = aligned_alloc(64, ((size_t)e->ldx * sizeof(float) + 63) & ~(size_t)63);
+    if (e->xpar) memset(e->xpar, 0, (size_t)e->ldx * sizeof(float));
+    const char *dd = getenv("BGC_EXPAND_DEDUP");
+    e->dedup_env_off = (dd && !strcmp(dd, "0")) ? 1 : 0;
+    const char *nr = getenv("BGC_ALLOW_NONEXACT_REUSE");
+    e->nonexact_reuse_env_off = (nr && !strcmp(nr, "0")) ? 1 : 0;
     update_backend_flags(e);
     e->dd_row = malloc(DD_SLOTS * sizeof(int));
     e->dd_gen = calloc(DD_SLOTS, sizeof(uint32_t));
@@ -740,6 +813,38 @@ int bgc_reload_memory(bgc_engine *e, const bgc_model_desc *desc) {
     char err[512];
     int rc = bgc_reload_memory_ex(e, desc, err, sizeof(err));
     if (rc != 0) fprintf(stderr, "%s\n", err);
+    return rc;
+}
+
+int bgc_reload_version(bgc_engine *e, uint64_t version_id) {
+    if (!e || !e->be || version_id == 0) return -1;
+    return bgc_backend_reload_version(e->be, version_id);
+}
+
+int bgc_prewarm_memory(const bgc_model_desc *desc, const bgc_open_opts *opts) {
+    char local_err[512];
+    char *err = (opts && opts->err && opts->errlen) ? opts->err : local_err;
+    size_t errlen = (opts && opts->err && opts->errlen) ? opts->errlen : sizeof(local_err);
+    const int janowski = opts ? (opts->janowski != 0) : 0;
+    set_err(err, errlen, "%s", "");
+    if (!desc || desc->version_id == 0) {
+        set_err(err, errlen, "bgc_prewarm_memory: version_id must be > 0");
+        if (err == local_err) fprintf(stderr, "%s\n", err);
+        return -1;
+    }
+    NNModel m;
+    bgc_encoder enc;
+    int kind = -1;
+    if (desc_to_nnmodel(desc, &m, &enc, &kind, janowski, "bgc_prewarm_memory",
+                        err, errlen) != 0) {
+        if (err == local_err) fprintf(stderr, "%s\n", err);
+        return -1;
+    }
+    int rc = bgc_backend_prewarm(&m, desc->version_id);
+    if (rc < 0) {
+        set_err(err, errlen, "bgc_prewarm_memory: backend prewarm failed");
+        if (err == local_err) fprintf(stderr, "%s\n", err);
+    }
     return rc;
 }
 
@@ -1044,6 +1149,23 @@ static int value1_pair(bgc_engine *e, const BoardState *X, const bgc_cube *a,
     const int route = e->bo && bgc_i_bo_may_reach(X, 1);
     if (route && route_rows(e, 0, nrow, 1)) return -1;
     int q = 1 - X->turn;
+    const int p0 = cube_persp(a->owner, q), i0 = can_offer(a->owner, q);
+    const int p1 = cube_persp(b->owner, q), i1 = can_offer(b->owner, q);
+    if (!e->uses_delta
+#ifdef BGC_BF16
+        && !e->bf16
+#endif
+        && ensure_rows(e, 2 * nrow) == 0
+        && bgc_i_forward_cubeful2(e, 0, nrow, p0, i0, p1, i1, e->v, e->v + nrow)) {
+        PROF_T0(t0);
+        double mins[21];
+        dice_mins(e, 0, 0, 0, gammons_count(a), route ? p0 : -1, mins);
+        *va = dice_sum(mins, e->cpass, 0, FLIP_NEG);
+        dice_mins(e, 0, nrow, 0, gammons_count(b), route ? p1 : -1, mins);
+        *vb = dice_sum(mins, e->cpass, 0, FLIP_NEG);
+        PROF_ADD(t0, BGC_PT_REDUCE, 2 * nrow);
+        return 0;
+    }
     const bgc_cube *cubes[2] = {a, b};
     double *outs[2] = {va, vb};
     for (int c = 0; c < 2; c++) {
@@ -1206,13 +1328,21 @@ static int flush1(bgc_engine *e, int nslot, int nrow, const bgc_cube *cube, int 
     int opp_can = can_offer(cube->owner, opp);
     int opp_persp = cube_persp(cube->owner, opp);
     int gc_a = gammons_count(cube);
-    set_cube_cols(e, 0, nrow, cube_persp(cube->owner, mover), can_offer(cube->owner, mover));
+    const int p0 = cube_persp(cube->owner, mover);
+    const int i0 = can_offer(cube->owner, mover);
     if (opp_can) {
         if (ensure_rows(e, 2 * nrow)) return -1;
-        memcpy(e->x + (size_t)nrow * e->ldx, e->x, (size_t)nrow * e->ldx * sizeof(float));
-        set_cube_cols(e, nrow, 2 * nrow, PERSP_MINE, 1);
+        if (!bgc_i_forward_cubeful2(e, 0, nrow, p0, i0, PERSP_MINE, 1,
+                                    e->v, e->v + nrow)) {
+            set_cube_cols(e, 0, nrow, p0, i0);
+            memcpy(e->x + (size_t)nrow * e->ldx, e->x, (size_t)nrow * e->ldx * sizeof(float));
+            set_cube_cols(e, nrow, 2 * nrow, PERSP_MINE, 1);
+            forward(e, 0, 2 * nrow);
+        }
+    } else {
+        set_cube_cols(e, 0, nrow, p0, i0);
+        forward(e, 0, nrow);
     }
-    forward(e, 0, opp_can ? 2 * nrow : nrow);
     const int ex_a = routed ? cube_persp(cube->owner, mover) : -1;
     for (int s = 0; s < nslot; s++) {
         dice_mins(e, s, 0, 0, gc_a, ex_a, mins);
@@ -1405,7 +1535,8 @@ static int value1_play(bgc_engine *e, const BoardState *X, const bgc_cube *cube,
                        int d1, int d2, double *v1, float *vec5) {
     int err, n;
     if (vec5 && (e->kind != BGC_KIND_PROB5 || board_is_game_over(X))) return -2;
-    const int fast = e->row_exact && !e->bf16 && d1 >= 1 && d1 <= 6 && d2 >= 1 && d2 <= 6
+    const int fast = (e->row_exact || e->allow_nonexact_reuse) && !e->bf16
+                     && d1 >= 1 && d1 <= 6 && d2 >= 1 && d2 <= 6
                      && !board_is_game_over(X) && (e->kind != BGC_KIND_CUBEFUL || cube)
                      && e->kind != BGC_KIND_PROB5JAN && !e->bo;
     {
@@ -1551,11 +1682,14 @@ int bgc_offer_double(bgc_engine *e, const BoardState *s, const bgc_cube *cube, i
     } else if (plies == 0) {
         PROF_T0(t0);
         encode_base(e, 0, s);
-        memcpy(e->x + (size_t)e->ldx, e->x, (size_t)e->ldx * sizeof(float));
         PROF_ADD(t0, BGC_PT_ENCODE, 1);
-        set_cube_cols(e, 0, 1, persp_nd, 0);
-        set_cube_cols(e, 1, 2, PERSP_THEIRS, 0);
-        forward(e, 0, 2);
+        if (!bgc_i_forward_cubeful2(e, 0, 1, persp_nd, 0, PERSP_THEIRS, 0,
+                                    &e->v[0], &e->v[1])) {
+            memcpy(e->x + (size_t)e->ldx, e->x, (size_t)e->ldx * sizeof(float));
+            set_cube_cols(e, 0, 1, persp_nd, 0);
+            set_cube_cols(e, 1, 2, PERSP_THEIRS, 0);
+            forward(e, 0, 2);
+        }
         v_nd = (double)e->v[0];
         v_dt = 2.0 * (double)e->v[1];
     } else {

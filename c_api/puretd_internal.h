@@ -155,6 +155,16 @@ BGC_HIDDEN void bgc_i_encode_base(bgc_engine *e, int r, const BoardState *s);
 BGC_HIDDEN void bgc_i_forward(bgc_engine *e, int r0, int n);
 BGC_HIDDEN void bgc_i_forward_succ(bgc_engine *e, int r0, int n, const BoardState *X,
                                    int persp, int ica);
+/* Try backend-native 2-context cubeful forward on rows [r0, r0+n) (base cols
+ * 0..196 already encoded in e->x); writes scalar outputs to out0[0..n) and
+ * out1[0..n). Returns 1 if handled natively, 0 if caller should fall back. */
+BGC_HIDDEN int bgc_i_forward_cubeful2(bgc_engine *e, int r0, int n,
+                                      int persp0, int ica0,
+                                      int persp1, int ica1,
+                                      float *out0, float *out1);
+typedef struct { int dedup; int allow_nonexact_reuse; } bgc_reuse_state;
+BGC_HIDDEN bgc_reuse_state bgc_i_collect_reuse_enter(bgc_engine *e, int nonexact_reuse);
+BGC_HIDDEN void bgc_i_collect_reuse_leave(bgc_engine *e, bgc_reuse_state saved);
 BGC_HIDDEN int bgc_i_ensure_rows(bgc_engine *e, int n);
 /* model.prob5_postprocess of in into out (fp32); returns their equity. */
 BGC_HIDDEN float bgc_i_prob5_clamp(const float in[5], float out[5]);

@@ -34,7 +34,13 @@ OUT="${OUT:-.}"
 mkdir -p "$OUT"
 
 BASE_CFLAGS="-O3 -Wall -fPIC -I. -I$ENGINE -I$INFER"
-if [ "${PORTABLE:-0}" != 1 ]; then BASE_CFLAGS="$BASE_CFLAGS -march=native"; fi
+if [ "${PORTABLE:-0}" != 1 ]; then
+    if [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "arm64" ]; then
+        BASE_CFLAGS="$BASE_CFLAGS -mcpu=native"
+    else
+        BASE_CFLAGS="$BASE_CFLAGS -march=native"
+    fi
+fi
 BASE_CFLAGS="$BASE_CFLAGS ${CFLAGS_EXTRA:-}"
 
 backends=("$@")

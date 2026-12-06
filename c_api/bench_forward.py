@@ -162,6 +162,24 @@ def padded_layout(rows):
 
 
 def thread_count():
+    if sys.platform == "darwin":
+        try:
+            libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+            fn = libc.proc_pidinfo
+            fn.argtypes = [
+                ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
+                ctypes.c_void_p, ctypes.c_int,
+            ]
+            fn.restype = ctypes.c_int
+            # PROC_PIDTASKINFO = 4; struct proc_taskinfo is 96 bytes,
+            # pti_threadnum (int32_t) is at byte offset 84 on macOS.
+            buf = (ctypes.c_ubyte * 96)()
+            ret = fn(os.getpid(), 4, 0, ctypes.byref(buf), 96)
+            if ret >= 88:
+                return struct.unpack_from("<i", bytes(buf), 84)[0]
+        except (OSError, AttributeError, struct.error):
+            pass
+        return -1
     try:
         with open("/proc/self/status") as f:
             for ln in f:

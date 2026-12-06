@@ -29,9 +29,22 @@ echo "Building libbg_nply.so (BLAS: $BLAS_LINK) ..."
 
 # NO -ffast-math. It implies -ffinite-math-only, but the sigmoid's expf()
 # legitimately overflows to inf, and the flag turns that into NaNs.
-gcc -O3 -march=native -funroll-loops -shared -fPIC \
-    -o libbg_nply.so \
+ARCH_FLAGS=""
+if [ "${PORTABLE:-0}" != 1 ]; then
+    if [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "arm64" ]; then
+        ARCH_FLAGS="-mcpu=native"
+    else
+        ARCH_FLAGS="-march=native"
+    fi
+fi
+
+TMP_SO=".tmp.$$.libbg_nply.so"
+trap 'rm -f "$TMP_SO"' EXIT
+
+gcc -O3 $ARCH_FLAGS -funroll-loops -shared -fPIC \
+    -o "$TMP_SO" \
     bg_nply.c bg_engine.c ../c_inference/nn_eval.c \
     -I. -I../c_inference \
     $BLAS_LINK -lm -Wall
+mv -f "$TMP_SO" libbg_nply.so
 echo "Success: libbg_nply.so created."

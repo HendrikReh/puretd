@@ -11,10 +11,16 @@ use std::ptr;
 use std::slice;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 
-use puretd_nn::{Activation, EvalScratch, Model, OutputMode, PANEL_WIDTH};
+use puretd_nn::{
+    Activation, CubeContext, CubePerspective, EngineKind, EvalScratch, Model, OutputMode,
+    BASE_FEATURES_196, PANEL_WIDTH,
+};
 
 pub struct NeonBackend {
     model: Arc<Model>,
+    activation: i32,
+    output_mode: i32,
+    version_id: u64,
     scratch: EvalScratch,
     desc: CString,
 }
@@ -107,6 +113,82 @@ fn hash_model_weights(
 fn model_cache() -> &'static ModelCache {
     static CACHE: OnceLock<ModelCache> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+struct PrewarmPins {
+    slots: [Option<Arc<Model>>; 2],
+    next: usize,
+}
+
+fn prewarm_pins() -> &'static Mutex<PrewarmPins> {
+    static PINS: OnceLock<Mutex<PrewarmPins>> = OnceLock::new();
+    PINS.get_or_init(|| {
+        Mutex::new(PrewarmPins {
+            slots: [None, None],
+            next: 0,
+        })
+    })
+}
+
+fn pin_prewarmed_model(model: Arc<Model>) {
+    if let Ok(mut guard) = prewarm_pins().lock() {
+        if guard
+            .slots
+            .iter()
+            .any(|s| matches!(s, Some(existing) if Arc::ptr_eq(existing, &model)))
+        {
+            return;
+        }
+        let idx = guard.next;
+        guard.slots[idx] = Some(model);
+        guard.next = idx ^ 1;
+    }
+}
+
+fn lookup_cached_model(key: &ModelKey) -> Result<Option<Arc<Model>>, String> {
+    let cache = model_cache();
+    let existing_pending = {
+        let mut guard = cache
+            .lock()
+            .map_err(|_| "model cache mutex poisoned".to_string())?;
+        guard.retain(|(_, entry)| !matches!(entry, CacheEntry::Ready(w) if w.strong_count() == 0));
+        let mut found_pending = None;
+        for (k, entry) in guard.iter() {
+            if *k == *key {
+                match entry {
+                    CacheEntry::Ready(weak) => {
+                        if let Some(arc) = weak.upgrade() {
+                            return Ok(Some(arc));
+                        }
+                    }
+                    CacheEntry::Pending(p) => {
+                        found_pending = Some(Arc::clone(p));
+                        break;
+                    }
+                }
+            }
+        }
+        found_pending
+    };
+
+    if let Some(p) = existing_pending {
+        let mut st = p
+            .state
+            .lock()
+            .map_err(|_| "pending model mutex poisoned".to_string())?;
+        loop {
+            match &*st {
+                PendingState::Building => {
+                    st = p
+                        .cv
+                        .wait(st)
+                        .map_err(|_| "pending model condvar poisoned".to_string())?;
+                }
+                PendingState::Done(res) => return res.clone().map(Some),
+            }
+        }
+    }
+    Ok(None)
 }
 
 struct PendingCleanupGuard<'a> {
@@ -370,6 +452,9 @@ pub unsafe extern "C" fn puretd_neon_backend_create_from_memory(
 
         Ok(Box::new(NeonBackend {
             model,
+            activation,
+            output_mode,
+            version_id,
             scratch,
             desc,
         }))
@@ -429,6 +514,9 @@ pub unsafe extern "C" fn puretd_neon_backend_reload(
             || backend.model.hidden_sizes() != model.hidden_sizes()
             || backend.model.output_dim() != model.output_dim();
         backend.model = model;
+        backend.activation = activation;
+        backend.output_mode = output_mode;
+        backend.version_id = version_id;
         if needs_scratch {
             backend.scratch = EvalScratch::new(&backend.model);
         }
@@ -443,6 +531,96 @@ pub unsafe extern "C" fn puretd_neon_backend_reload(
         }
         Err(_) => {
             eprintln!("backend_neon: panic in reload");
+            -1
+        }
+    }
+}
+
+/// O(1) swap of `Arc<Model>` inside `b` to a previously cached `version_id` (> 0).
+/// Returns 0 on cache hit and swap, -1 on cache miss or invalid args.
+///
+/// # Safety
+/// `b` must be a valid live `NeonBackend` pointer used exclusively on one thread.
+#[no_mangle]
+pub unsafe extern "C" fn puretd_neon_backend_reload_version(
+    b: *mut NeonBackend,
+    version_id: u64,
+) -> c_int {
+    if b.is_null() || version_id == 0 {
+        return -1;
+    }
+    let res = catch_unwind(AssertUnwindSafe(|| -> Result<bool, String> {
+        let backend = &mut *b;
+        if backend.version_id == version_id {
+            return Ok(true);
+        }
+        let key = ModelKey::Versioned {
+            version_id,
+            input_size: backend.model.input_size(),
+            activation: backend.activation,
+            output_mode: backend.output_mode,
+            hidden_sizes: backend.model.hidden_sizes().to_vec(),
+        };
+        if let Some(model) = lookup_cached_model(&key)? {
+            backend.model = model;
+            backend.version_id = version_id;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }));
+
+    match res {
+        Ok(Ok(true)) => 0,
+        _ => -1,
+    }
+}
+
+/// Pre-pack and pin a versioned `Arc<Model>` into the shared cache without
+/// allocating an `EvalScratch`. Returns 0 on success, -1 on error.
+///
+/// # Safety
+/// Same layer pointer invariants as `puretd_neon_backend_create_from_memory`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn puretd_neon_backend_prewarm(
+    num_hidden: c_int,
+    input_size: c_int,
+    activation: c_int,
+    output_mode: c_int,
+    layer_in: *const c_int,
+    layer_out: *const c_int,
+    weights: *const *const f32,
+    biases: *const *const f32,
+    version_id: u64,
+) -> c_int {
+    if version_id == 0 {
+        return -1;
+    }
+    let res = catch_unwind(AssertUnwindSafe(|| -> Result<(), String> {
+        let model = build_model_from_ffi(
+            num_hidden,
+            input_size,
+            activation,
+            output_mode,
+            layer_in,
+            layer_out,
+            weights,
+            biases,
+            version_id,
+        )?;
+        pin_prewarmed_model(model);
+        Ok(())
+    }));
+
+    match res {
+        Ok(Ok(())) => 0,
+        Ok(Err(msg)) => {
+            eprintln!("backend_neon: prewarm failed: {msg}");
+            -1
+        }
+        Err(_) => {
+            eprintln!("backend_neon: panic in prewarm");
             -1
         }
     }
@@ -532,6 +710,100 @@ pub unsafe extern "C" fn puretd_neon_backend_forward(
             .model
             .forward_batch(x_slice, stride, n_rows, out_slice, &mut backend.scratch);
     }));
+}
+
+fn persp_from_c(p: c_int) -> Option<CubePerspective> {
+    match p {
+        0 => Some(CubePerspective::Centered),
+        1 => Some(CubePerspective::Mine),
+        2 => Some(CubePerspective::Theirs),
+        _ => None,
+    }
+}
+
+/// Evaluate `n` cubeful boards (196 base features at stride `ldx`) under two
+/// cube contexts via `puretd_nn::Model::forward_cubeful_contexts_batch`
+/// (0-ULP bit-identical to two independent 200-feature forwards).
+/// Returns 1 if handled natively, 0 to fall back.
+///
+/// # Safety
+/// `b` must be a valid live `NeonBackend` pointer used exclusively on one thread;
+/// `x_base` must be readable for `(n - 1) * ldx + 196` floats and `out0`/`out1`
+/// writable for `n` floats when `n > 0`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn puretd_neon_backend_forward_cubeful2(
+    b: *mut NeonBackend,
+    x_base: *const f32,
+    ldx: c_int,
+    n: c_int,
+    persp0: c_int,
+    ica0: c_int,
+    persp1: c_int,
+    ica1: c_int,
+    out0: *mut f32,
+    out1: *mut f32,
+) -> c_int {
+    if b.is_null() || x_base.is_null() || out0.is_null() || out1.is_null() || n < 0 {
+        return 0;
+    }
+    let (Some(p0), Some(p1)) = (persp_from_c(persp0), persp_from_c(persp1)) else {
+        return 0;
+    };
+    let res = catch_unwind(AssertUnwindSafe(|| -> bool {
+        let backend = &mut *b;
+        if backend.model.kind() != EngineKind::Cubeful
+            || backend.model.input_size() != BASE_FEATURES_196 + 4
+            || backend.model.output_dim() != 1
+        {
+            return false;
+        }
+        let stride = ldx as usize;
+        if ldx <= 0 || stride < BASE_FEATURES_196 {
+            return false;
+        }
+        let n_boards = n as usize;
+        if n_boards == 0 {
+            return true;
+        }
+        let Some(x_len) = (n_boards - 1)
+            .checked_mul(stride)
+            .and_then(|v| v.checked_add(BASE_FEATURES_196))
+        else {
+            return false;
+        };
+        let x_slice = slice::from_raw_parts(x_base, x_len);
+        let out0_slice = slice::from_raw_parts_mut(out0, n_boards);
+        let out1_slice = slice::from_raw_parts_mut(out1, n_boards);
+        let ctxs = [
+            CubeContext::new(p0, ica0 != 0),
+            CubeContext::new(p1, ica1 != 0),
+        ];
+        const CHUNK_BOARDS: usize = 128;
+        let mut tmp = [0.0f32; CHUNK_BOARDS * 2];
+        let mut off = 0usize;
+        while off < n_boards {
+            let nb = (n_boards - off).min(CHUNK_BOARDS);
+            backend.model.forward_cubeful_contexts_batch(
+                &x_slice[off * stride..],
+                stride,
+                nb,
+                &ctxs,
+                &mut tmp[..nb * 2],
+                &mut backend.scratch,
+            );
+            for i in 0..nb {
+                out0_slice[off + i] = tmp[2 * i];
+                out1_slice[off + i] = tmp[2 * i + 1];
+            }
+            off += nb;
+        }
+        true
+    }));
+    match res {
+        Ok(true) => 1,
+        _ => 0,
+    }
 }
 
 /// Return a null-terminated description string owned by the backend instance.
@@ -926,6 +1198,110 @@ mod tests {
         for (a1, a2) in &pairs[1..] {
             assert!(Arc::ptr_eq(&pairs[0].0, a1));
             assert!(Arc::ptr_eq(&pairs[0].1, a2));
+        }
+    }
+
+    #[test]
+    fn prewarm_reload_version_and_forward_cubeful2_zero_ulp() {
+        unsafe {
+            let in_dim = 200usize;
+            let hidden = vec![64usize, 32usize];
+            let l1 = make_synthetic_layers(in_dim, &hidden, 1, 3141);
+            let l2 = make_synthetic_layers(in_dim, &hidden, 1, 2718);
+            let w1: Vec<*const f32> = l1.ws.iter().map(|v| v.as_ptr()).collect();
+            let b1: Vec<*const f32> = l1.bs.iter().map(|v| v.as_ptr()).collect();
+            let w2: Vec<*const f32> = l2.ws.iter().map(|v| v.as_ptr()).collect();
+            let b2: Vec<*const f32> = l2.bs.iter().map(|v| v.as_ptr()).collect();
+
+            let ver1 = 81001u64;
+            let ver2 = 81002u64;
+            assert_eq!(
+                puretd_neon_backend_prewarm(
+                    hidden.len() as c_int,
+                    in_dim as c_int,
+                    Activation::Relu as c_int,
+                    OutputMode::Equity as c_int,
+                    l1.lin.as_ptr(),
+                    l1.lout.as_ptr(),
+                    w1.as_ptr(),
+                    b1.as_ptr(),
+                    ver1,
+                ),
+                0
+            );
+            let be = puretd_neon_backend_create_from_memory(
+                hidden.len() as c_int,
+                in_dim as c_int,
+                Activation::Relu as c_int,
+                OutputMode::Equity as c_int,
+                l1.lin.as_ptr(),
+                l1.lout.as_ptr(),
+                w1.as_ptr(),
+                b1.as_ptr(),
+                ver1,
+            );
+            assert!(!be.is_null());
+
+            // Prewarm v2 and O(1) reload by version_id only.
+            assert_eq!(
+                puretd_neon_backend_prewarm(
+                    hidden.len() as c_int,
+                    in_dim as c_int,
+                    Activation::Relu as c_int,
+                    OutputMode::Equity as c_int,
+                    l2.lin.as_ptr(),
+                    l2.lout.as_ptr(),
+                    w2.as_ptr(),
+                    b2.as_ptr(),
+                    ver2,
+                ),
+                0
+            );
+            assert_eq!(puretd_neon_backend_reload_version(be, 999999), -1);
+            assert_eq!(puretd_neon_backend_reload_version(be, ver2), 0);
+
+            // Verify forward_cubeful2 is 0-ULP bit-identical to full 200-col forward.
+            let n = 150usize; // > CHUNK_BOARDS (128) to exercise chunk loop
+            let stride = 208usize;
+            let mut x_base = vec![0.0f32; n * stride];
+            for r in 0..n {
+                for c in 0..BASE_FEATURES_196 {
+                    if (r * 13 + c * 7) % 9 == 0 {
+                        x_base[r * stride + c] = ((r + c) % 5 + 1) as f32 * 0.25;
+                    }
+                }
+            }
+            let mut x0 = x_base.clone();
+            let mut x1 = x_base.clone();
+            for r in 0..n {
+                x0[r * stride + 196] = 1.0; // Centered, ica=0
+                x1[r * stride + 196 + 2] = 1.0; // Theirs, ica=1
+                x1[r * stride + 199] = 1.0;
+            }
+            let mut ref0 = vec![0.0f32; n];
+            let mut ref1 = vec![0.0f32; n];
+            let mut got0 = vec![0.0f32; n];
+            let mut got1 = vec![0.0f32; n];
+            puretd_neon_backend_forward(be, x0.as_ptr(), stride as c_int, n as c_int, ref0.as_mut_ptr());
+            puretd_neon_backend_forward(be, x1.as_ptr(), stride as c_int, n as c_int, ref1.as_mut_ptr());
+            let handled = puretd_neon_backend_forward_cubeful2(
+                be,
+                x_base.as_ptr(),
+                stride as c_int,
+                n as c_int,
+                0,
+                0,
+                2,
+                1,
+                got0.as_mut_ptr(),
+                got1.as_mut_ptr(),
+            );
+            assert_eq!(handled, 1);
+            for i in 0..n {
+                assert_eq!(got0[i].to_bits(), ref0[i].to_bits(), "ctx0 drift at {i}");
+                assert_eq!(got1[i].to_bits(), ref1[i].to_bits(), "ctx1 drift at {i}");
+            }
+            puretd_neon_backend_destroy(be);
         }
     }
 }

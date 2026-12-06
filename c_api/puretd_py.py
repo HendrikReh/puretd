@@ -58,7 +58,7 @@ PLAY_BACKEND = (
 )       # fastest at play batch sizes
 
 # puretd.h BGC_ABI_VERSION; bump both on any public struct or signature change.
-ABI_VERSION = 5
+ABI_VERSION = 6
 _ABI_TAG = f"puretd-abi:{ABI_VERSION}\0".encode()
 
 ACTIVATION_CODES = {
@@ -81,6 +81,7 @@ KIND_PROB5JAN = 6           # bgc_open_janowski: prob5 + Janowski money cube
 # bgc_collect returns COLLECT_UNSUPPORTED for an encoder whose table entry
 # has no C collector (encoder_info(name)["collect"]).
 COLLECT_UNSUPPORTED = -3
+PREWARM_UNSUPPORTED = 1
 _OUTPUT_MODE = {KIND_PROB: "probability", KIND_EQUITY: "equity",
                 KIND_CUBEFUL: "equity", KIND_PROB5: "prob5",
                 KIND_PROB5JAN: "equity"}
@@ -142,7 +143,7 @@ class CGameOpts(ctypes.Structure):
 class CCollectOpts(ctypes.Structure):
     """bgc_collect_opts (puretd.h)."""
     _fields_ = [("oneply", ctypes.c_int), ("jacoby", ctypes.c_int),
-                ("max_plies", ctypes.c_int)]
+                ("max_plies", ctypes.c_int), ("nonexact_reuse", ctypes.c_int)]
 
 
 class CModelDesc(ctypes.Structure):
@@ -322,6 +323,8 @@ def load_lib(backend):
         "bgc_open_memory": ([P(CModelDesc), P(COpenOpts)], E),
         "bgc_reload_memory": ([E, P(CModelDesc)], I),
         "bgc_reload_memory_ex": ([E, P(CModelDesc), ctypes.c_char_p, ctypes.c_size_t], I),
+        "bgc_reload_version": ([E, ctypes.c_uint64], I),
+        "bgc_prewarm_memory": ([P(CModelDesc), P(COpenOpts)], I),
         "bgc_close": ([E], None),
         "bgc_kind": ([E], I),
         "bgc_input_size": ([E], I),
@@ -351,6 +354,9 @@ def load_lib(backend):
                          ctypes.c_long, P(I)], ctypes.c_long),
         "bgc_collect_batched": ([E, P(CCollectOpts), ctypes.c_ulonglong, I, I, P(F), P(F),
                                  ctypes.c_long, P(I)], ctypes.c_long),
+        "bgc_collect_shared_counter": ([E, P(CCollectOpts), ctypes.c_ulonglong, I, I, P(I),
+                                        P(F), P(F), ctypes.c_long, P(ctypes.c_long),
+                                        P(I), P(I)], ctypes.c_long),
         "bgc_bench_checker": ([E, BS, P(I), P(CCube), I, I, P(D)], I),
         "bgc_bench_cube": ([E, BS, P(CCube), I, I, P(D)], I),
         "bgc_bench_selfplay": ([E, P(CGameOpts), ctypes.c_ulonglong, I, I, I,
@@ -532,9 +538,24 @@ class CubePool:
             self.cubes[i] = cube_from_ms(ms)
 
 
-def collect_opts(oneply=False, jacoby=True, max_plies=DEFAULT_MAX_PLIES):
-    """bgc_collect_opts; max_plies <= 0 = unbounded (trainer semantics)."""
-    return CCollectOpts(int(bool(oneply)), int(bool(jacoby)), int(max_plies))
+def _normalize_nonexact_reuse(val):
+    if val is None:
+        return 0
+    if isinstance(val, bool):
+        return 1 if val else -1
+    return int(val)
+
+
+def collect_opts(oneply=False, jacoby=True, max_plies=DEFAULT_MAX_PLIES,
+                 nonexact_reuse=None):
+    """bgc_collect_opts; max_plies <= 0 = unbounded (trainer semantics).
+    nonexact_reuse: None/0 = default (allow dedup + play_from_replies on
+    non-row-exact backends unless BGC_ALLOW_NONEXACT_REUSE=0), True/1 = force
+    on, False/-1 = force off."""
+    return CCollectOpts(
+        int(bool(oneply)), int(bool(jacoby)), int(max_plies),
+        _normalize_nonexact_reuse(nonexact_reuse),
+    )
 
 
 def game_opts(cubeful=True, jacoby=True, cube_enabled=True, plies_white=0,
@@ -791,6 +812,37 @@ def _prepare_model_desc(layers, encoder, output_mode, activation, version, defau
     return desc, act_code, om_code, keepalive
 
 
+def prewarm_weights(
+    layers,
+    encoder,
+    output_mode,
+    activation=None,
+    version=0,
+    backend=None,
+    janowski=False,
+):
+    """Pre-pack and pin in-memory fp32 weights into the backend's shared
+    versioned weight cache without allocating a bgc_engine's scratch buffers.
+
+    Returns True when cached (workers can call `Engine.reload_version(version)`
+    in O(1)), False when the backend has no shared versioned cache (e.g. ref,
+    simd, torch). Raises RuntimeError on invalid descriptor or OOM.
+    """
+    be = backend or default_backend()
+    lib = _jan_lib(be) if janowski else load_lib(be)
+    desc, _act, _om, _keep = _prepare_model_desc(
+        layers, encoder, output_mode, activation, version
+    )
+    err = ctypes.create_string_buffer(1024)
+    opts = COpenOpts(int(bool(janowski)), ctypes.cast(err, ctypes.c_char_p), len(err))
+    rc = lib.bgc_prewarm_memory(ctypes.byref(desc), ctypes.byref(opts))
+    if rc == 0:
+        return True
+    if rc == PREWARM_UNSUPPORTED:
+        return False
+    raise RuntimeError(f"bgc_prewarm_memory failed: {err.value.decode(errors='replace')}")
+
+
 # ── Engine ─────────────────────────────────────────────────────────
 
 class Engine:
@@ -934,6 +986,23 @@ class Engine:
         self.model = f"<memory:v{int(version)}>"
         self.describe = self.lib.bgc_describe(self.h).decode()
         self.bf16 = "bf16" in self.describe.split()
+
+    def reload_version(self, version):
+        """O(1) swap of backend weights to a previously cached `version` (> 0).
+
+        Skips `_prepare_model_desc`, numpy/ctypes marshaling, and `getenv()`.
+        Returns True if the cached weights were swapped in-place, False on
+        cache miss or unsupported backend (leaving previous weights intact so
+        the caller can fall back to `reload_weights(...)`).
+        """
+        ver = int(version)
+        if ver <= 0 or ver >= (1 << 64):
+            return False
+        rc = self.lib.bgc_reload_version(self.h, ver)
+        if rc == 0:
+            self.model = f"<memory:v{ver}>"
+            return True
+        return False
 
     def set_jan(self, x=None, board_sanity=True):
         """Prob5Jan's x (None: janowski.DEFAULT_X) and board_sanity."""
@@ -1104,9 +1173,9 @@ class Engine:
             raise ValueError("bgc_collect: a cubeful engine with bearoff tables "
                              "attached does not collect (set_bearoff(False) first)")
         if isinstance(opts, CCollectOpts):
-            o = CCollectOpts(opts.oneply, opts.jacoby, opts.max_plies)
+            o = CCollectOpts(opts.oneply, opts.jacoby, opts.max_plies, opts.nonexact_reuse)
             for k, v in kwargs.items():
-                setattr(o, k, int(v))
+                setattr(o, k, _normalize_nonexact_reuse(v) if k == "nonexact_reuse" else int(v))
         else:
             o = collect_opts(**dict(opts or {}, **kwargs))
         if not 0 <= int(seed) < 1 << 64:
@@ -1182,6 +1251,107 @@ class Engine:
         return self.collect(opts=opts, seed=seed, n_episodes=n_episodes,
                             max_rows=max_rows, out=out,
                             batch_games=batch_games, **kwargs)
+
+    def collect_shared_counter(
+        self,
+        opts=None,
+        seed=0,
+        total_episodes=1,
+        batch_games=32,
+        shared_next_ep=None,
+        out=None,
+        shared_out_n=None,
+        max_rows=None,
+        **kwargs,
+    ):
+        """bgc_collect_shared_counter: cross-thread work-stealing collector.
+
+        `shared_next_ep`: a `ctypes.c_int` initialized to 0 and shared across
+        worker threads (if None, a local `ctypes.c_int(0)` is created).
+        `shared_out_n`: optional `ctypes.c_long` initialized to 0 and shared
+        across worker threads when all workers write into one shared `out`
+        `(enc, tgt)` arena (requires `out` to be provided).
+
+        Returns:
+          - when `shared_out_n is None`: `(enc[:n], tgt[:n], n_episodes_done, n_discarded)`
+          - when `shared_out_n is not None`: `(n_rows_written, n_episodes_done, n_discarded)`
+            (total rows written across all threads is `shared_out_n.value`).
+
+        Raises BufferError on capacity overflow (-2), RuntimeError on other
+        C-API errors.
+        """
+        if self.kind == KIND_CUBEFUL and self._bearoff is not None:
+            raise ValueError("bgc_collect_shared_counter: a cubeful engine with bearoff "
+                             "tables attached does not collect (set_bearoff(False) first)")
+        if isinstance(opts, CCollectOpts):
+            o = CCollectOpts(opts.oneply, opts.jacoby, opts.max_plies, opts.nonexact_reuse)
+            for k, v in kwargs.items():
+                setattr(o, k, _normalize_nonexact_reuse(v) if k == "nonexact_reuse" else int(v))
+        else:
+            o = collect_opts(**dict(opts or {}, **kwargs))
+        if not 0 <= int(seed) < 1 << 64:
+            raise ValueError("collect seed must be an int in [0, 2**64)")
+        total_episodes = int(total_episodes)
+        bg = int(batch_games or 0)
+        if shared_next_ep is None:
+            shared_next_ep = ctypes.c_int(0)
+        elif not isinstance(shared_next_ep, ctypes.c_int):
+            raise TypeError("shared_next_ep must be a ctypes.c_int")
+        if shared_out_n is not None and not isinstance(shared_out_n, ctypes.c_long):
+            raise TypeError("shared_out_n must be a ctypes.c_long")
+        if shared_out_n is not None and out is None:
+            raise ValueError("shared_out_n requires an explicit shared out=(enc, tgt) arena")
+
+        tshape = (5,) if self.kind == KIND_PROB5 else ()
+        if out is not None:
+            enc, tgt = out
+            ok = (isinstance(enc, np.ndarray) and isinstance(tgt, np.ndarray)
+                  and enc.dtype == np.float32 and tgt.dtype == np.float32
+                  and enc.ndim == 2 and enc.shape[1] == self.input_size
+                  and tgt.shape == (enc.shape[0],) + tshape
+                  and enc.flags.c_contiguous and tgt.flags.c_contiguous
+                  and enc.flags.writeable and tgt.flags.writeable)
+            if not ok:
+                raise ValueError(
+                    f"collect_shared_counter out= needs writeable C-contiguous float32 "
+                    f"(cap, {self.input_size}) and {(('cap',) + tshape)!r} arrays")
+            cap = len(enc)
+        else:
+            if max_rows is not None:
+                cap = max(int(max_rows), 1)
+            elif total_episodes <= 0:
+                cap = 1
+            else:
+                cap = max(self._collect_rows_per_ep * total_episodes, self._collect_min_cap)
+            enc = np.empty((cap, self.input_size), dtype=np.float32)
+            tgt = np.empty((cap,) + tshape, dtype=np.float32)
+
+        nd = ctypes.c_int()
+        n_done = ctypes.c_int()
+        FP = ctypes.POINTER(ctypes.c_float)
+        n = self.lib.bgc_collect_shared_counter(
+            self.h,
+            ctypes.byref(o),
+            int(seed),
+            total_episodes,
+            bg,
+            ctypes.byref(shared_next_ep),
+            enc.ctypes.data_as(FP),
+            tgt.ctypes.data_as(FP),
+            cap,
+            ctypes.byref(shared_out_n) if shared_out_n is not None else None,
+            ctypes.byref(n_done),
+            ctypes.byref(nd),
+        )
+        if n == -2:
+            raise BufferError(
+                f"bgc_collect_shared_counter buffer capacity exceeded (cap={cap})"
+            )
+        if n < 0:
+            raise RuntimeError(self._collect_error(n))
+        if shared_out_n is not None:
+            return int(n), int(n_done.value), int(nd.value)
+        return enc[:n], tgt[:n], int(n_done.value), int(nd.value)
 
     def _collect_error(self, n):
         if n == COLLECT_UNSUPPORTED:

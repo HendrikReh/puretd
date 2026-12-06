@@ -16,7 +16,9 @@ models append the cube features in Python after the C encode.
 
 import ctypes
 import os
+import platform
 import subprocess
+import sys
 
 import numpy as np
 
@@ -49,17 +51,28 @@ def _find_or_build_library() -> str:
     ):
         return lib_path
 
-    cmd = [
-        "gcc", "-O2", "-shared", "-fPIC",
-        "-o", "libbg_engine.so",
-        "bg_engine.c", "-Wall",
-    ]
+    tmp_name = f".tmp.{os.getpid()}.libbg_engine.so"
+    tmp_path = os.path.join(here, tmp_name)
+    cmd = ["gcc", "-O3"]
+    if (
+        os.environ.get("PORTABLE") != "1"
+        and sys.platform == "darwin"
+        and platform.machine().lower() in ("arm64", "aarch64")
+    ):
+        cmd.append("-mcpu=native")
+    cmd.extend(["-shared", "-fPIC", "-o", tmp_name, "bg_engine.c", "-Wall"])
     try:
         subprocess.run(
             cmd, cwd=here, check=True,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
-    except (subprocess.CalledProcessError, FileNotFoundError) as e:
+        os.replace(tmp_path, lib_path)
+    except (subprocess.CalledProcessError, FileNotFoundError, OSError) as e:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
         raise ImportError(
             f"Cannot build libbg_engine.so in {here}: {e}. "
             f"Build manually with: cd c_engine && bash build_unix.sh"

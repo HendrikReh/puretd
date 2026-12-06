@@ -9,11 +9,19 @@ if ! command -v cargo >/dev/null 2>&1; then
     return 1
 fi
 echo "[neon] building rust/puretd-capi-neon (release)"
-if ! cargo build --release --manifest-path ../rust/Cargo.toml -p puretd-capi-neon; then
+_rustflags="${RUSTFLAGS:-}"
+if [ "${PORTABLE:-0}" != 1 ] && [ "$(uname -s)" = "Darwin" ] && [ "$_arch" = "arm64" ]; then
+    case " $_rustflags " in
+        *" target-cpu="*) ;;
+        *) _rustflags="${_rustflags:+$_rustflags }-C target-cpu=native" ;;
+    esac
+fi
+if ! RUSTFLAGS="$_rustflags" cargo build --release --manifest-path ../rust/Cargo.toml -p puretd-capi-neon; then
     echo "[neon] cargo build failed" >&2
     return 1
 fi
-_neon_lib="../rust/target/release/libpuretd_capi_neon.a"
+_neon_target_dir="${CARGO_TARGET_DIR:-../rust/target}"
+_neon_lib="$_neon_target_dir/release/libpuretd_capi_neon.a"
 if [ ! -f "$_neon_lib" ]; then
     echo "[neon] missing $_neon_lib after cargo build" >&2
     return 1

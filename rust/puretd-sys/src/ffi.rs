@@ -32,7 +32,7 @@ pub const MAX_PLAYS: usize = 4096;
 
 // ── puretd.h / puretd_internal.h constants ─────────────────────────
 
-pub const BGC_ABI_VERSION: c_int = 4;
+pub const BGC_ABI_VERSION: c_int = 6;
 
 pub const BGC_KIND_PROB: c_int = 0;
 pub const BGC_KIND_EQUITY: c_int = 1;

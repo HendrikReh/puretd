@@ -31,7 +31,7 @@ typedef struct bgc_engine bgc_engine;      /* model + backend + scratch; thread-
    refuses a library whose version or struct sizes differ. The library
    also carries the string "puretd-abi:<version>" (puretd_py checks it
    without loading the library). */
-#define BGC_ABI_VERSION 5
+#define BGC_ABI_VERSION 6
 int bgc_abi_version(void);
 /* sizeof the public structs, in this order: BoardState, Play, bgc_cube,
    bgc_cube_eval, bgc_search, bgc_encoder_info, bgc_jan_opts, bgc_rng,
@@ -126,6 +126,19 @@ bgc_engine *bgc_open_memory(const bgc_model_desc *desc,
 int         bgc_reload_memory(bgc_engine *e, const bgc_model_desc *desc);
 int         bgc_reload_memory_ex(bgc_engine *e, const bgc_model_desc *desc,
                                  char *err /* nullable */, size_t errlen);
+/* O(1) swap of backend weights inside `e` to a previously cached version_id
+   (> 0) without re-validating weight pointers or calling getenv(). Keeps all
+   engine and backend scratch buffers alive. Returns 0 on cache hit and swap,
+   -1 on cache miss / unsupported backend / version_id == 0 (leaving previous
+   weights intact so caller can fall back to bgc_reload_memory). */
+int         bgc_reload_version(bgc_engine *e, uint64_t version_id);
+/* Pre-pack and pin in-memory fp32 weights into the backend's shared versioned
+   weight cache (version_id > 0) without allocating a bgc_engine's scratch
+   buffers. Returns 0 when cached, BGC_PREWARM_UNSUPPORTED (1) when the backend
+   has no shared versioned cache, or -1 on invalid descriptor / OOM. */
+#define BGC_PREWARM_UNSUPPORTED 1
+int         bgc_prewarm_memory(const bgc_model_desc *desc,
+                               const bgc_open_opts *opts /* nullable */);
 void        bgc_close(bgc_engine *);
 int         bgc_kind(const bgc_engine *);
 int         bgc_input_size(const bgc_engine *);
@@ -376,6 +389,10 @@ typedef struct {
     int max_plies;      /* turns; a longer episode is discarded whole.
                            <= 0 = unbounded (trainer default 1500;
                            train_prob5 has no bound: pass 0) */
+    int nonexact_reuse; /* non-row-exact backends (e.g. cblas) during collection:
+                           0 = default (enable dedup + play_from_replies unless
+                           BGC_ALLOW_NONEXACT_REUSE=0), >0 = force on,
+                           <0 = force off (strict). */
 } bgc_collect_opts;
 /* Plays `n_episodes` self-play episodes on one RNG seeded like
    random.Random(seed) and appends one (row, target) per sample. enc:
@@ -406,6 +423,33 @@ long bgc_collect_batched(bgc_engine *e, const bgc_collect_opts *o,
                          unsigned long long seed, int n_episodes,
                          int batch_games,
                          float *enc, float *tgt, long cap, int *n_discarded);
+
+/* Cross-thread work-stealing self-play collector. Multiple worker threads
+   (each with its own thread-confined bgc_engine) share one atomic
+   `shared_next_ep` counter (initialized to 0 by the caller). Episode `ep` in
+   [0, total_episodes) is claimed via atomic fetch-add and seeded with
+   `seed + (unsigned long long)ep`.
+   When `o->oneply == 0 && batch_games > 1`, keeps up to `batch_games`
+   lockstep slots full per worker until `*shared_next_ep >= total_episodes`,
+   flushing completed episodes directly as they finish; otherwise steals and
+   runs one episode at a time.
+   - `shared_out_n == NULL`: writes sequentially into this worker's own
+     (enc, tgt) buffer of capacity `cap`; returns rows written by this worker.
+   - `shared_out_n != NULL`: atomically reserves disjoint contiguous ranges in
+     a shared (enc, tgt) arena of capacity `cap` (zero compaction, zero
+     P-core/E-core slice skew); returns rows written by this worker (total
+     across all workers is `*shared_out_n`).
+   `n_episodes_done` (nullable): episodes claimed and completed (kept +
+   discarded) by this worker. `n_discarded` (nullable): episodes discarded for
+   `max_plies`. Returns rows written (>= 0), -1 on error, -2 on capacity
+   overflow, or BGC_COLLECT_UNSUPPORTED (-3). */
+long bgc_collect_shared_counter(bgc_engine *e, const bgc_collect_opts *o,
+                                unsigned long long seed, int total_episodes,
+                                int batch_games, int *shared_next_ep,
+                                float *enc, float *tgt, long cap,
+                                long *shared_out_n /* nullable */,
+                                int *n_episodes_done /* nullable */,
+                                int *n_discarded /* nullable */);
 
 /* Benchmark entry points: each item timed inside C with CLOCK_MONOTONIC.
    0 on success, -1 on error. */

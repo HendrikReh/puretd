@@ -353,6 +353,7 @@ long bgc_collect(bgc_engine *e, const bgc_collect_opts *o, unsigned long long se
         return BGC_COLLECT_UNSUPPORTED;
     }
     PROF_ENTER(BGC_PC_COLLECT);
+    bgc_reuse_state saved_reuse = bgc_i_collect_reuse_enter(e, o->nonexact_reuse);
     bgc_rng rng;
     bgc_rng_seed(&rng, seed);                         /* random.Random(seed) */
     sink k = {enc, tgt, cap, 0, bgc_input_size(e), kind == BGC_KIND_PROB5 ? 5 : 1, en};
@@ -362,12 +363,17 @@ long bgc_collect(bgc_engine *e, const bgc_collect_opts *o, unsigned long long se
         int rc = kind == BGC_KIND_CUBEFUL ? episode_cubeful(e, o, &rng, &k)
                : kind == BGC_KIND_PROB5   ? episode_prob5(e, o, &rng, &k)
                                           : episode_cubeless(e, o, &rng, &k);
-        if (rc < 0) { PROF_LEAVE(0); return rc; }
+        if (rc < 0) {
+            bgc_i_collect_reuse_leave(e, saved_reuse);
+            PROF_LEAVE(0);
+            return rc;
+        }
         if (rc == EP_DISCARDED) {                     /* the whole episode goes */
             k.n = r0;
             nd++;
         }
     }
+    bgc_i_collect_reuse_leave(e, saved_reuse);
     if (n_discarded) *n_discarded = nd;
     PROF_LEAVE(k.n);
     return k.n;
@@ -376,6 +382,51 @@ long bgc_collect(bgc_engine *e, const bgc_collect_opts *o, unsigned long long se
 /* ── Cross-game lockstep batched 0-ply collector ─────────────────── */
 
 #define BGC_BATCH_MAX_SLOTS 256
+
+/* Compact move representation stored per candidate instead of a 116-byte
+ * BoardState (10 bytes -> >11x smaller, stays L1-resident across K games).
+ * Applied only to the single chosen candidate per game. */
+typedef struct {
+    int8_t  src[MAX_MOVES_PER_PLAY];
+    int8_t  dst[MAX_MOVES_PER_PLAY];
+    uint8_t num_moves;
+    uint8_t pad;
+} compact_play;
+
+static inline void pack_play(const Play *p, compact_play *cp) {
+    cp->num_moves = (uint8_t)p->num_moves;
+    cp->pad = 0;
+    for (int m = 0; m < p->num_moves; m++) {
+        cp->src[m] = (int8_t)p->moves[m].src;
+        cp->dst[m] = (int8_t)p->moves[m].dst;
+    }
+}
+
+static inline void apply_compact_play(BoardState *s, const compact_play *cp) {
+    const int player = s->turn;
+    const int sign = (player == WHITE) ? 1 : -1;
+    for (int m = 0; m < (int)cp->num_moves; m++) {
+        const int src = (int)cp->src[m];
+        const int dst = (int)cp->dst[m];
+        if (src == BAR_SENTINEL) {
+            s->bar[player]--;
+        } else {
+            s->points[src] -= sign;
+        }
+        if (dst == OFF_SENTINEL) {
+            s->off[player]++;
+        } else {
+            const int tv = s->points[dst];
+            const int opp_count = (player == WHITE) ? (-tv) : tv;
+            if (opp_count == 1) {
+                s->points[dst] += sign;
+                s->bar[1 - player]++;
+            }
+            s->points[dst] += sign;
+        }
+    }
+    s->turn = 1 - player;
+}
 
 typedef struct {
     float *enc;
@@ -398,7 +449,7 @@ typedef struct {
     int pre_persp;       /* Phase A pre-decision cube perspective */
     long checker_sample; /* index in buf where Phase B writes target */
     int n_cands;         /* Phase B legal play count (0 = forced pass) */
-    int cand_off;        /* offset in cand_states/cand_row/cand_gr (or row index for pass) */
+    int cand_off;        /* offset in cand_plays/cand_row/cand_gr (or row index for pass) */
     ep_buf *buf;
 } game_slot;
 
@@ -415,9 +466,9 @@ struct bgc_bcollect {
     ep_buf **free_list;
     int free_n;
     int free_cap;
-    BoardState *cand_states;
+    compact_play *cand_plays;
     int *cand_row;
-    int *cand_gr;
+    uint8_t *cand_gr;
     int cand_cap;
 };
 
@@ -434,7 +485,7 @@ void bgc_i_bcollect_free(struct bgc_bcollect *bc) {
     free(bc->free_list);
     free(bc->ring);
     free(bc->slots);
-    free(bc->cand_states);
+    free(bc->cand_plays);
     free(bc->cand_row);
     free(bc->cand_gr);
     free(bc);
@@ -460,13 +511,13 @@ static int bc_ensure_cands(struct bgc_bcollect *bc, int need) {
     if (need <= bc->cand_cap) return 0;
     int cap = bc->cand_cap ? bc->cand_cap : 4096;
     while (cap < need) cap *= 2;
-    BoardState *st = realloc(bc->cand_states, (size_t)cap * sizeof(BoardState));
-    if (!st) return -1;
-    bc->cand_states = st;
+    compact_play *cp = realloc(bc->cand_plays, (size_t)cap * sizeof(compact_play));
+    if (!cp) return -1;
+    bc->cand_plays = cp;
     int *row = realloc(bc->cand_row, (size_t)cap * sizeof(int));
     if (!row) return -1;
     bc->cand_row = row;
-    int *gr = realloc(bc->cand_gr, (size_t)cap * sizeof(int));
+    uint8_t *gr = realloc(bc->cand_gr, (size_t)cap * sizeof(uint8_t));
     if (!gr) return -1;
     bc->cand_gr = gr;
     bc->cand_cap = cap;
@@ -590,48 +641,79 @@ static int flush_ready(struct bgc_bcollect *bc, int *flush_ep, int W,
     }
 }
 
+static int flush_buf_direct(ep_buf *b, sink *k, long *shared_out_n,
+                            long *local_written, int *n_discarded) {
+    if (b->status != 1) {
+        (*n_discarded)++;
+        return 0;
+    }
+    if (b->n <= 0) return 0;
+    if (shared_out_n) {
+        long dst;
+        do {
+            dst = __atomic_load_n(shared_out_n, __ATOMIC_RELAXED);
+            if (dst + b->n > k->cap) return EP_FULL;
+        } while (!__atomic_compare_exchange_n(shared_out_n, &dst, dst + b->n,
+                                              1, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+        memcpy(k->enc + (size_t)dst * (size_t)k->in_size, b->enc,
+               (size_t)b->n * (size_t)k->in_size * sizeof(float));
+        memcpy(k->tgt + (size_t)dst * (size_t)k->out_dim, b->tgt,
+               (size_t)b->n * (size_t)k->out_dim * sizeof(float));
+        *local_written += b->n;
+        return 0;
+    }
+    if (k->n + b->n > k->cap) return EP_FULL;
+    memcpy(k->enc + (size_t)k->n * (size_t)k->in_size, b->enc,
+           (size_t)b->n * (size_t)k->in_size * sizeof(float));
+    memcpy(k->tgt + (size_t)k->n * (size_t)k->out_dim, b->tgt,
+           (size_t)b->n * (size_t)k->out_dim * sizeof(float));
+    k->n += b->n;
+    *local_written += b->n;
+    return 0;
+}
+
 static int finish_slot(struct bgc_bcollect *bc, game_slot *slot, int ep_rc,
-                       int *n_active, int *flush_ep, int W, sink *k, int *n_discarded) {
+                       int *n_active, int *flush_ep, int W, sink *k,
+                       int *shared_next_ep, long *shared_out_n,
+                       long *local_written, int *n_done, int *n_discarded) {
     ep_buf *b = slot->buf;
     b->status = (ep_rc == EP_KEPT) ? 1 : 2;
-    bc->ring[slot->ep_idx % W] = b;
     slot->buf = NULL;
     slot->active = 0;
     (*n_active)--;
-    return flush_ready(bc, flush_ep, W, k, n_discarded);
+    (*n_done)++;
+    if (shared_next_ep) {
+        int rc = flush_buf_direct(b, k, shared_out_n, local_written, n_discarded);
+        bc_release_buf(bc, b);
+        return rc;
+    }
+    bc->ring[slot->ep_idx % W] = b;
+    int rc = flush_ready(bc, flush_ep, W, k, n_discarded);
+    *local_written = k->n;
+    return rc;
 }
 
-long bgc_collect_batched(bgc_engine *e, const bgc_collect_opts *o, unsigned long long seed,
-                         int n_episodes, int batch_games,
-                         float *enc, float *tgt, long cap, int *n_discarded) {
-    if (n_discarded) *n_discarded = 0;
-    if (!e || !o || n_episodes < 0 || cap < 0 || (cap > 0 && (!enc || !tgt))) return -1;
-    if (o->oneply || batch_games <= 0) {
-        return bgc_collect(e, o, seed, n_episodes, enc, tgt, cap, n_discarded);
-    }
-    int kind = bgc_kind(e);
-    if (kind != BGC_KIND_PROB && kind != BGC_KIND_EQUITY && kind != BGC_KIND_CUBEFUL
-        && kind != BGC_KIND_PROB5)
-        return -1;
-    if (kind == BGC_KIND_CUBEFUL && bgc_i_cubeful_bearoff(e)) return -1;
+static long collect_lockstep_impl(bgc_engine *e, const bgc_collect_opts *o,
+                                  unsigned long long seed, int n_episodes,
+                                  int batch_games, int *shared_next_ep,
+                                  float *enc, float *tgt, long cap,
+                                  long *shared_out_n, int *n_episodes_done,
+                                  int *n_discarded) {
+    const int kind = bgc_kind(e);
     const bgc_encoder *en = bgc_i_encoder(e);
-    if (!en->collect) {
-        fprintf(stderr, "bgc_collect_batched: encoder %s: no C collector (encoder table: "
-                "collect 0); collect it in Python\n", en->name);
-        return BGC_COLLECT_UNSUPPORTED;
-    }
-    if (n_episodes == 0) return 0;
+    const int in_size = bgc_input_size(e);
+    const int out_dim = kind == BGC_KIND_PROB5 ? 5 : 1;
+    const int nb = en->base->n;
 
     int K = batch_games;
     if (K > BGC_BATCH_MAX_SLOTS) K = BGC_BATCH_MAX_SLOTS;
     if (K > n_episodes) K = n_episodes;
-    int W = 2 * K;
-    if (W > n_episodes) W = n_episodes;
-    if (W < K) W = K;
-
-    const int in_size = bgc_input_size(e);
-    const int out_dim = kind == BGC_KIND_PROB5 ? 5 : 1;
-    const int nb = en->base->n;
+    if (K < 1) K = 1;
+    int W = shared_next_ep ? 0 : 2 * K;
+    if (!shared_next_ep) {
+        if (W > n_episodes) W = n_episodes;
+        if (W < K) W = K;
+    }
 
     struct bgc_bcollect **bc_slot = bgc_i_bcollect_slot(e);
     struct bgc_bcollect *bc = *bc_slot;
@@ -651,7 +733,7 @@ long bgc_collect_batched(bgc_engine *e, const bgc_collect_opts *o, unsigned long
         bc->pool[i]->status = 0;
         bc->free_list[bc->free_n++] = bc->pool[i];
     }
-    memset(bc->ring, 0, (size_t)W * sizeof(ep_buf *));
+    if (W > 0) memset(bc->ring, 0, (size_t)W * sizeof(ep_buf *));
     for (int g = 0; g < K; g++) {
         bc->slots[g].active = 0;
         bc->slots[g].buf = NULL;
@@ -659,12 +741,40 @@ long bgc_collect_batched(bgc_engine *e, const bgc_collect_opts *o, unsigned long
 
     PROF_ENTER(BGC_PC_COLLECT);
     sink k = {enc, tgt, cap, 0, in_size, out_dim, en};
-    int next_ep = 0, flush_ep = 0, n_active = 0, nd = 0;
+    int next_ep = 0, flush_ep = 0, n_active = 0, nd = 0, n_done = 0;
+    int exhausted = 0;
+    long local_written = 0;
     const int jacoby = o->jacoby ? 1 : 0;
 
-    while (flush_ep < n_episodes) {
-        /* 1. Launch new episodes into idle slots while within the ring window. */
-        if (next_ep < n_episodes && n_active < K && (next_ep - flush_ep) < W) {
+    while (shared_next_ep ? (!exhausted || n_active > 0) : (flush_ep < n_episodes)) {
+        /* 1. Launch new episodes into idle slots. */
+        if (shared_next_ep) {
+            if (!exhausted && n_active < K) {
+                for (int g = 0; g < K; g++) {
+                    game_slot *slot = &bc->slots[g];
+                    if (slot->active) continue;
+                    int ep = __atomic_fetch_add(shared_next_ep, 1, __ATOMIC_RELAXED);
+                    if (ep >= n_episodes) {
+                        exhausted = 1;
+                        break;
+                    }
+                    ep_buf *b = bc_acquire_buf(bc);
+                    if (!b) { PROF_LEAVE(0); return -1; }
+                    slot->active = 1;
+                    slot->ep_idx = ep;
+                    slot->buf = b;
+                    slot->plies = 0;
+                    slot->opening = 1;
+                    slot->cube.owner = 0;
+                    slot->cube.value = 1;
+                    slot->cube.jacoby = jacoby;
+                    bgc_rng_seed(&slot->rng, seed + (unsigned long long)ep);
+                    int ndice = 0;
+                    bgc_i_opening_roll(&slot->rng, &slot->s, &slot->d1, &slot->d2, &ndice);
+                    n_active++;
+                }
+            }
+        } else if (next_ep < n_episodes && n_active < K && (next_ep - flush_ep) < W) {
             for (int g = 0; g < K && next_ep < n_episodes && (next_ep - flush_ep) < W; g++) {
                 game_slot *slot = &bc->slots[g];
                 if (slot->active) continue;
@@ -693,7 +803,9 @@ long bgc_collect_batched(bgc_engine *e, const bgc_collect_opts *o, unsigned long
             game_slot *slot = &bc->slots[g];
             if (!slot->active) continue;
             if (o->max_plies > 0 && slot->plies >= o->max_plies) {
-                int frc = finish_slot(bc, slot, EP_DISCARDED, &n_active, &flush_ep, W, &k, &nd);
+                int frc = finish_slot(bc, slot, EP_DISCARDED, &n_active, &flush_ep, W, &k,
+                                      shared_next_ep, shared_out_n, &local_written,
+                                      &n_done, &nd);
                 if (frc < 0) { PROF_LEAVE(0); return frc; }
                 continue;
             }
@@ -705,33 +817,57 @@ long bgc_collect_batched(bgc_engine *e, const bgc_collect_opts *o, unsigned long
         /* 3. Phase A: batched cube evaluation (BGC_KIND_CUBEFUL only), then
               emit checker sample rows for every remaining active slot. */
         if (kind == BGC_KIND_CUBEFUL) {
-            if (bgc_i_ensure_rows(e, 2 * n_active) != 0) { PROF_LEAVE(0); return -1; }
-            bgc_batch bt;
-            bgc_i_batch(e, &bt);
-            int n_cube_rows = 0;
+            int n_centered = 0, n_mine = 0;
             for (int g = 0; g < K; g++) {
                 game_slot *slot = &bc->slots[g];
                 if (!slot->active) continue;
                 if (!slot->opening && can_offer(slot->cube.owner, slot->s.turn)) {
                     int pre = cube_persp(slot->cube.owner, slot->s.turn);
-                    int r_nd = n_cube_rows;
-                    bgc_i_encode_base(e, r_nd, &slot->s);
-                    memcpy(bt.x + (size_t)(r_nd + 1) * (size_t)bt.ldx,
-                           bt.x + (size_t)r_nd * (size_t)bt.ldx,
-                           (size_t)bt.ldx * sizeof(float));
-                    cube_cols(bt.x + (size_t)r_nd * (size_t)bt.ldx + nb, pre, 0);
-                    cube_cols(bt.x + (size_t)(r_nd + 1) * (size_t)bt.ldx + nb, PERSP_THEIRS, 0);
-                    slot->cube_row = r_nd;
                     slot->pre_persp = pre;
-                    n_cube_rows += 2;
+                    slot->cube_row = 0; /* eligible sentinel */
+                    if (pre == PERSP_CENTERED) n_centered++;
+                    else n_mine++;
                 } else {
                     slot->cube_row = -1;
                 }
             }
-            if (n_cube_rows > 0) {
+            const int n_cube = n_centered + n_mine;
+            bgc_batch bt;
+            if (n_cube > 0) {
+                if (bgc_i_ensure_rows(e, 2 * n_cube) != 0) { PROF_LEAVE(0); return -1; }
+                bgc_i_batch(e, &bt);
+                int idx0 = 0, idx1 = n_centered;
+                for (int g = 0; g < K; g++) {
+                    game_slot *slot = &bc->slots[g];
+                    if (!slot->active || slot->cube_row < 0) continue;
+                    int r = (slot->pre_persp == PERSP_CENTERED) ? idx0++ : idx1++;
+                    bgc_i_encode_base(e, r, &slot->s);
+                    slot->cube_row = r;
+                }
                 PROF_ENTER(BGC_PC_CUBE);
-                bgc_i_forward(e, 0, n_cube_rows);
-                PROF_LEAVE(n_cube_rows / 2);
+                int used_fast = 1;
+                if (n_centered > 0) {
+                    used_fast = bgc_i_forward_cubeful2(
+                        e, 0, n_centered, PERSP_CENTERED, 0, PERSP_THEIRS, 0,
+                        bt.v, bt.v + n_cube);
+                }
+                if (used_fast && n_mine > 0) {
+                    used_fast = bgc_i_forward_cubeful2(
+                        e, n_centered, n_mine, PERSP_MINE, 0, PERSP_THEIRS, 0,
+                        bt.v + n_centered, bt.v + n_cube + n_centered);
+                }
+                if (!used_fast) {
+                    memcpy(bt.x + (size_t)n_cube * (size_t)bt.ldx, bt.x,
+                           (size_t)n_cube * (size_t)bt.ldx * sizeof(float));
+                    for (int r = 0; r < n_centered; r++)
+                        cube_cols(bt.x + (size_t)r * (size_t)bt.ldx + nb, PERSP_CENTERED, 0);
+                    for (int r = n_centered; r < n_cube; r++)
+                        cube_cols(bt.x + (size_t)r * (size_t)bt.ldx + nb, PERSP_MINE, 0);
+                    for (int r = n_cube; r < 2 * n_cube; r++)
+                        cube_cols(bt.x + (size_t)r * (size_t)bt.ldx + nb, PERSP_THEIRS, 0);
+                    bgc_i_forward(e, 0, 2 * n_cube);
+                }
+                PROF_LEAVE(n_cube);
                 bgc_i_batch(e, &bt);
             }
             for (int g = 0; g < K; g++) {
@@ -741,7 +877,7 @@ long bgc_collect_batched(bgc_engine *e, const bgc_collect_opts *o, unsigned long
                 if (slot->cube_row >= 0) {
                     const int r_nd = slot->cube_row;
                     double v_nd = (double)bt.v[r_nd];
-                    double v_dt = 2.0 * (double)bt.v[r_nd + 1];
+                    double v_dt = 2.0 * (double)bt.v[n_cube + r_nd];
                     int dbl = bgc_i_money_decision(v_nd, v_dt, slot->pre_persp, slot->cube.jacoby);
                     int take = dbl ? (v_dt <= 1.0) : 0;
                     base_row = bt.x + (size_t)r_nd * (size_t)bt.ldx;
@@ -750,7 +886,9 @@ long bgc_collect_batched(bgc_engine *e, const bgc_collect_opts *o, unsigned long
                     if (cr < 0) { PROF_LEAVE(0); return -1; }
                     slot->buf->tgt[cr] = !dbl ? (float)v_nd : take ? (float)v_dt : 1.0f;
                     if (dbl && !take) {
-                        int frc = finish_slot(bc, slot, EP_KEPT, &n_active, &flush_ep, W, &k, &nd);
+                        int frc = finish_slot(bc, slot, EP_KEPT, &n_active, &flush_ep, W, &k,
+                                              shared_next_ep, shared_out_n, &local_written,
+                                              &n_done, &nd);
                         if (frc < 0) { PROF_LEAVE(0); return frc; }
                         continue;
                     }
@@ -822,10 +960,10 @@ long bgc_collect_batched(bgc_engine *e, const bgc_collect_opts *o, unsigned long
             PROF_T0(te);
             for (int i = 0; i < n; i++) {
                 const BoardState *rs = &bt.plays[i].resulting_state;
-                bc->cand_states[cand_off + i] = *rs;
+                pack_play(&bt.plays[i], &bc->cand_plays[cand_off + i]);
                 if (board_is_game_over(rs)) {
                     bc->cand_row[cand_off + i] = -1;
-                    bc->cand_gr[cand_off + i] = bgc_i_game_result(rs);
+                    bc->cand_gr[cand_off + i] = (uint8_t)bgc_i_game_result(rs);
                 } else {
                     bc->cand_row[cand_off + i] = nrow;
                     bc->cand_gr[cand_off + i] = 0;
@@ -883,7 +1021,7 @@ long bgc_collect_batched(bgc_engine *e, const bgc_collect_opts *o, unsigned long
                 if (row >= 0) {
                     v = (double)bt.v[row];
                 } else {
-                    const int gr = bc->cand_gr[base_off + i];
+                    const int gr = (int)bc->cand_gr[base_off + i];
                     if (kind == BGC_KIND_PROB) v = 0.0;
                     else if (kind == BGC_KIND_CUBEFUL && !gc) v = -1.0;
                     else v = -(double)gr;
@@ -897,7 +1035,7 @@ long bgc_collect_batched(bgc_engine *e, const bgc_collect_opts *o, unsigned long
             const int best_row = bc->cand_row[base_off + best];
             if (best_row < 0) {
                 /* Terminal play: episode ends without drawing next dice. */
-                const int gr = bc->cand_gr[base_off + best];
+                const int gr = (int)bc->cand_gr[base_off + best];
                 if (kind == BGC_KIND_PROB) {
                     *t = 1.0f;
                 } else if (kind == BGC_KIND_EQUITY) {
@@ -910,7 +1048,9 @@ long bgc_collect_batched(bgc_engine *e, const bgc_collect_opts *o, unsigned long
                     t[2] = gr >= 3 ? 1.0f : 0.0f;
                     t[3] = t[4] = 0.0f;
                 }
-                int frc = finish_slot(bc, slot, EP_KEPT, &n_active, &flush_ep, W, &k, &nd);
+                int frc = finish_slot(bc, slot, EP_KEPT, &n_active, &flush_ep, W, &k,
+                                      shared_next_ep, shared_out_n, &local_written,
+                                      &n_done, &nd);
                 if (frc < 0) { PROF_LEAVE(0); return frc; }
             } else {
                 if (kind == BGC_KIND_PROB) {
@@ -922,14 +1062,147 @@ long bgc_collect_batched(bgc_engine *e, const bgc_collect_opts *o, unsigned long
                     bgc_i_prob5_clamp(bt.y + (size_t)best_row * 5, p);
                     flip5(p, t);
                 }
-                slot->s = bc->cand_states[base_off + best];
+                apply_compact_play(&slot->s, &bc->cand_plays[base_off + best]);
                 roll(&slot->rng, &slot->d1, &slot->d2);
                 slot->opening = 0;
             }
         }
     }
 
+    if (n_episodes_done) *n_episodes_done = n_done;
     if (n_discarded) *n_discarded = nd;
-    PROF_LEAVE(k.n);
-    return k.n;
+    PROF_LEAVE(local_written);
+    return local_written;
+}
+
+long bgc_collect_batched(bgc_engine *e, const bgc_collect_opts *o, unsigned long long seed,
+                         int n_episodes, int batch_games,
+                         float *enc, float *tgt, long cap, int *n_discarded) {
+    if (n_discarded) *n_discarded = 0;
+    if (!e || !o || n_episodes < 0 || cap < 0 || (cap > 0 && (!enc || !tgt))) return -1;
+    if (o->oneply || batch_games <= 0) {
+        return bgc_collect(e, o, seed, n_episodes, enc, tgt, cap, n_discarded);
+    }
+    int kind = bgc_kind(e);
+    if (kind != BGC_KIND_PROB && kind != BGC_KIND_EQUITY && kind != BGC_KIND_CUBEFUL
+        && kind != BGC_KIND_PROB5)
+        return -1;
+    if (kind == BGC_KIND_CUBEFUL && bgc_i_cubeful_bearoff(e)) return -1;
+    const bgc_encoder *en = bgc_i_encoder(e);
+    if (!en->collect) {
+        fprintf(stderr, "bgc_collect_batched: encoder %s: no C collector (encoder table: "
+                "collect 0); collect it in Python\n", en->name);
+        return BGC_COLLECT_UNSUPPORTED;
+    }
+    if (n_episodes == 0) return 0;
+    return collect_lockstep_impl(e, o, seed, n_episodes, batch_games, NULL,
+                                 enc, tgt, cap, NULL, NULL, n_discarded);
+}
+
+long bgc_collect_shared_counter(bgc_engine *e, const bgc_collect_opts *o,
+                                unsigned long long seed, int total_episodes,
+                                int batch_games, int *shared_next_ep,
+                                float *enc, float *tgt, long cap,
+                                long *shared_out_n, int *n_episodes_done,
+                                int *n_discarded) {
+    if (n_episodes_done) *n_episodes_done = 0;
+    if (n_discarded) *n_discarded = 0;
+    if (!e || !o || !shared_next_ep || total_episodes < 0 || cap < 0
+        || (cap > 0 && (!enc || !tgt)))
+        return -1;
+    int kind = bgc_kind(e);
+    if (kind != BGC_KIND_PROB && kind != BGC_KIND_EQUITY && kind != BGC_KIND_CUBEFUL
+        && kind != BGC_KIND_PROB5)
+        return -1;
+    if (kind == BGC_KIND_CUBEFUL && bgc_i_cubeful_bearoff(e)) return -1;
+    const bgc_encoder *en = bgc_i_encoder(e);
+    if (!en->collect) {
+        fprintf(stderr, "bgc_collect_shared_counter: encoder %s: no C collector "
+                "(encoder table: collect 0); collect it in Python\n", en->name);
+        return BGC_COLLECT_UNSUPPORTED;
+    }
+    if (total_episodes == 0) return 0;
+
+    if (!o->oneply && batch_games > 1) {
+        return collect_lockstep_impl(e, o, seed, total_episodes, batch_games,
+                                     shared_next_ep, enc, tgt, cap,
+                                     shared_out_n, n_episodes_done, n_discarded);
+    }
+
+    /* Single-episode work-stealing path (1-ply or batch_games <= 1). */
+    PROF_ENTER(BGC_PC_COLLECT);
+    bgc_reuse_state saved_reuse = bgc_i_collect_reuse_enter(e, o->nonexact_reuse);
+    const int in_size = bgc_input_size(e);
+    const int out_dim = kind == BGC_KIND_PROB5 ? 5 : 1;
+    sink k = {enc, tgt, cap, 0, in_size, out_dim, en};
+    int nd = 0, n_done = 0;
+    long local_written = 0;
+
+    ep_buf local_ep = {NULL, NULL, 0, 0, 0};
+    if (shared_out_n) {
+        local_ep.cap = 512;
+        local_ep.enc = malloc((size_t)local_ep.cap * (size_t)in_size * sizeof(float));
+        local_ep.tgt = malloc((size_t)local_ep.cap * (size_t)out_dim * sizeof(float));
+        if (!local_ep.enc || !local_ep.tgt) {
+            free(local_ep.enc);
+            free(local_ep.tgt);
+            bgc_i_collect_reuse_leave(e, saved_reuse);
+            PROF_LEAVE(0);
+            return -1;
+        }
+    }
+
+    long ret = 0;
+    while (1) {
+        int ep = __atomic_fetch_add(shared_next_ep, 1, __ATOMIC_RELAXED);
+        if (ep >= total_episodes) break;
+        bgc_rng rng;
+        if (!shared_out_n) {
+            bgc_rng_seed(&rng, seed + (unsigned long long)ep);
+            long r0 = k.n;
+            int rc = kind == BGC_KIND_CUBEFUL ? episode_cubeful(e, o, &rng, &k)
+                   : kind == BGC_KIND_PROB5   ? episode_prob5(e, o, &rng, &k)
+                                              : episode_cubeless(e, o, &rng, &k);
+            if (rc < 0) { ret = rc; break; }
+            n_done++;
+            if (rc == EP_DISCARDED) {
+                k.n = r0;
+                nd++;
+            } else {
+                local_written = k.n;
+            }
+        } else {
+            int rc;
+            while (1) {
+                bgc_rng_seed(&rng, seed + (unsigned long long)ep);
+                sink ek = {local_ep.enc, local_ep.tgt, local_ep.cap, 0, in_size, out_dim, en};
+                rc = kind == BGC_KIND_CUBEFUL ? episode_cubeful(e, o, &rng, &ek)
+                   : kind == BGC_KIND_PROB5   ? episode_prob5(e, o, &rng, &ek)
+                                              : episode_cubeless(e, o, &rng, &ek);
+                if (rc == EP_FULL) {
+                    if (ep_buf_grow(&local_ep, in_size, out_dim) != 0) { rc = -1; break; }
+                    continue;
+                }
+                local_ep.n = ek.n;
+                break;
+            }
+            if (rc < 0) { ret = rc; break; }
+            n_done++;
+            local_ep.status = (rc == EP_KEPT) ? 1 : 2;
+            int frc = flush_buf_direct(&local_ep, &k, shared_out_n, &local_written, &nd);
+            if (frc < 0) { ret = frc; break; }
+        }
+    }
+
+    free(local_ep.enc);
+    free(local_ep.tgt);
+    bgc_i_collect_reuse_leave(e, saved_reuse);
+    if (n_episodes_done) *n_episodes_done = n_done;
+    if (n_discarded) *n_discarded = nd;
+    if (ret < 0) {
+        PROF_LEAVE(0);
+        return ret;
+    }
+    PROF_LEAVE(local_written);
+    return local_written;
 }

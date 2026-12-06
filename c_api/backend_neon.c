@@ -33,6 +33,21 @@ extern int puretd_neon_backend_reload(
     const float *const *biases,
     uint64_t version_id);
 
+extern int puretd_neon_backend_reload_version(
+    struct bgc_backend *b,
+    uint64_t version_id);
+
+extern int puretd_neon_backend_prewarm(
+    int num_hidden,
+    int input_size,
+    int activation,
+    int output_mode,
+    const int *layer_in,
+    const int *layer_out,
+    const float *const *weights,
+    const float *const *biases,
+    uint64_t version_id);
+
 extern void puretd_neon_backend_destroy(struct bgc_backend *b);
 
 extern void puretd_neon_backend_forward(
@@ -41,6 +56,18 @@ extern void puretd_neon_backend_forward(
     int ldx,
     int n,
     float *out);
+
+extern int puretd_neon_backend_forward_cubeful2(
+    struct bgc_backend *b,
+    const float *x_base,
+    int ldx,
+    int n,
+    int persp0,
+    int ica0,
+    int persp1,
+    int ica1,
+    float *out0,
+    float *out1);
 
 extern const char *puretd_neon_backend_describe(const struct bgc_backend *b);
 
@@ -77,6 +104,25 @@ int bgc_backend_reload(bgc_backend **bp, const NNModel *m, uint64_t version_id) 
         version_id);
 }
 
+int bgc_backend_reload_version(bgc_backend *b, uint64_t version_id) {
+    if (!b || version_id == 0) return -1;
+    return puretd_neon_backend_reload_version(b, version_id);
+}
+
+int bgc_backend_prewarm(const NNModel *m, uint64_t version_id) {
+    if (!m || version_id == 0) return -1;
+    return puretd_neon_backend_prewarm(
+        m->num_hidden,
+        m->input_size,
+        m->activation,
+        m->output_mode,
+        m->layer_in,
+        m->layer_out,
+        (const float *const *)m->weight,
+        (const float *const *)m->bias,
+        version_id);
+}
+
 void bgc_backend_destroy(bgc_backend *b) {
     puretd_neon_backend_destroy(b);
 }
@@ -84,6 +130,13 @@ void bgc_backend_destroy(bgc_backend *b) {
 void bgc_backend_forward(bgc_backend *b, const float *x, int ldx, int n,
                          float *out) {
     puretd_neon_backend_forward(b, x, ldx, n, out);
+}
+
+int bgc_backend_forward_cubeful2(bgc_backend *b, const float *x_base, int ldx, int n,
+                                 int persp0, int ica0, int persp1, int ica1,
+                                 float *out0, float *out1) {
+    return puretd_neon_backend_forward_cubeful2(
+        b, x_base, ldx, n, persp0, ica0, persp1, ica1, out0, out1);
 }
 
 void bgc_backend_forward_delta(bgc_backend *b, const float *parent,

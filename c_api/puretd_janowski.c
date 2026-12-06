@@ -110,14 +110,51 @@ double bgc_jan_equity(const double p[5], int persp, double x, int jacoby) {
     return (1.0 - x) * dead + x * live;
 }
 
+/* Fused (nd, theirs) evaluation: computes W, L, denom, tp, cp once in exact
+ * left-to-right Python operation order (0-ULP bit-identical to two calls to
+ * bgc_jan_equity). */
+static void jan_equity_pair(const double p[5], int persp, double x, int jacoby,
+                            double *out_nd, double *out_theirs) {
+    const double p0 = p[0];
+    const double win = p0 > JAN_EPS ? p0 : JAN_EPS;
+    const double lose = 1.0 - p0 > JAN_EPS ? 1.0 - p0 : JAN_EPS;
+    const double W = 1.0 + (p[1] + p[2]) / win;
+    const double L = 1.0 + (p[3] + p[4]) / lose;
+    const double dead_theirs = bgc_jan_cubeless_equity(p);
+    const double dead_nd = jacoby && persp == PERSP_CENTERED ? 2.0 * p0 - 1.0 : dead_theirs;
+    if (p0 <= JAN_EPS || p0 >= 1.0 - JAN_EPS) {
+        *out_nd = dead_nd;
+        *out_theirs = dead_theirs;
+        return;
+    }
+    const double denom = W + L + 0.5;
+    const double tp = (L - 0.5) / denom;
+    const double cp = (L + 1.0) / denom;
+    double live_nd;
+    if (persp == PERSP_CENTERED) {
+        const double kx[4] = {0.0, tp, cp, 1.0};
+        const double ky[4] = {jacoby ? -1.0 : -L, -1.0, 1.0, jacoby ? 1.0 : W};
+        live_nd = pwl(p0, kx, ky, 4);
+    } else {
+        const double kx[3] = {0.0, cp, 1.0}, ky[3] = {-L, 1.0, W};
+        live_nd = pwl(p0, kx, ky, 3);
+    }
+    const double kxt[3] = {0.0, tp, 1.0}, kyt[3] = {-L, -1.0, W};
+    const double live_theirs = pwl(p0, kxt, kyt, 3);
+    *out_nd = (1.0 - x) * dead_nd + x * live_nd;
+    *out_theirs = (1.0 - x) * dead_theirs + x * live_theirs;
+}
+
 double bgc_jan_fold(double nd, double dt) {
     return (dt >= nd && 1.0 >= nd) ? (dt < 1.0 ? dt : 1.0) : nd;
 }
 
 double bgc_jan_equity_folded(const double p[5], int persp, double x, int jacoby) {
-    const double nd = bgc_jan_equity(p, persp, x, jacoby);
-    if (persp != PERSP_CENTERED && persp != PERSP_MINE) return nd;
-    return bgc_jan_fold(nd, 2.0 * bgc_jan_equity(p, PERSP_THEIRS, x, jacoby));
+    if (persp != PERSP_CENTERED && persp != PERSP_MINE)
+        return bgc_jan_equity(p, persp, x, jacoby);
+    double nd, theirs;
+    jan_equity_pair(p, persp, x, jacoby, &nd, &theirs);
+    return bgc_jan_fold(nd, 2.0 * theirs);
 }
 
 /* TDAgent._money_cube_decision */
@@ -263,25 +300,66 @@ static void view_state(const BoardState *s, bo_view *v) {
     if (sum6(v->me) > BO_N || sum6(v->opp) > BO_N) v->cls = 0;
 }
 
-/* janowski_agent._feature_counts of one point's thermometer. */
+/* Fast thermometer recovery without libm rint(): exact for all integer counts
+ * 0..15 produced by encode_state. */
 static inline int therm_count(const float *f) {
-    return (int)rint((double)f[0] + (double)f[1] + (double)f[2] + 2.0 * (double)f[3]);
+    if (f[0] == 0.0f) return 0;
+    return (int)(f[0] + f[1] + f[2] + 2.0f * f[3] + 0.5f);
 }
 
 /* The same from a perspective196 row (_bearoff_class_features): the me
-   block [0, 98), the opponent's [98, 196) in the same frame. */
+   block [0, 98), the opponent's [98, 196) in the same frame. Fast early-out
+   via direct float zero checks on bar and outer-board anchor features. */
 static void view_row(const float *f, bo_view *v) {
-    v->cls = rint((double)f[96] * 2.0) == 0.0 && rint((double)f[194] * 2.0) == 0.0;
-    for (int k = 6; k < 24 && v->cls; k++) if (therm_count(f + 4 * k)) v->cls = 0;
-    for (int k = 0; k < 18 && v->cls; k++) if (therm_count(f + 98 + 4 * k)) v->cls = 0;
-    if (!v->cls) return;
+    if (f[96] != 0.0f || f[194] != 0.0f) { v->cls = 0; return; }
+    for (int k = 6; k < 24; k++) if (f[4 * k] != 0.0f) { v->cls = 0; return; }
+    for (int k = 0; k < 18; k++) if (f[98 + 4 * k] != 0.0f) { v->cls = 0; return; }
+    v->cls = 1;
     for (int i = 0; i < 6; i++) {
         v->me[i] = therm_count(f + 4 * i);
         v->opp[i] = therm_count(f + 98 + 4 * (23 - i));
     }
-    v->off_me = (int)rint((double)f[97] * 15.0);
-    v->off_opp = (int)rint((double)f[195] * 15.0);
+    v->off_me = (int)(f[97] * 15.0f + 0.5f);
+    v->off_opp = (int)(f[195] * 15.0f + 0.5f);
     if (sum6(v->me) > BO_N || sum6(v->opp) > BO_N) v->cls = 0;
+}
+
+/* Integer BoardState equivalent of prob5_impossible_mask (avoids float
+ * encoding/recovery whenever the integer BoardState is directly available). */
+static int prob5_impossible_state(const BoardState *st, unsigned char mask[4]) {
+    const int is_white = (st->turn == WHITE);
+    int ac[2] = {0, 0}, back[2] = {0, 0}, cross[2] = {0, 0}, gcross[2] = {1, 1};
+    for (int idx = 0; idx < 24; idx++) {
+        const int v = st->points[idx];
+        if (v == 0) continue;
+        int s, c, i;
+        if (is_white) {
+            if (v > 0) { s = 0; c = v;  i = idx; }
+            else       { s = 1; c = -v; i = 23 - idx; }
+        } else {
+            if (v < 0) { s = 0; c = -v; i = 23 - idx; }
+            else       { s = 1; c = v;  i = idx; }
+        }
+        if (i > back[s]) back[s] = i;
+        ac[s] += c;
+        cross[s] += (1 + i / 6) * c;
+        gcross[s] += (i / 6) * c;
+    }
+    const int bar_s[2] = { st->bar[st->turn], st->bar[1 - st->turn] };
+    for (int s = 0; s < 2; s++) {
+        if (bar_s[s] > 0) {
+            back[s] = 24;
+            ac[s] += bar_s[s];
+            cross[s] += 5 * bar_s[s];
+            gcross[s] += 4 * bar_s[s];
+        }
+    }
+    const int race = back[0] + back[1] < 24;
+    mask[0] = (unsigned char)(ac[1] < 15 || (race && cross[0] > 8 * gcross[1]));
+    mask[1] = (unsigned char)(ac[1] < 15 || (race && back[1] < 18));
+    mask[2] = (unsigned char)(ac[0] < 15 || (race && cross[1] > 8 * gcross[0] - 4));
+    mask[3] = (unsigned char)(ac[0] < 15 || (race && back[0] < 18));
+    return (int)(mask[0] | mask[1] | mask[2] | mask[3]);
 }
 
 static inline int os_row(const bgc_bearoff *t, const int c[6]) {
@@ -580,6 +658,9 @@ struct bgc_jan {
     const bgc_bearoff *bo;          /* NULL: bearoff_exact off */
     leaf *lf;                       /* per batch row */
     int cap_lf;
+    int *nn_map;                    /* compacted NN row -> original row/candidate index */
+    int cap_nn;
+    int *slot_cand;                 /* 1-ply batch slot -> candidate index, MAX_PLAYS */
     leaf *c0;                       /* 0-ply leaves of the candidates, MAX_PLAYS */
     unsigned char *ex0;             /* candidate is exact (terminal, table tier) */
     double *sc, *ss;                /* 1-ply (score, sec) per candidate */
@@ -597,14 +678,19 @@ struct bgc_jan *bgc_i_jan_new(void) {
     j->ex0 = malloc(MAX_PLAYS);
     j->sc = malloc(MAX_PLAYS * sizeof(double));
     j->ss = malloc(MAX_PLAYS * sizeof(double));
+    j->slot_cand = malloc(MAX_PLAYS * sizeof(int));
     for (int i = 0; i < HC_SLOTS; i++) j->hc[i].a = -1;
-    if (!j->c0 || !j->ex0 || !j->sc || !j->ss) { bgc_i_jan_free(j); return NULL; }
+    if (!j->c0 || !j->ex0 || !j->sc || !j->ss || !j->slot_cand) {
+        bgc_i_jan_free(j);
+        return NULL;
+    }
     return j;
 }
 
 void bgc_i_jan_free(struct bgc_jan *j) {
     if (!j) return;
-    free(j->lf); free(j->c0); free(j->ex0); free(j->sc); free(j->ss);
+    free(j->lf); free(j->nn_map); free(j->slot_cand);
+    free(j->c0); free(j->ex0); free(j->sc); free(j->ss);
     free(j->tsplays); free(j->rmemo);
     free(j);
 }
@@ -672,46 +758,53 @@ static void row_probs(const struct bgc_jan *j, const float *x, const float *y, d
     for (int k = 0; k < 5; k++) p[k] = (double)c[k];
 }
 
-/* _succ_values for one non-terminal row (fold on, exact_fold on): the
-   table tiers, else exact probabilities in a gammonish bearoff, else the
-   net's, through the folded conversion. Returns 1 for a table-tier row
-   (exact: unexpanded at 1-ply). */
-static int row_leaf(struct bgc_jan *j, const branches *br, const float *x, const float *y,
-                    leaf *L) {
-    int exact = 0;
-    if (j->bo) {
-        bo_view v;
-        view_row(x, &v);
-        if (v.cls) {
-            const bgc_bearoff *t = j->bo;
-            int a, b;
-            const int tier = exact_tier(t, &v, &a, &b);
-            if (tier == TIER_TS) {
-                for (int k = 0; k < br->n; k++) L->v[k] = ts_V(t, a, b, br->persp[k]);
-                L->p[0] = ldf(t->P, (size_t)a * t->n_ts + b);
-                exact = 1;
-            } else if (tier == TIER_HAZ) {
-                double dp[3], ep[5];
-                haz_dp(j, a, b, dp);
-                for (int k = 0; k < br->n; k++) L->v[k] = haz_equity(dp, br->persp[k], 1);
-                exact_probs5(t, &v, ep);
-                L->p[0] = ep[0];
-                exact = 1;
-            } else {
-                exact_probs5(t, &v, L->p);
-            }
-            if (exact) L->p[1] = L->p[2] = L->p[3] = L->p[4] = 0.0;
-            else for (int k = 0; k < br->n; k++)
-                L->v[k] = bgc_jan_equity_folded(L->p, br->persp[k], j->x, br->jac[k]);
-            L->sec = bgc_jan_cubeless_equity(L->p);
-            return exact;
-        }
+static void row_probs_state(const struct bgc_jan *j, const BoardState *s,
+                            const float *y, double p[5]) {
+    float q[5], c[5];
+    memcpy(q, y, sizeof q);
+    if (j->board_sanity) {
+        unsigned char m[4];
+        if (prob5_impossible_state(s, m))
+            for (int k = 0; k < 4; k++) if (m[k]) q[1 + k] = 0.0f;
     }
-    row_probs(j, x, y, L->p);
+    bgc_i_prob5_clamp(q, c);
+    for (int k = 0; k < 5; k++) p[k] = (double)c[k];
+}
+
+/* Fill leaf L for a bearoff-class view v (no NN forward needed). Returns 1
+   for an exact table tier (unexpanded at 1-ply), 0 for gammonish bearoff. */
+static int bearoff_view_leaf(struct bgc_jan *j, const branches *br, const bo_view *v, leaf *L) {
+    const bgc_bearoff *t = j->bo;
+    int a, b, exact = 0;
+    const int tier = exact_tier(t, v, &a, &b);
+    if (tier == TIER_TS) {
+        for (int k = 0; k < br->n; k++) L->v[k] = ts_V(t, a, b, br->persp[k]);
+        L->p[0] = ldf(t->P, (size_t)a * t->n_ts + b);
+        exact = 1;
+    } else if (tier == TIER_HAZ) {
+        double dp[3], ep[5];
+        haz_dp(j, a, b, dp);
+        for (int k = 0; k < br->n; k++) L->v[k] = haz_equity(dp, br->persp[k], 1);
+        exact_probs5(t, v, ep);
+        L->p[0] = ep[0];
+        exact = 1;
+    } else {
+        exact_probs5(t, v, L->p);
+    }
+    if (exact) {
+        L->p[1] = L->p[2] = L->p[3] = L->p[4] = 0.0;
+    } else {
+        for (int k = 0; k < br->n; k++)
+            L->v[k] = bgc_jan_equity_folded(L->p, br->persp[k], j->x, br->jac[k]);
+    }
+    L->sec = bgc_jan_cubeless_equity(L->p);
+    return exact;
+}
+
+static void nn_leaf_from_probs(const struct bgc_jan *j, const branches *br, leaf *L) {
     for (int k = 0; k < br->n; k++)
         L->v[k] = bgc_jan_equity_folded(L->p, br->persp[k], j->x, br->jac[k]);
     L->sec = bgc_jan_cubeless_equity(L->p);
-    return 0;
 }
 
 static int ensure_lf(struct bgc_jan *j, int n) {
@@ -725,6 +818,65 @@ static int ensure_lf(struct bgc_jan *j, int n) {
     return 0;
 }
 
+static int ensure_nn_map(struct bgc_jan *j, int n) {
+    if (n <= j->cap_nn) return 0;
+    int cap = j->cap_nn ? j->cap_nn : 4096;
+    while (cap < n) cap *= 2;
+    int *m = realloc(j->nn_map, (size_t)cap * sizeof(int));
+    if (!m) return -1;
+    j->nn_map = m;
+    j->cap_nn = cap;
+    return 0;
+}
+
+/* Evaluate rows [0, nrow) into j->lf[0..nrow), skipping NN forward on all
+   bearoff-class rows when j->bo is attached. succ_parent (nullable) enables
+   forward_succ for single-position expansions. */
+static int eval_jan_rows(bgc_engine *e, struct bgc_jan *j, const branches *br,
+                         int nrow, const BoardState *succ_parent) {
+    if (ensure_lf(j, nrow)) return -1;
+    if (nrow <= 0) return 0;
+    bgc_batch bt;
+    bgc_i_batch(e, &bt);
+    if (!j->bo) {
+        if (succ_parent) bgc_i_forward_succ(e, 0, nrow, succ_parent, 0, 0);
+        else bgc_i_forward(e, 0, nrow);
+        bgc_i_batch(e, &bt);
+        for (int r = 0; r < nrow; r++) {
+            row_probs(j, bt.x + (size_t)r * bt.ldx, bt.y + (size_t)r * bt.out_dim, j->lf[r].p);
+            nn_leaf_from_probs(j, br, &j->lf[r]);
+        }
+        return 0;
+    }
+    if (ensure_nn_map(j, nrow)) return -1;
+    int nn_n = 0;
+    for (int r = 0; r < nrow; r++) {
+        const float *xr = bt.x + (size_t)r * bt.ldx;
+        bo_view v;
+        view_row(xr, &v);
+        if (v.cls) {
+            bearoff_view_leaf(j, br, &v, &j->lf[r]);
+        } else {
+            j->nn_map[nn_n] = r;
+            if (nn_n != r) {
+                memcpy(bt.x + (size_t)nn_n * bt.ldx, xr, BGC_NB * sizeof(float));
+            }
+            nn_n++;
+        }
+    }
+    if (nn_n > 0) {
+        if (succ_parent) bgc_i_forward_succ(e, 0, nn_n, succ_parent, 0, 0);
+        else bgc_i_forward(e, 0, nn_n);
+        bgc_i_batch(e, &bt);
+        for (int k = 0; k < nn_n; k++) {
+            leaf *L = &j->lf[j->nn_map[k]];
+            row_probs(j, bt.x + (size_t)k * bt.ldx, bt.y + (size_t)k * bt.out_dim, L->p);
+            nn_leaf_from_probs(j, br, L);
+        }
+    }
+    return 0;
+}
+
 /* _pick's order: (value, sec) compared in float32, lexicographic; the
    first of equals. Returns 1 when (v, s) beats the best so far. */
 static inline int pick_better(double v, double s, int have, float *bv, float *bs) {
@@ -735,25 +887,11 @@ static inline int pick_better(double v, double s, int have, float *bv, float *bs
     return 1;
 }
 
-/* _oneply(S, branch cubes) with S non-terminal: v[b] (roller's view, per
-   unit cube) and the roller's cubeless equity of branch 0's averaged
-   probabilities. 0, -1 on allocation failure. */
-static int jan_oneply(bgc_engine *e, const BoardState *S, const bgc_cube *cube, int nb,
-                      double v[2], double *sec) {
-    struct bgc_jan *j = bgc_i_jan(e);
-    const int roller = S->turn, leaf_player = 1 - roller;
-    const bgc_cube taken = after_take(cube, roller);
-    branches br;
-    br.n = nb;
-    branch_set(&br, 0, cube, leaf_player);
-    if (nb > 1) branch_set(&br, 1, &taken, leaf_player);
-    int nrow = 0, nrep = 0;
-    if (bgc_i_expand21(e, S, 0, -1, &nrow, &nrep) || ensure_lf(j, nrow)) return -1;
-    bgc_i_forward_succ(e, 0, nrow, S, 0, 0);
-    bgc_batch bt;
-    bgc_i_batch(e, &bt);
-    for (int r = 0; r < nrow; r++)
-        row_leaf(j, &br, bt.x + (size_t)r * bt.ldx, bt.y + (size_t)r * bt.out_dim, &j->lf[r]);
+/* Reduce one expanded slot over all 21 dice outcomes. */
+static void reduce_jan_slot(const struct bgc_jan *j, const bgc_batch *bt, int slot,
+                            const branches *br, double v[2], double *sec) {
+    const int *doff = bt->cdoff + (size_t)slot * 22;
+    const int nb = br->n;
     double acc[2] = {0.0, 0.0}, pacc[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
     int k = 0;
     for (int d1 = 1; d1 <= 6; d1++) {
@@ -763,12 +901,12 @@ static int jan_oneply(bgc_engine *e, const BoardState *S, const bgc_cube *cube, 
                 leaf best = {{0.0, 0.0}, 0.0, {0.0}}, t;
                 float bv = 0.0f, bs = 0.0f;
                 int have = 0;
-                for (int r = bt.cdoff[k]; r < bt.cdoff[k + 1]; r++) {
+                for (int r = doff[k]; r < doff[k + 1]; r++) {
                     const leaf *L;
-                    if (bt.rep_row[r] >= 0) {
-                        L = &j->lf[bt.rep_row[r]];
+                    if (bt->rep_row[r] >= 0) {
+                        L = &j->lf[bt->rep_row[r]];
                     } else {
-                        leaf_terminal(&br, bt.rep_gr[r], &t);
+                        leaf_terminal(br, bt->rep_gr[r], &t);
                         L = &t;
                     }
                     if (pick_better(L->v[b], L->sec, have, &bv, &bs)) { best = *L; have = 1; }
@@ -788,6 +926,26 @@ static int jan_oneply(bgc_engine *e, const BoardState *S, const bgc_cube *cube, 
     rp[3] = p[1];
     rp[4] = p[2];
     *sec = bgc_jan_cubeless_equity(rp);
+}
+
+/* _oneply(S, branch cubes) with S non-terminal: v[b] (roller's view, per
+   unit cube) and the roller's cubeless equity of branch 0's averaged
+   probabilities. 0, -1 on allocation failure. */
+static int jan_oneply(bgc_engine *e, const BoardState *S, const bgc_cube *cube, int nb,
+                      double v[2], double *sec) {
+    struct bgc_jan *j = bgc_i_jan(e);
+    const int roller = S->turn, leaf_player = 1 - roller;
+    const bgc_cube taken = after_take(cube, roller);
+    branches br;
+    br.n = nb;
+    branch_set(&br, 0, cube, leaf_player);
+    if (nb > 1) branch_set(&br, 1, &taken, leaf_player);
+    int nrow = 0, nrep = 0;
+    if (bgc_i_expand21(e, S, 0, -1, &nrow, &nrep)) return -1;
+    if (eval_jan_rows(e, j, &br, nrow, S)) return -1;
+    bgc_batch bt;
+    bgc_i_batch(e, &bt);
+    reduce_jan_slot(j, &bt, 0, &br, v, sec);
     return 0;
 }
 
@@ -813,41 +971,102 @@ double bgc_i_jan_value1(bgc_engine *e, const BoardState *s, const bgc_cube *cube
     return v;
 }
 
+/* Flush nslot batched 1-ply candidates in bgc_i_jan_choose. */
+static int flush_jan_slots(bgc_engine *e, struct bgc_jan *j, int nslot, int nrow,
+                           const branches *br, const BoardState *single_parent) {
+    if (nslot == 0) return 0;
+    if (eval_jan_rows(e, j, br, nrow, nslot == 1 ? single_parent : NULL)) return -1;
+    bgc_batch bt;
+    bgc_i_batch(e, &bt);
+    for (int sl = 0; sl < nslot; sl++) {
+        double v[2], sec;
+        reduce_jan_slot(j, &bt, sl, br, v, &sec);
+        const int cand = j->slot_cand[sl];
+        j->sc[cand] = br->n == 2 ? bgc_jan_fold(v[0], 2.0 * v[1]) : v[0];
+        j->ss[cand] = sec;
+    }
+    return 0;
+}
+
 /* choose_checker_action_cubeful over the n candidates in the batch's
-   plays: 0-ply screen (opponent's view, folded), then at 1-ply every
-   candidate (n > 1), exact ones keeping their 0-ply (value, sec). cscore
-   = mover view = -value. Returns the pick, -2 on error. */
+   plays: 0-ply screen (opponent's view, folded; skips NN forward on terminal
+   and bearoff-class candidates and uses integer BoardState directly), then
+   at 1-ply batches non-exact candidates up to BGC_CHUNK. cscore = mover view
+   = -value. Returns the pick, -2 on error. */
 int bgc_i_jan_choose(bgc_engine *e, const BoardState *s, int n, const bgc_cube *cube,
                      int plies) {
     if (!cube) return -2;
     struct bgc_jan *j = bgc_i_jan(e);
+    if (ensure_nn_map(j, n)) return -2;
     bgc_batch bt;
     bgc_i_batch(e, &bt);
     branches br;
     br.n = 1;
     branch_set(&br, 0, cube, 1 - s->turn);
-    for (int i = 0; i < n; i++) bgc_i_encode_base(e, i, &bt.plays[i].resulting_state);
-    bgc_i_forward_succ(e, 0, n, s, 0, 0);
-    bgc_i_batch(e, &bt);
+
+    int nn_n = 0;
     for (int i = 0; i < n; i++) {
         const BoardState *rs = &bt.plays[i].resulting_state;
         if (board_is_game_over(rs)) {
             leaf_terminal(&br, bgc_i_game_result(rs), &j->c0[i]);
             j->ex0[i] = 1;
-        } else {
-            j->ex0[i] = (unsigned char)row_leaf(j, &br, bt.x + (size_t)i * bt.ldx,
-                                                bt.y + (size_t)i * bt.out_dim, &j->c0[i]);
+            continue;
         }
+        if (j->bo) {
+            bo_view v;
+            view_state(rs, &v);
+            if (v.cls) {
+                j->ex0[i] = (unsigned char)bearoff_view_leaf(j, &br, &v, &j->c0[i]);
+                continue;
+            }
+        }
+        j->ex0[i] = 0;
+        j->nn_map[nn_n] = i;
+        bgc_i_encode_base(e, nn_n, rs);
+        nn_n++;
+    }
+    if (nn_n > 0) {
+        bgc_i_forward_succ(e, 0, nn_n, s, 0, 0);
+        bgc_i_batch(e, &bt);
+        for (int k = 0; k < nn_n; k++) {
+            const int ci = j->nn_map[k];
+            const BoardState *rs = &bt.plays[ci].resulting_state;
+            row_probs_state(j, rs, bt.y + (size_t)k * bt.out_dim, j->c0[ci].p);
+            nn_leaf_from_probs(j, &br, &j->c0[ci]);
+        }
+    }
+    for (int i = 0; i < n; i++) {
         j->sc[i] = j->c0[i].v[0];
         j->ss[i] = j->c0[i].sec;
     }
+
     if (plies == 1 && n > 1) {
+        const int roller = 1 - s->turn;
+        const int nb = can_offer(cube->owner, roller) ? 2 : 1;
+        const bgc_cube taken = after_take(cube, roller);
+        branches br1;
+        br1.n = nb;
+        branch_set(&br1, 0, cube, s->turn);
+        if (nb > 1) branch_set(&br1, 1, &taken, s->turn);
+
+        int nslot = 0, nrow = 0, nrep = 0;
+        BoardState single_parent;
         for (int i = 0; i < n; i++) {
             if (j->ex0[i]) continue;
             const BoardState S = bt.plays[i].resulting_state;
-            if (jan_value_oneply(e, &S, cube, &j->sc[i], &j->ss[i])) return -2;
+            if (nslot == 0) single_parent = S;
+            j->slot_cand[nslot] = i;
+            if (bgc_i_expand21(e, &S, nslot, -1, &nrow, &nrep)) return -2;
+            nslot++;
+            if (nrow >= BGC_CHUNK) {
+                if (flush_jan_slots(e, j, nslot, nrow, &br1, &single_parent)) return -2;
+                nslot = nrow = nrep = 0;
+            }
         }
+        if (flush_jan_slots(e, j, nslot, nrow, &br1, &single_parent)) return -2;
+        bgc_i_batch(e, &bt);
     }
+
     int best = 0;
     float bv = 0.0f, bs = 0.0f;
     for (int i = 0; i < n; i++) {
@@ -857,13 +1076,13 @@ int bgc_i_jan_choose(bgc_engine *e, const BoardState *s, int n, const bgc_cube *
     return best;
 }
 
-/* The root's net probabilities (plain forward of row 0). */
+/* The root's net probabilities (plain forward of row 0, integer sanity check). */
 static void root_probs(bgc_engine *e, const BoardState *s, double p[5]) {
     bgc_i_encode_base(e, 0, s);
     bgc_i_forward(e, 0, 1);
     bgc_batch bt;
     bgc_i_batch(e, &bt);
-    row_probs(bgc_i_jan(e), bt.x, bt.y, p);
+    row_probs_state(bgc_i_jan(e), s, bt.y, p);
 }
 
 /* _cube_values at plies (0: _static_cube): (nd, dt) of s->turn. 0, -1
@@ -903,8 +1122,14 @@ static int jan_cube_values(bgc_engine *e, const BoardState *s, const bgc_cube *c
         return 0;
     }
     if (!have_p) root_probs(e, s, p);
-    *nd = bgc_jan_equity(p, persp, j->x, cube->jacoby);
-    *dt = 2.0 * bgc_jan_equity(p, PERSP_THEIRS, j->x, cube->jacoby);
+    if (persp == PERSP_CENTERED || persp == PERSP_MINE) {
+        double theirs;
+        jan_equity_pair(p, persp, j->x, cube->jacoby, nd, &theirs);
+        *dt = 2.0 * theirs;
+    } else {
+        *nd = bgc_jan_equity(p, persp, j->x, cube->jacoby);
+        *dt = 2.0 * (*nd);
+    }
     return 0;
 }
 
@@ -923,7 +1148,7 @@ int bgc_i_jan_value_prob5(bgc_engine *e, const BoardState *s, float probs[5], fl
     memcpy(q, bt.y, sizeof q);
     if (bgc_i_jan(e)->board_sanity) {
         unsigned char m[4];
-        if (prob5_impossible_mask(bt.x, 1, m))
+        if (prob5_impossible_state(s, m))
             for (int k = 0; k < 4; k++) if (m[k]) q[1 + k] = 0.0f;
     }
     const float v = bgc_i_prob5_clamp(q, c);

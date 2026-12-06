@@ -61,11 +61,27 @@ bgc_backend *bgc_backend_create_versioned(const NNModel *m, uint64_t version_id)
  * success; on failure returns -1 and leaves `*bp` intact. */
 int bgc_backend_reload(bgc_backend **bp, const NNModel *m, uint64_t version_id);
 
+/* Optional O(1) versioned weight reload / prewarm hooks (weak defaults in
+ * puretd.c return -1 / 1; implemented by backends with a shared weight cache:
+ * neon, cblas). */
+int bgc_backend_reload_version(bgc_backend *b, uint64_t version_id);
+int bgc_backend_prewarm(const NNModel *m, uint64_t version_id);
+
 void bgc_backend_destroy(bgc_backend *b);
 
 /* out[n * out_dim] = net(x), x row-major with row stride ldx. */
 void bgc_backend_forward(bgc_backend *b, const float *x, int ldx, int n,
                          float *out);
+
+/* Optional 2-context cubeful forward hook (weak default in puretd.c returns 0;
+ * implemented by neon and cblas). Evaluates `n` cubeful boards whose 196 base
+ * features live in `x_base` (row stride `ldx >= 196`) under two cube contexts
+ * `(persp0, ica0)` and `(persp1, ica1)`, sharing layer-0 base (0..196) work
+ * across both contexts and writing scalar outputs to `out0[0..n)` and
+ * `out1[0..n)`. Returns 1 if handled natively, 0 to fall back. */
+int bgc_backend_forward_cubeful2(bgc_backend *b, const float *x_base, int ldx, int n,
+                                 int persp0, int ica0, int persp1, int ica1,
+                                 float *out0, float *out1);
 
 /* forward of rows that are successors of one position: each differs from
  * `parent` (that position, turn switched, the same cube columns; row

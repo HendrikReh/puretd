@@ -86,8 +86,8 @@ def _sample_positions():
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_abi_version_and_row_exact(backend):
     lib = P.load_lib(backend)
-    assert P.ABI_VERSION == 5
-    assert lib.bgc_abi_version() == 5
+    assert P.ABI_VERSION == 6
+    assert lib.bgc_abi_version() == 6
 
     # Check bgc_backend_row_exact via the libbgt_<backend>.so test shim / symbol.
     bgt_path = os.path.join(P.lib_dir(), f"libbgt_{backend}.so")

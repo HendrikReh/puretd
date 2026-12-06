@@ -9,6 +9,9 @@
 #include <stdint.h>
 #include <assert.h>
 #include <string.h>  /* memcpy, memset */
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 
 /* ── Board state ───────────────────────────────────────────────── */
 
@@ -43,11 +46,57 @@ void board_switch_turn(BoardState *s) {
 
 /* ── Encoding ──────────────────────────────────────────────────── */
 
+/* Thermometer LUT for checker counts 0..15: 0-ULP identical to the scalar
+ * formula {1, n>=2, n>=3, (n-3)*0.5f}. Aligned for single-instruction NEON
+ * load/store without a preceding memset. */
+static const float THERM[16][4] __attribute__((aligned(16))) = {
+    {0.0f, 0.0f, 0.0f, 0.0f},
+    {1.0f, 0.0f, 0.0f, 0.0f},
+    {1.0f, 1.0f, 0.0f, 0.0f},
+    {1.0f, 1.0f, 1.0f, 0.0f},
+    {1.0f, 1.0f, 1.0f, 0.5f},
+    {1.0f, 1.0f, 1.0f, 1.0f},
+    {1.0f, 1.0f, 1.0f, 1.5f},
+    {1.0f, 1.0f, 1.0f, 2.0f},
+    {1.0f, 1.0f, 1.0f, 2.5f},
+    {1.0f, 1.0f, 1.0f, 3.0f},
+    {1.0f, 1.0f, 1.0f, 3.5f},
+    {1.0f, 1.0f, 1.0f, 4.0f},
+    {1.0f, 1.0f, 1.0f, 4.5f},
+    {1.0f, 1.0f, 1.0f, 5.0f},
+    {1.0f, 1.0f, 1.0f, 5.5f},
+    {1.0f, 1.0f, 1.0f, 6.0f},
+};
+
+static const float BAR_LUT[16] = {
+    0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 2.5f, 3.0f, 3.5f,
+    4.0f, 4.5f, 5.0f, 5.5f, 6.0f, 6.5f, 7.0f, 7.5f,
+};
+
+/* Exact IEEE-754 float32 (float)k / 15.0f for k = 0..15 (0-ULP identical). */
+static const float OFF_LUT[16] = {
+    0.0f / 15.0f,  1.0f / 15.0f,  2.0f / 15.0f,  3.0f / 15.0f,
+    4.0f / 15.0f,  5.0f / 15.0f,  6.0f / 15.0f,  7.0f / 15.0f,
+    8.0f / 15.0f,  9.0f / 15.0f, 10.0f / 15.0f, 11.0f / 15.0f,
+   12.0f / 15.0f, 13.0f / 15.0f, 14.0f / 15.0f, 15.0f / 15.0f,
+};
+
+static inline void store_therm4(float *dst, int n) {
+    if (__builtin_expect((unsigned)n <= 15u, 1)) {
+#ifdef __ARM_NEON
+        vst1q_f32(dst, vld1q_f32(THERM[n]));
+#else
+        memcpy(dst, THERM[n], 4 * sizeof(float));
+#endif
+    } else {
+        dst[0] = 1.0f;
+        dst[1] = 1.0f;
+        dst[2] = 1.0f;
+        dst[3] = (float)(n - 3) * 0.5f;
+    }
+}
+
 void encode_state(const BoardState *s, float *x) {
-    int idx, v, n;
-
-    memset(x, 0, NUM_FEATURES * sizeof(float));
-
     /* Perspective encoding, from the on-roll player's view:
      *   [0..95]   MY checkers: 24 points * 4 units
      *   [96]      MY bar / 2
@@ -55,210 +104,223 @@ void encode_state(const BoardState *s, float *x) {
      *   [98..193] OPPONENT checkers: 24 points * 4 units
      *   [194]     OPPONENT bar / 2
      *   [195]     OPPONENT off / 15
-     * When BLACK is on roll, players are swapped and points mirrored
-     * (idx -> 23-idx) so "my home board" is always in the same slots.
+     * Writes every one of the 196 floats directly via THERM/BAR/OFF LUTs
+     * (no preceding memset, branchless point sign split).
      */
-
     if (s->turn == WHITE) {
-        /* WHITE on roll: normal encoding */
-        for (idx = 0; idx < 24; idx++) {
-            v = s->points[idx];
-            if (v > 0) {
-                int off = idx * 4;
-                x[off] = 1.0f;
-                if (v >= 2) x[off + 1] = 1.0f;
-                if (v >= 3) x[off + 2] = 1.0f;
-                if (v >= 4) x[off + 3] = (v - 3) * 0.5f;
-            }
-            else if (v < 0) {
-                n = -v;
-                int off = 98 + idx * 4;
-                x[off] = 1.0f;
-                if (n >= 2) x[off + 1] = 1.0f;
-                if (n >= 3) x[off + 2] = 1.0f;
-                if (n >= 4) x[off + 3] = (n - 3) * 0.5f;
-            }
+        for (int idx = 0; idx < 24; idx++) {
+            const int v = s->points[idx];
+            const int my  = v > 0 ? v : 0;
+            const int opp = v < 0 ? -v : 0;
+            store_therm4(x + idx * 4, my);
+            store_therm4(x + 98 + idx * 4, opp);
         }
-        x[96]  = s->bar[WHITE] * 0.5f;
-        x[97]  = s->off[WHITE] / 15.0f;
-        x[194] = s->bar[BLACK] * 0.5f;
-        x[195] = s->off[BLACK] / 15.0f;
+        const int bw = s->bar[WHITE], ow = s->off[WHITE];
+        const int bb = s->bar[BLACK], ob = s->off[BLACK];
+        x[96]  = (unsigned)bw <= 15u ? BAR_LUT[bw] : bw * 0.5f;
+        x[97]  = (unsigned)ow <= 15u ? OFF_LUT[ow] : ow / 15.0f;
+        x[194] = (unsigned)bb <= 15u ? BAR_LUT[bb] : bb * 0.5f;
+        x[195] = (unsigned)ob <= 15u ? OFF_LUT[ob] : ob / 15.0f;
     } else {
-        /* BLACK on roll: swap players, mirror indices */
-        for (idx = 0; idx < 24; idx++) {
-            v = s->points[idx];
-            if (v < 0) {
-                /* BLACK's checkers -> MY block, mirrored */
-                n = -v;
-                int off = (23 - idx) * 4;
-                x[off] = 1.0f;
-                if (n >= 2) x[off + 1] = 1.0f;
-                if (n >= 3) x[off + 2] = 1.0f;
-                if (n >= 4) x[off + 3] = (n - 3) * 0.5f;
-            }
-            else if (v > 0) {
-                /* WHITE's checkers -> OPPONENT block, mirrored */
-                int off = 98 + (23 - idx) * 4;
-                x[off] = 1.0f;
-                if (v >= 2) x[off + 1] = 1.0f;
-                if (v >= 3) x[off + 2] = 1.0f;
-                if (v >= 4) x[off + 3] = (v - 3) * 0.5f;
-            }
+        for (int idx = 0; idx < 24; idx++) {
+            const int v = s->points[idx];
+            const int my  = v < 0 ? -v : 0;
+            const int opp = v > 0 ? v : 0;
+            const int dst = (23 - idx) * 4;
+            store_therm4(x + dst, my);
+            store_therm4(x + 98 + dst, opp);
         }
-        x[96]  = s->bar[BLACK] * 0.5f;
-        x[97]  = s->off[BLACK] / 15.0f;
-        x[194] = s->bar[WHITE] * 0.5f;
-        x[195] = s->off[WHITE] / 15.0f;
+        const int bw = s->bar[WHITE], ow = s->off[WHITE];
+        const int bb = s->bar[BLACK], ob = s->off[BLACK];
+        x[96]  = (unsigned)bb <= 15u ? BAR_LUT[bb] : bb * 0.5f;
+        x[97]  = (unsigned)ob <= 15u ? OFF_LUT[ob] : ob / 15.0f;
+        x[194] = (unsigned)bw <= 15u ? BAR_LUT[bw] : bw * 0.5f;
+        x[195] = (unsigned)ow <= 15u ? OFF_LUT[ow] : ow / 15.0f;
     }
 }
 
 
-/* ── Internal: single-move generation ──────────────────────────── */
+/* ── Internal: 32-byte CompactBoard + 24-bit bitmasks ──────────── */
+
+/* Lossless 32-byte board representation (doubles directly as 4 x uint64_t
+ * hash key with zero repacking at DFS leaves). */
+typedef union {
+    struct {
+        int8_t  points[24];
+        uint8_t bar[2];
+        uint8_t off[2];
+        uint8_t turn;
+        uint8_t pad[3];
+    } f;
+    uint64_t k[4];
+} CompactBoard;
+
+_Static_assert(sizeof(CompactBoard) == 32, "CompactBoard must be 32 bytes");
+
+static inline void compact_from_board(const BoardState *s, CompactBoard *cb,
+                                      uint32_t *my_mask, uint32_t *opp_block,
+                                      uint32_t *opp_blot) {
+    cb->k[3] = 0;
+    const int is_white = (s->turn == WHITE);
+    uint32_t my_m = 0, blk_m = 0, blt_m = 0;
+    for (int i = 0; i < NUM_POINTS; i++) {
+        const int v = s->points[i];
+        cb->f.points[i] = (int8_t)v;
+        if (is_white) {
+            if (v > 0) my_m |= 1u << i;
+            else if (v == -1) blt_m |= 1u << i;
+            else if (v <= -2) blk_m |= 1u << i;
+        } else {
+            if (v < 0) my_m |= 1u << i;
+            else if (v == 1) blt_m |= 1u << i;
+            else if (v >= 2) blk_m |= 1u << i;
+        }
+    }
+    cb->f.bar[0] = (uint8_t)s->bar[0];
+    cb->f.bar[1] = (uint8_t)s->bar[1];
+    cb->f.off[0] = (uint8_t)s->off[0];
+    cb->f.off[1] = (uint8_t)s->off[1];
+    cb->f.turn   = (uint8_t)s->turn;
+    *my_mask   = my_m;
+    *opp_block = blk_m;
+    *opp_blot  = blt_m;
+}
+
+static inline void compact_to_board_flipped(const CompactBoard *cb, BoardState *s) {
+    for (int i = 0; i < NUM_POINTS; i++) s->points[i] = (int)cb->f.points[i];
+    s->bar[0] = (int)cb->f.bar[0];
+    s->bar[1] = (int)cb->f.bar[1];
+    s->off[0] = (int)cb->f.off[0];
+    s->off[1] = (int)cb->f.off[1];
+    s->turn   = 1 - (int)cb->f.turn;
+}
+
+/* ── Internal: single-move generation (bitmask-accelerated) ────── */
 
 typedef struct {
     Move moves[32];  /* upper bound on single moves for one die */
     int count;
 } MoveList;
 
-static void single_moves(const BoardState *s, int die, MoveList *ml) {
-    int player = s->turn;
-    int is_white = (player == WHITE);
-    int direction = is_white ? -1 : 1;
-    int src, target, v, opp_count, d, farthest;
-    int can_bear_off;
-
-    ml->count = 0;
+static inline void single_moves_compact(const CompactBoard *cb, uint32_t my_mask,
+                                        uint32_t opp_block, int die, MoveList *ml) {
+    const int player = (int)cb->f.turn;
+    const int is_white = (player == WHITE);
+    int cnt = 0;
 
     /* Must enter from bar first */
-    if (s->bar[player] > 0) {
-        target = is_white ? (24 - die) : (die - 1);
-        v = s->points[target];
-        opp_count = is_white ? (-v) : v;
-        if (opp_count < 2) {
-            ml->moves[ml->count].src = BAR_SENTINEL;
-            ml->moves[ml->count].dst = target;
-            ml->count++;
+    if (cb->f.bar[player] > 0) {
+        const int target = is_white ? (24 - die) : (die - 1);
+        if (!((opp_block >> target) & 1u)) {
+            ml->moves[0].src = BAR_SENTINEL;
+            ml->moves[0].dst = target;
+            cnt = 1;
         }
-        return;  /* on the bar, nothing else may move */
+        ml->count = cnt;
+        return;
     }
 
     /* Bear-off allowed only with every checker in the home board */
-    can_bear_off = 1;
-    if (is_white) {
-        for (int i = 6; i < 24; i++) {
-            if (s->points[i] > 0) { can_bear_off = 0; break; }
-        }
-    } else {
-        for (int i = 0; i < 18; i++) {
-            if (s->points[i] < 0) { can_bear_off = 0; break; }
-        }
-    }
+    const int can_bear_off = is_white
+        ? ((my_mask & 0xFFFFC0u) == 0u)
+        : ((my_mask & 0x03FFFFu) == 0u);
 
     /* Farthest checker from off (over-bear is allowed only from it) */
-    farthest = -1;
-    if (can_bear_off) {
-        if (is_white) {
-            for (int i = 5; i >= 0; i--) {
-                if (s->points[i] > 0) { farthest = i; break; }
+    int farthest = -1;
+    if (can_bear_off && my_mask != 0u) {
+        farthest = is_white ? (31 - __builtin_clz(my_mask)) : __builtin_ctz(my_mask);
+    }
+
+    /* Iterate set bits of my_mask in strictly ascending src order (0..23),
+     * preserving exact first-discovery order of get_legal_plays. */
+    uint32_t m = my_mask;
+    if (is_white) {
+        while (m) {
+            const int src = __builtin_ctz(m);
+            m &= m - 1u;
+            const int target = src - die;
+            if (target >= 0) {
+                if (!((opp_block >> target) & 1u)) {
+                    ml->moves[cnt].src = src;
+                    ml->moves[cnt].dst = target;
+                    cnt++;
+                }
+            } else if (can_bear_off) {
+                const int d = src + 1;
+                if (die == d || (die > d && src == farthest)) {
+                    ml->moves[cnt].src = src;
+                    ml->moves[cnt].dst = OFF_SENTINEL;
+                    cnt++;
+                }
             }
-        } else {
-            for (int i = 18; i < 24; i++) {
-                if (s->points[i] < 0) { farthest = i; break; }
+        }
+    } else {
+        while (m) {
+            const int src = __builtin_ctz(m);
+            m &= m - 1u;
+            const int target = src + die;
+            if (target <= 23) {
+                if (!((opp_block >> target) & 1u)) {
+                    ml->moves[cnt].src = src;
+                    ml->moves[cnt].dst = target;
+                    cnt++;
+                }
+            } else if (can_bear_off) {
+                const int d = 24 - src;
+                if (die == d || (die > d && src == farthest)) {
+                    ml->moves[cnt].src = src;
+                    ml->moves[cnt].dst = OFF_SENTINEL;
+                    cnt++;
+                }
             }
         }
     }
-
-    for (src = 0; src < 24; src++) {
-        v = s->points[src];
-        if (is_white) {
-            if (v <= 0) continue;
-        } else {
-            if (v >= 0) continue;
-        }
-
-        target = src + direction * die;
-
-        /* Normal move (target on the board) */
-        if (target >= 0 && target <= 23) {
-            int tv = s->points[target];
-            opp_count = is_white ? (-tv) : tv;
-            if (opp_count < 2) {
-                ml->moves[ml->count].src = src;
-                ml->moves[ml->count].dst = target;
-                ml->count++;
-            }
-            continue;
-        }
-
-        /* Off the board: bear-off */
-        if (!can_bear_off) continue;
-
-        d = is_white ? (src + 1) : (24 - src);
-        if (die == d) {
-            /* Exact bear-off */
-            ml->moves[ml->count].src = src;
-            ml->moves[ml->count].dst = OFF_SENTINEL;
-            ml->count++;
-        } else if (die > d && src == farthest) {
-            /* Over-bear from farthest checker */
-            ml->moves[ml->count].src = src;
-            ml->moves[ml->count].dst = OFF_SENTINEL;
-            ml->count++;
-        }
-    }
+    ml->count = cnt;
 }
 
-/* ── Internal: apply a single move ─────────────────────────────── */
+/* ── Internal: apply a single move on CompactBoard ─────────────── */
 
-static void apply_move(const BoardState *s, const Move *m, BoardState *out) {
-    int player, sign, opp_count;
+static inline void apply_move_compact(const CompactBoard *cb, uint32_t my_mask,
+                                      uint32_t opp_blot, const Move *m,
+                                      CompactBoard *out, uint32_t *out_my,
+                                      uint32_t *out_blot) {
+    *out = *cb;
+    const int player = (int)out->f.turn;
+    const int8_t sign = (player == WHITE) ? 1 : -1;
+    uint32_t n_my = my_mask;
+    uint32_t n_blt = opp_blot;
 
-    memcpy(out, s, sizeof(BoardState));
-    player = out->turn;
-    sign = (player == WHITE) ? 1 : -1;
-
-    /* Remove checker from source */
     if (m->src == BAR_SENTINEL) {
-        out->bar[player]--;
+        out->f.bar[player]--;
     } else {
-        out->points[m->src] -= sign;
+        const int8_t nv = (int8_t)(out->f.points[m->src] - sign);
+        out->f.points[m->src] = nv;
+        if (nv == 0) n_my &= ~(1u << m->src);
     }
 
-    /* Place checker at destination */
     if (m->dst == OFF_SENTINEL) {
-        out->off[player]++;
+        out->f.off[player]++;
     } else {
-        /* Hit? Opponent has exactly 1 checker */
-        int tv = out->points[m->dst];
-        opp_count = (player == WHITE) ? (-tv) : tv;
-        if (opp_count == 1) {
-            out->points[m->dst] += sign;  /* remove opponent */
-            out->bar[1 - player]++;
+        const uint32_t dbit = 1u << m->dst;
+        if (n_blt & dbit) {
+            out->f.points[m->dst] = sign;
+            out->f.bar[1 - player]++;
+            n_blt &= ~dbit;
+        } else {
+            out->f.points[m->dst] = (int8_t)(out->f.points[m->dst] + sign);
         }
-        out->points[m->dst] += sign;  /* place ours */
+        n_my |= dbit;
     }
+    *out_my = n_my;
+    *out_blot = n_blt;
 }
 
-/* ── Internal: board state hashing for deduplication ───────────── */
+/* ── Internal: L1-resident AoS hash tables for deduplication ───── */
 
-/* Open-addressing hash set of BoardStates. */
-#define HASH_TABLE_SIZE 4096
-#define HASH_MASK       (HASH_TABLE_SIZE - 1)
-
-static inline void board_pack(const BoardState *s, uint64_t k[4]) {
-    /* Every legal BoardState field fits in a signed byte (points in [-15, 15],
-     * bar/off in [0, 15], turn in {0, 1}), so all 29 fields pack losslessly
-     * into 32 bytes (4 x uint64_t). */
-    unsigned char b[32];
-    for (int i = 0; i < NUM_POINTS; i++) b[i] = (unsigned char)s->points[i];
-    b[24] = (unsigned char)s->bar[0];
-    b[25] = (unsigned char)s->bar[1];
-    b[26] = (unsigned char)s->off[0];
-    b[27] = (unsigned char)s->off[1];
-    b[28] = (unsigned char)s->turn;
-    b[29] = b[30] = b[31] = 0;
-    memcpy(k, b, sizeof(b));
-}
+#define HASH_SIZE_ND   512
+#define HASH_MASK_ND   (HASH_SIZE_ND - 1)
+#define HASH_SIZE_DBL  4096
+#define HASH_MASK_DBL  (HASH_SIZE_DBL - 1)
 
 static inline unsigned int board_hash_key(const uint64_t k[4]) {
     uint64_t h = k[0] * 0x9E3779B97F4A7C15ULL ^ k[1] * 0xC2B2AE3D27D4EB4FULL
@@ -271,56 +333,75 @@ static inline int key_equal(const uint64_t a[4], const uint64_t b[4]) {
     return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3];
 }
 
-/* Stores lossless 32-byte packed keys (4 x uint64_t) instead of 116-byte
- * BoardStates (~180 KB vs ~524 KB per thread), so a hash collision still
- * compares every field exactly while saving ~5 MB of shared L2 across 14
- * worker threads. hashset_init bumps gen instead of clearing occupied[]. */
+/* 40-byte AoS slot: gen, play_idx, and 32-byte CompactBoard key share a
+ * single cache line on every probe.
+ * Non-doubles use a 512-slot table (20 KB, L1D-resident); doubles use a
+ * 4096-slot table (160 KB) only when needed. */
 typedef struct {
-    unsigned int hashes[HASH_TABLE_SIZE];
-    uint64_t     keys[HASH_TABLE_SIZE][4];
-    unsigned int occupied[HASH_TABLE_SIZE];  /* slot in use iff == gen */
-    unsigned int gen;
-    int play_idx[HASH_TABLE_SIZE];  /* index into GenContext.plays, or -1 */
-    int count;
+    uint32_t     gen;
+    int32_t      play_idx;
+    CompactBoard key;
+} HashSlot;
+
+_Static_assert(sizeof(HashSlot) == 40, "HashSlot must be 40 bytes");
+
+typedef struct {
+    HashSlot    *slots;
+    unsigned int size;
+    unsigned int mask;
+    uint32_t     gen;
+    int          count;
 } BoardHashSet;
 
-/* get_legal_plays' table: thread-local (~180 KB) to avoid blowing the stack. */
-static _Thread_local BoardHashSet movegen_seen;
+static _Thread_local HashSlot movegen_slots_nd[HASH_SIZE_ND];
+static _Thread_local HashSlot movegen_slots_dbl[HASH_SIZE_DBL];
+static _Thread_local uint32_t movegen_gen_nd = 0;
+static _Thread_local uint32_t movegen_gen_dbl = 0;
+static _Thread_local uint16_t movegen_leaf_slot[MAX_PLAYS];
 
 #ifdef BG_TEST_HOOKS
-/* Test builds only: set the generation (to exercise its wraparound). */
-void bg_test_set_dedup_gen(unsigned int gen) { movegen_seen.gen = gen; }
+/* Test builds only: set both generations (to exercise wraparound on both tables). */
+void bg_test_set_dedup_gen(unsigned int gen) {
+    movegen_gen_nd = (uint32_t)gen;
+    movegen_gen_dbl = (uint32_t)gen;
+}
 #endif
 
-static void hashset_init(BoardHashSet *hs) {
-    if (++hs->gen == 0) {
-        memset(hs->occupied, 0, sizeof(hs->occupied));
-        hs->gen = 1;
+static inline void hashset_init(BoardHashSet *hs, HashSlot *slots,
+                                unsigned int size, uint32_t *pgen) {
+    uint32_t g = *pgen + 1u;
+    if (g == 0u) {
+        for (unsigned int i = 0; i < size; i++) slots[i].gen = 0u;
+        g = 1u;
     }
+    *pgen = g;
+    hs->slots = slots;
+    hs->size = size;
+    hs->mask = size - 1u;
+    hs->gen = g;
     hs->count = 0;
 }
 
-/* Insert or find a state; *existed = 1 if already present. Returns the
+/* Insert or find a CompactBoard; *existed = 1 if already present. Returns the
  * slot, or -1 if the table is full (treat as new). */
-static int hashset_insert(BoardHashSet *hs, const BoardState *s, int *existed) {
-    uint64_t k[4];
-    board_pack(s, k);
-    unsigned int h = board_hash_key(k);
-    unsigned int idx = h & HASH_MASK;
+static inline int hashset_insert_compact(BoardHashSet *hs, const CompactBoard *cb,
+                                         int *existed) {
+    const unsigned int idx = board_hash_key(cb->k) & hs->mask;
+    const uint32_t gen = hs->gen;
+    HashSlot *const slots = hs->slots;
 
     *existed = 0;
-    /* Linear probing */
-    for (int i = 0; i < HASH_TABLE_SIZE; i++) {
-        unsigned int probe = (idx + i) & HASH_MASK;
-        if (hs->occupied[probe] != hs->gen) {
-            hs->hashes[probe] = h;
-            memcpy(hs->keys[probe], k, sizeof(k));
-            hs->occupied[probe] = hs->gen;
-            hs->play_idx[probe] = -1;
+    for (unsigned int i = 0; i < hs->size; i++) {
+        const unsigned int probe = (idx + i) & hs->mask;
+        HashSlot *sl = &slots[probe];
+        if (sl->gen != gen) {
+            sl->gen = gen;
+            sl->play_idx = -1;
+            sl->key = *cb;
             hs->count++;
             return (int)probe;
         }
-        if (hs->hashes[probe] == h && key_equal(hs->keys[probe], k)) {
+        if (key_equal(sl->key.k, cb->k)) {
             *existed = 1;
             return (int)probe;
         }
@@ -388,11 +469,14 @@ typedef struct {
     int max_plays;         /* buffer capacity */
     int max_dice_used;     /* best dice count seen */
     BoardHashSet *seen;    /* deduplication */
+    uint32_t opp_block;    /* immutable opponent blocked-point bitmask */
     int doubles;           /* d1 == d2: selects the pruning rule (above) */
 } GenContext;
 
 static void generate_plays(
-    const BoardState *state,
+    const CompactBoard *cb,
+    uint32_t my_mask,
+    uint32_t opp_blot,
     const int *remaining_dice,
     int num_remaining,
     Move *current_moves,
@@ -425,7 +509,7 @@ static void generate_plays(
             if (j != i) new_remaining[new_num++] = remaining_dice[j];
         }
 
-        single_moves(state, die, &ml);
+        single_moves_compact(cb, my_mask, ctx->opp_block, die, &ml);
         if (ml.count > 0) found = 1;   /* legal moves: never a leaf */
 
         unsigned int listed = 0;   /* srcs listed before move m (ascending) */
@@ -439,14 +523,16 @@ static void generate_plays(
             unsigned int child_forbid = ctx->doubles ? (forbid | below)
                                       : (i == 0 ? 0u : first_die_srcs);
 
-            BoardState new_state;
-            apply_move(state, &ml.moves[m], &new_state);
+            CompactBoard new_cb;
+            uint32_t new_my, new_blot;
+            apply_move_compact(cb, my_mask, opp_blot, &ml.moves[m],
+                               &new_cb, &new_my, &new_blot);
 
             assert(num_current_moves < MAX_MOVES_PER_PLAY);
             current_moves[num_current_moves] = ml.moves[m];
 
             generate_plays(
-                &new_state, new_remaining, new_num,
+                &new_cb, new_my, new_blot, new_remaining, new_num,
                 current_moves, num_current_moves + 1,
                 dice_used + 1, ctx, child_forbid
             );
@@ -464,7 +550,7 @@ static void generate_plays(
          * MORE dice. See backgammon_engine._generate_plays (false forced
          * pass). */
         int existed = 0;
-        int slot = hashset_insert(ctx->seen, state, &existed);
+        int slot = hashset_insert_compact(ctx->seen, cb, &existed);
         if (!existed) {
             if (ctx->count < ctx->max_plays) {
                 Play *p = &ctx->plays[ctx->count];
@@ -472,14 +558,19 @@ static void generate_plays(
                 for (int i = 0; i < num_current_moves; i++) {
                     p->moves[i] = current_moves[i];
                 }
-                memcpy(&p->resulting_state, state, sizeof(BoardState));
                 if (slot >= 0) {
-                    ctx->seen->play_idx[slot] = ctx->count;
+                    ctx->seen->slots[slot].play_idx = ctx->count;
+                }
+                if (slot >= 0 && ctx->count < MAX_PLAYS) {
+                    movegen_leaf_slot[ctx->count] = (uint16_t)slot;
+                } else {
+                    /* Fallback for callers with max_plays > MAX_PLAYS or full table */
+                    compact_to_board_flipped(cb, &p->resulting_state);
                 }
                 ctx->count++;
             }
         } else if (slot >= 0) {
-            int pi = ctx->seen->play_idx[slot];
+            int pi = ctx->seen->slots[slot].play_idx;
             /* pi is -1 if max_plays was hit: state seen, play not stored */
             if (pi >= 0 && pi < ctx->count
                 && num_current_moves > ctx->plays[pi].num_moves) {
@@ -542,6 +633,9 @@ int get_legal_plays(const BoardState *state, int d1, int d2,
     int num_remaining;
     Move current_moves[MAX_MOVES_PER_PLAY];
     GenContext ctx;
+    BoardHashSet hs;
+    CompactBoard root_cb;
+    uint32_t my_mask, opp_block, opp_blot;
     int i, j, out_count;
 
     if (d1 == d2) {
@@ -553,18 +647,30 @@ int get_legal_plays(const BoardState *state, int d1, int d2,
         num_remaining = 2;
     }
 
+    compact_from_board(state, &root_cb, &my_mask, &opp_block, &opp_blot);
+
+    /* Use the 512-slot L1-resident table (20 KB) for legal non-doubles
+     * (at most 15*15+15 = 240 unique leaves); use the 4096-slot table for
+     * doubles or synthetic boards with >15 occupied points. */
+    const int use_small = (d1 != d2) && (__builtin_popcount(my_mask) <= 15);
+    if (use_small) {
+        hashset_init(&hs, movegen_slots_nd, HASH_SIZE_ND, &movegen_gen_nd);
+    } else {
+        hashset_init(&hs, movegen_slots_dbl, HASH_SIZE_DBL, &movegen_gen_dbl);
+    }
+
     /* Collect every maximal play */
     ctx.plays = plays;
     ctx.count = 0;
     ctx.max_plays = max_plays;
     ctx.max_dice_used = 0;
-    ctx.seen = &movegen_seen;
+    ctx.seen = &hs;
+    ctx.opp_block = opp_block;
     ctx.doubles = (d1 == d2);
-    hashset_init(&movegen_seen);
 
-    generate_plays(state, remaining_dice, num_remaining,
+    generate_plays(&root_cb, my_mask, opp_blot, remaining_dice, num_remaining,
                    current_moves, 0, 0, &ctx, 0u);
-    assert(movegen_seen.count < HASH_TABLE_SIZE);  /* the table never fills: max seen 1248 leaves */
+    assert(hs.count < (int)hs.size);
 
     if (ctx.max_dice_used == 0) {
         return 0;
@@ -575,7 +681,15 @@ int get_legal_plays(const BoardState *state, int d1, int d2,
     for (i = 0; i < ctx.count; i++) {
         if (plays[i].num_moves == ctx.max_dice_used) {
             if (out_count != i) {
-                plays[out_count] = plays[i];
+                plays[out_count].num_moves = plays[i].num_moves;
+                for (int m = 0; m < plays[i].num_moves; m++) {
+                    plays[out_count].moves[m] = plays[i].moves[m];
+                }
+                if (i < MAX_PLAYS && out_count < MAX_PLAYS) {
+                    movegen_leaf_slot[out_count] = movegen_leaf_slot[i];
+                } else {
+                    plays[out_count].resulting_state = plays[i].resulting_state;
+                }
             }
             out_count++;
         }
@@ -596,7 +710,15 @@ int get_legal_plays(const BoardState *state, int d1, int d2,
             j = 0;
             for (i = 0; i < out_count; i++) {
                 if (play_uses_die(&plays[i], state, big)) {
-                    if (j != i) plays[j] = plays[i];
+                    if (j != i) {
+                        plays[j].num_moves = plays[i].num_moves;
+                        plays[j].moves[0] = plays[i].moves[0];
+                        if (i < MAX_PLAYS && j < MAX_PLAYS) {
+                            movegen_leaf_slot[j] = movegen_leaf_slot[i];
+                        } else {
+                            plays[j].resulting_state = plays[i].resulting_state;
+                        }
+                    }
                     j++;
                 }
             }
@@ -604,9 +726,11 @@ int get_legal_plays(const BoardState *state, int d1, int d2,
         }
     }
 
-    /* Turn convention: the opponent is on roll in every resulting state */
-    for (i = 0; i < out_count; i++) {
-        plays[i].resulting_state.turn = 1 - plays[i].resulting_state.turn;
+    /* Unpack CompactBoard -> BoardState (turn already switched) ONLY for kept leaves */
+    const int unpack_n = out_count < MAX_PLAYS ? out_count : MAX_PLAYS;
+    for (i = 0; i < unpack_n; i++) {
+        compact_to_board_flipped(&hs.slots[movegen_leaf_slot[i]].key,
+                                 &plays[i].resulting_state);
     }
 
     return out_count;
