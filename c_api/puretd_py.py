@@ -6,9 +6,9 @@
     agent = CAgent("best_models/cubeless_prob5_512_512_256_256.pt", plies=1)
 
 Backend: `backend=` argument, else the PURETD_BACKEND env, else the first
-of torch, simd, cblas, ref whose libpuretd_<b>.so is next to this module
-(or in PURETD_LIBDIR). play_backend() is the play paths' choice (simd
-unless named). `ensure_lib(backend)` builds a missing library, or one
+of torch, simd, neon, cblas, ref whose libpuretd_<b>.so is next to this module
+(or in PURETD_LIBDIR). play_backend() is the play paths' choice (neon on
+arm64, simd on x86-64, unless named). `ensure_lib(backend)` builds a missing library, or one
 whose ABI tag differs from ABI_VERSION, on demand; load_lib refuses a
 library whose bgc_abi_version or struct sizes differ, naming the rebuild.
 1-ply root move filter: `Engine(..., root_filter=T)` / `set_root_filter(T)`
@@ -35,6 +35,7 @@ import atexit
 import ctypes
 import itertools
 import os
+import platform
 import shutil
 import sys
 import tempfile
@@ -51,8 +52,10 @@ from agents import Agent, CubeOffer  # noqa: E402
 from backgammon_engine import BoardState  # noqa: E402
 from bg_cstructs import _CBoardState, _CPlay, _python_to_c, _c_to_python, MAX_PLAYS  # noqa: E402
 
-BACKENDS = ("torch", "simd", "cblas", "ref")
-PLAY_BACKEND = "simd"       # fastest at play batch sizes
+BACKENDS = ("torch", "simd", "neon", "cblas", "ref")
+PLAY_BACKEND = (
+    "neon" if platform.machine().lower() in ("arm64", "aarch64") else "simd"
+)       # fastest at play batch sizes
 
 # puretd.h BGC_ABI_VERSION; bump both on any public struct or signature change.
 ABI_VERSION = 4

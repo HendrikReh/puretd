@@ -1,0 +1,11 @@
+[package]
+name = "puretd-capi-neon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+puretd-nn = { path = "../puretd-nn" }

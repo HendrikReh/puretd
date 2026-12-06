@@ -26,6 +26,8 @@ Examples:
 import os
 if "OMP_NUM_THREADS" not in os.environ:
     os.environ["OMP_NUM_THREADS"] = "1"
+if "VECLIB_MAXIMUM_THREADS" not in os.environ:
+    os.environ["VECLIB_MAXIMUM_THREADS"] = "1"
 
 import argparse
 import time
@@ -33,14 +35,16 @@ import time
 import torch
 torch.set_num_threads(1)
 
-from c_api.puretd_py import BACKENDS as CAPI_BACKENDS
+from c_api.puretd_py import BACKENDS as CAPI_BACKENDS, PLAY_BACKEND as DEFAULT_C_COLLECT_BACKEND
 from td_agent import TDAgent
 from train_cli import (
     add_common_args, apply_cubeful_money_upgrades,
     build_mode, build_network, eval_vs_random, resolve_save_path,
 )
 from trainer import (DEFAULT_MAX_EPISODE_PLIES, CCollectUnavailable, Trainer,
-                     c_collect_fallbacks, c_collect_library)
+                     c_collect_fallbacks, c_collect_library,
+                     set_macos_qos_user_initiated)
+set_macos_qos_user_initiated()
 
 
 def c_collect_default_fallbacks(args, net, mode):
@@ -361,7 +365,7 @@ def main():
                               "collector. --python-api "
                               "is the same flag (play_models.py's name).")
     g_batch.add_argument("--c-collect-backend", choices=CAPI_BACKENDS,
-                         default="simd",
+                         default=DEFAULT_C_COLLECT_BACKEND,
                          help="libpuretd_<backend>.so the C collection "
                               "workers load (c_api/build.sh <backend>).")
     g_batch.add_argument("--save-every", type=int, default=0, metavar="N",

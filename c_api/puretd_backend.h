@@ -87,7 +87,7 @@ void bgc_backend_forward_bf16(bgc_backend *b, const float *parent /* nullable */
  * and ATen kernels pick blockings by shape, so cblas and torch say 0. */
 int bgc_backend_row_exact(void);
 
-/* Short identifier: "ref", "simd", "cblas", "torch". */
+/* Short identifier: "ref", "simd", "neon", "cblas", "torch". */
 const char *bgc_backend_name(void);
 
 /* One line for benchmark headers, e.g. "simd avx512 4x16" or

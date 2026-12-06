@@ -1997,9 +1997,9 @@ def main():
              "record run in C (bgc_play_game).",
     )
     parser.add_argument(
-        "--c-api-backend", choices=["simd", "cblas", "torch", "ref"], default=None,
+        "--c-api-backend", choices=["simd", "neon", "cblas", "torch", "ref"], default=None,
         help="Forward backend of the C API path (default: PURETD_BACKEND, "
-             "else simd).",
+             "else neon on arm64 / simd on x86-64).",
     )
     parser.add_argument(
         "--c-api-root-filter", type=float, default=None, metavar="T",

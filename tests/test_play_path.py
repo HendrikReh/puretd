@@ -19,7 +19,7 @@ import sys
 
 import pytest
 
-from test_c_api import _build, LIBDIR, PROD_CUBEFUL, PROD_PROB5, REPO  # noqa: E402
+from test_c_api import _build, LIBDIR, PLAY_BACKEND, PROD_CUBEFUL, PROD_PROB5, REPO  # noqa: E402
 
 PY = sys.executable
 
@@ -28,10 +28,10 @@ PY = sys.executable
 def simd():
     if shutil.which("gcc") is None:
         pytest.skip("gcc not found")
-    ok, log = _build("simd")
+    ok, log = _build(PLAY_BACKEND)
     if not ok:
-        pytest.skip(f"simd backend not built:\n{log[-500:]}")
-    return os.path.join(LIBDIR, "libpuretd_simd.so")
+        pytest.skip(f"{PLAY_BACKEND} backend not built:\n{log[-500:]}")
+    return os.path.join(LIBDIR, f"libpuretd_{PLAY_BACKEND}.so")
 
 
 @pytest.fixture
@@ -59,17 +59,17 @@ RANDOM = ("random", "random", False, 0)
 def test_default_routes_to_c_simd(simd, P):
     import play_models as PM
     use_c, b, notes = _resolve(None, (PROD_PROB5, "model", False, 0), RANDOM)
-    assert (use_c, b) == (True, "simd")
-    assert notes == ["Play path: C API (simd)"]
+    assert (use_c, b) == (True, PLAY_BACKEND)
+    assert notes == [f"Play path: C API ({PLAY_BACKEND})"]
     agent = PM._build_side(PROD_PROB5, "model", plies=0, sage_plies=1,
                            cubeless_money=True, cubeful=False, oneply=False,
                            twoply_k=0, bf16=False, c_api=use_c, c_api_backend=b)
-    assert isinstance(agent, P.CAgent) and agent.engine.backend == "simd"
+    assert isinstance(agent, P.CAgent) and agent.engine.backend == PLAY_BACKEND
 
 
 def test_no_checkpoint_side_needs_no_library(P, monkeypatch):
     monkeypatch.setattr(P, "ready_lib", lambda *a, **k: pytest.fail("built"))
-    assert _resolve(None, RANDOM, ("gnubg-nn", "gnubg-nn", False, 0)) == (False, "simd", [])
+    assert _resolve(None, RANDOM, ("gnubg-nn", "gnubg-nn", False, 0)) == (False, PLAY_BACKEND, [])
 
 
 @pytest.mark.parametrize("side,bf16,why", [
@@ -107,10 +107,10 @@ def test_on_demand_messages_name_out(simd, P, tmp_path, monkeypatch, capsys):
     failure name OUT=<dir> in the build command."""
     monkeypatch.setenv("PURETD_LIBDIR", str(tmp_path))
     fake = tmp_path / "build.sh"
-    fake.write_text(f'cp "{simd}" "$OUT/libpuretd_simd.so"\n')
+    fake.write_text(f'cp "{simd}" "$OUT/libpuretd_{PLAY_BACKEND}.so"\n')
     monkeypatch.setattr(P, "BUILD_SH", str(fake))
-    assert P.ready_lib("simd") is None
-    assert f"on demand (OUT={tmp_path} bash c_api/build.sh simd)" in capsys.readouterr().out
+    assert P.ready_lib(PLAY_BACKEND) is None
+    assert f"on demand (OUT={tmp_path} bash c_api/build.sh {PLAY_BACKEND})" in capsys.readouterr().out
     fake.write_text("exit 1\n")
     why = P.ready_lib("ref")
     assert f"`OUT={tmp_path} bash c_api/build.sh ref` did not build it" in why
@@ -171,7 +171,7 @@ def test_c_api_with_python_api_is_an_error(tmp_path, cmd, msg):
 # ── ABI guard ───────────────────────────────────────────────────────
 
 def test_real_library_matches_the_ctypes_declarations(simd, P):
-    lib = P.load_lib("simd")
+    lib = P.load_lib(PLAY_BACKEND)
     assert lib.bgc_abi_version() == P.ABI_VERSION
     assert P._abi_mismatch(lib) is None
     assert P.lib_abi_ok(simd)

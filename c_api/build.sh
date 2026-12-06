@@ -39,7 +39,7 @@ BASE_CFLAGS="$BASE_CFLAGS ${CFLAGS_EXTRA:-}"
 
 backends=("$@")
 named=${#backends[@]}
-if [ "$named" -eq 0 ]; then backends=(ref simd cblas torch); fi
+if [ "$named" -eq 0 ]; then backends=(ref simd neon cblas torch); fi
 
 built=()
 skipped=()
@@ -61,7 +61,14 @@ for b in "${backends[@]}"; do
     gcc $BASE_CFLAGS -c backend_shim.c         -o "$obj/backend_shim.o"
     $BACKEND_CC $BASE_CFLAGS $BACKEND_CFLAGS -c "$BACKEND_SRC" -o "$obj/backend.o"
 
-    $BACKEND_LINKER -shared -o "$OUT/.tmp.$$.libbgt_$b.so" \
+    _bgt_link_extra=""
+    _puretd_link_extra=""
+    if [ "$(uname -s)" = "Darwin" ]; then
+        _bgt_link_extra="-Wl,-install_name,@rpath/libbgt_$b.so"
+        _puretd_link_extra="-Wl,-install_name,@rpath/libpuretd_$b.so"
+    fi
+
+    $BACKEND_LINKER -shared $_bgt_link_extra -o "$OUT/.tmp.$$.libbgt_$b.so" \
         "$obj/backend_shim.o" "$obj/backend.o" "$obj/nn_eval.o" "$obj/bg_engine.o" \
         $BACKEND_LDFLAGS -lm
     mv -f "$OUT/.tmp.$$.libbgt_$b.so" "$OUT/libbgt_$b.so"
@@ -70,7 +77,7 @@ for b in "${backends[@]}"; do
     gcc $BASE_CFLAGS -c puretd.c -o "$obj/puretd.o"
     gcc $BASE_CFLAGS -c puretd_collect.c -o "$obj/puretd_collect.o"
     gcc $BASE_CFLAGS -c puretd_janowski.c -o "$obj/puretd_janowski.o"
-    $BACKEND_LINKER -shared -o "$OUT/.tmp.$$.libpuretd_$b.so" \
+    $BACKEND_LINKER -shared $_puretd_link_extra -o "$OUT/.tmp.$$.libpuretd_$b.so" \
         "$obj/puretd.o" "$obj/puretd_collect.o" "$obj/puretd_janowski.o" "$obj/backend.o" "$obj/nn_eval.o" "$obj/bg_engine.o" \
         $BACKEND_LDFLAGS -lm
     mv -f "$OUT/.tmp.$$.libpuretd_$b.so" "$OUT/libpuretd_$b.so"

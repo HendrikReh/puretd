@@ -46,11 +46,13 @@ from model import TDNetwork, ProbNetwork, load_model, prob5_postprocess, prob5_t
 from td_agent import TDAgent  # noqa: E402
 from prob_agent import ProbAgent  # noqa: E402
 
+from c_api.puretd_py import PLAY_BACKEND  # noqa: E402
+
 torch.set_num_threads(4)
 
-ALL_BACKENDS = ("ref", "simd", "cblas", "torch")
+ALL_BACKENDS = ("ref", "simd", "neon", "cblas", "torch")
 _env_b = os.environ.get("CAPI_BACKENDS", "").strip()
-_default_b = ALL_BACKENDS if os.environ.get("BG_TESTS_SLOW") == "1" else ("simd",)
+_default_b = ALL_BACKENDS if os.environ.get("BG_TESTS_SLOW") == "1" else (PLAY_BACKEND,)
 BACKENDS = [b for b in (_env_b.split(",") if _env_b else _default_b)
             if os.path.isfile(os.path.join(CAPI, f"backend_{b}.build.sh"))]
 

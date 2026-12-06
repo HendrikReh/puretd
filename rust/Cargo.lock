@@ -77,6 +77,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "puretd-capi-neon"
+version = "0.1.0"
+dependencies = [
+ "puretd-nn",
+]
+
+[[package]]
 name = "puretd-nn"
 version = "0.1.0"
 dependencies = [
