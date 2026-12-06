@@ -17,9 +17,13 @@ Two core findings:
 
 To our knowledge this is the first open-source backgammon AI trained entirely through self-play RL, with the complete training pipeline included, to reach near-SOTA 0-ply strength in DMP and cubeful money games, and the first open-source implementation to learn cube action directly through self-play RL. The approach follows the one described, but not evaluated for money games, by [Andrew Lin](https://ieeexplore.ieee.org/document/9382451/). ([BGBlitz](https://bgblitz.com/) is a closed-source backgammon AI trained with pure RL; see its [technical presentation](https://bgblitz.com/download/blog/Aachen_BGBlitz.pdf).)
 
-> **Apple Silicon Rust fork.** This repository ([HendrikReh/puretd](https://github.com/HendrikReh/puretd)) forks [alexstrehl/puretd](https://github.com/alexstrehl/puretd) to add the embeddable Rust crates under [`rust/`](#rust-analysis-engine-apple-silicon) (`puretd-sys`, `puretd-nn`, `puretd-search`), zero-torch `BGNV` weight export (`tools/export_bgnv_stdlib.py`), and native macOS Accelerate support in `c_engine/bg_nply.c` for desktop study apps such as [NeonDojo](https://github.com/HendrikReh/neondojo). All upstream Python training scripts, C APIs, models, and paper reproductions remain intact.
+> **Apple Silicon fork.** This repository ([HendrikReh/puretd](https://github.com/HendrikReh/puretd)) forks [alexstrehl/puretd](https://github.com/alexstrehl/puretd) to add:
+> 1. Embeddable Rust analysis crates under [`rust/`](#rust-analysis-engine-apple-silicon) (`puretd-sys`, `puretd-nn`, `puretd-search`), zero-torch `BGNV` weight export (`tools/export_bgnv_stdlib.py`), and native macOS Accelerate support in `c_engine/bg_nply.c` for desktop study apps such as [NeonDojo](https://github.com/HendrikReh/neondojo).
+> 2. A native **Apple Silicon training pipeline** (`rust/puretd-capi-neon` + `c_api/backend_neon.c` for 41×–74× faster NEON self-play collection, in-process dynamic-chunked threading in [`threaded_collect.py`](threaded_collect.py) for 10P+4E cores with shared L2 weights, and compiled Metal GPU training via [`mlx_trainer.py`](mlx_trainer.py) `--device mlx`).
+>
+> New to neural-network training? Read the step-by-step **[Beginner's Training Guide](docs/training-guide.md)**. All upstream Python training scripts, C APIs, models, and paper reproductions remain intact.
 
-[Models & Results](#current-models-and-results) · [Rust Analysis Engine](#rust-analysis-engine-apple-silicon) · [How It Works](#how-it-works) · [Quick Start](#quick-start) · [File Overview](#file-overview) · [Key Findings](#key-findings) · [Attribution](#attribution) · [License](#license)
+[Models & Results](#current-models-and-results) · [Rust Analysis Engine](#rust-analysis-engine-apple-silicon) · [Apple Silicon Training](#apple-silicon-training-macos-arm64) · [How It Works](#how-it-works) · [Quick Start](#quick-start) · [Training Guide](docs/training-guide.md) · [File Overview](#file-overview) · [Key Findings](#key-findings) · [Attribution](#attribution) · [License](#license)
 
 ## Current Models and Results
 
@@ -46,6 +50,7 @@ The [`rust/`](rust/Cargo.toml) workspace provides an embeddable, deterministic R
 | [`rust/puretd-sys`](rust/puretd-sys/Cargo.toml) | Zero-alloc C FFI bindings to `c_engine/bg_engine.c`, board encoders, Janowski money-cube math, mmapped bearoff tables, and an opt-in `oracle` feature linking `libpuretd` for parity tests |
 | [`rust/puretd-nn`](rust/puretd-nn/Cargo.toml) | Format-2 `"BGNV"` weight loader, 0-ULP batch-invariant sparse k-list NEON forward pass with cube-only layer-0 sharing (`cols 196..199`), reusable `EvalScratch`, and `prob5` post-processing |
 | [`rust/puretd-search`](rust/puretd-search/Cargo.toml) | Pure-Rust 0- to 2-ply expectimax (`W`/`V` recursion, `expand21` cross-roll dedup, GNUbg-style `MoveFilter`), zero-alloc mmap bearoff store (`examples/build_bearoff.rs`), 32 MiB L2/SLC transposition cache, macOS P-core / all-core `rayon` pools + `CancelToken`, full **match play** (`prob5` + built-in 25×25 Kazaross-XG2 MET + recursive match Janowski), and 14-core **truncated cubeful VR rollouts** (`RolloutPreset::{Fast, Std, Deep}`) |
+| [`rust/puretd-capi-neon`](rust/puretd-capi-neon/Cargo.toml) | C-ABI `staticlib` exposing `puretd-nn` to `c_api/backend_neon.c` (`libpuretd_neon.so`) with process-wide `Arc<Model>` L2 weight sharing across threaded collectors |
 | [`rust/puretd-py`](rust/puretd-py/README.md) | Optional localized PyO3/maturin dev & benchmarking harness (`puretd_rs`) exposing `RustEngine` and `RustAgent(agents.Agent)` to `play_models.py --rust-api`, `variance.py --backend rust`, and `pytest` (excluded from core Cargo workspace builds) |
 
 ### Highlights & M4 Pro Performance
@@ -87,6 +92,34 @@ cargo run --release --manifest-path rust/Cargo.toml -p puretd-search --example b
 
 Architecture details, parity gates, and optional gated 3-ply expectimax criteria are documented in [experiments/rust_nply/PLAN.md](experiments/rust_nply/PLAN.md). Python bindings and H2H/VR benchmarking recipes are documented in [rust/puretd-py/README.md](rust/puretd-py/README.md).
 
+## Apple Silicon Training (macOS arm64)
+
+On Apple Silicon Macs, PureTD automatically uses a native training stack tuned for unified memory and heterogeneous P+E cores (measured on Mac mini M4 Pro, 10P + 4E cores, 64 GB RAM). See the **[Beginner's Training Guide](docs/training-guide.md)** for a full plain-English walkthrough of the training concepts, flags, and local recipes.
+
+- **NEON C-API collector (`--c-collect-backend neon`, default on arm64):** Bridges `rust/puretd-nn` into `c_api/libpuretd_neon.so` via `rust/puretd-capi-neon`, delivering **41×–74× faster** self-play collection than the scalar `ref` backend while remaining strictly 0-ULP batch-invariant (`row_exact=1`, preserving cross-roll `dedup`).
+- **In-process 14-core dynamic-chunked threading ([`threaded_collect.py`](threaded_collect.py), default on macOS):** Runs `bgc_collect` across an in-process thread pool (GIL released in C) sharing a single immutable `Arc<Model>` in M4 Pro's 16 MB L2 cache, using small dynamic work chunks (`<=64` eps 0-ply, `<=8` eps 1-ply) so P-cores absorb the tail without E-core stragglers. Opt out with `BG_COLLECT_THREADS=0`.
+- **Compiled MLX GPU master step ([`mlx_trainer.py`](mlx_trainer.py), `--device mlx`):** Runs forward, loss, backward, and Adam (`bias_correction=True`) / SGD in compiled Metal graphs (`mx.compile`) with batched `mx.eval()` syncs, syncing updated weights back to the CPU PyTorch model once per round for standard `.pt` checkpoints. On `--device cpu`, single-threaded `Adam(fused=True)` + `VECLIB_MAXIMUM_THREADS=1` + `QOS_CLASS_USER_INITIATED` is enabled automatically.
+
+| Workload (M4 Pro, `--pipeline-collect`, `batch_size=256`) | Steady Throughput | Master Train / Round |
+|---|---:|---:|
+| 4L cubeful 0-ply (`[512,512,256,256]`, `4,000 eps/round`) | **~4,545 ep/s** | `0.74 s` (`--device mlx`) |
+| 4L prob5 0-ply (`[512,512,256,256]`, `4,000 eps/round`) | **~2,300–3,000 ep/s** | `1.24 s` (`--device mlx`) / `1.73 s` (`cpu`) |
+| 4L cubeful 1-ply (`[512,512,256,256]`, `400–4,000 eps/round`) | **~183–240 ep/s** | `0.07–0.74 s` (`--device mlx`) |
+| 5L wide 0-ply (`[768,768,256,256,256]`) | **5.6× faster train step** vs CPU | `2.49 s` (`mlx`) vs `13.95 s` (`cpu`) |
+
+```bash
+# One-time Apple Silicon setup (uv + Rust toolchain required)
+uv venv --python python3 .venv
+uv pip install --python .venv/bin/python numpy pytest torch mlx
+bash c_api/build.sh neon
+
+# Example: cubeful 0-ply, cubeful 1-ply, or prob5 on M4 Pro (14 cores + MLX GPU)
+BG_ROUND_TIMING=1 .venv/bin/python train_batch.py --game-mode cubeful-money \
+  --resume best_models/cubeful_money_512_512_256_256.pt \
+  --num-episodes 40000 --episodes-per-round 4000 --batch-size 256 \
+  --workers 14 --device mlx --pipeline-collect --lr 6e-5 --save working_models/cf.pt
+```
+
 ## How It Works
 
 ### Training Pipeline
@@ -124,10 +157,10 @@ The commands below cover Python training, evaluation, and C API usage. For the A
 
 ### Requirements
 
-- Python 3.10–3.13 (`gnubg-nn` has no wheels for newer interpreters)
-- PyTorch + NumPy (+ `gnubg-nn` for evaluation vs GNU Backgammon), pinned in [`requirements.txt`](requirements.txt)
-- C compiler (optional): builds the C engine (~20× faster training) and C API (`c_api/`) on demand at first use; without it, scripts fall back to the Python path (`--python-api`)
-- GNU Backgammon 1.08.003 for the `gnubg-ext` opponent: install per [`experiments/head_to_head/README.md`](experiments/head_to_head/README.md)
+- **Apple Silicon (macOS arm64):** Python 3.10–3.14 with `torch`, `numpy`, `mlx`, `pytest`, plus Rust (`cargo`) and Clang (`xcode-select --install`) for the `neon` C-API backend (see [Apple Silicon Training](#apple-silicon-training-macos-arm64) and [docs/training-guide.md](docs/training-guide.md)).
+- **Linux / CUDA (upstream):** Python 3.10–3.13 (`gnubg-nn` has no wheels for newer interpreters) with PyTorch + NumPy (+ `gnubg-nn` for evaluation vs GNU Backgammon), pinned in [`requirements.txt`](requirements.txt).
+- C compiler (optional): builds the C engine (~20× faster training) and C API (`c_api/`) on demand at first use; without it, scripts fall back to the Python path (`--python-api`).
+- GNU Backgammon 1.08.003 for the `gnubg-ext` opponent: install per [`experiments/head_to_head/README.md`](experiments/head_to_head/README.md).
 
 ```bash
 # one-time setup; every `python` below is this venv's interpreter
@@ -214,7 +247,7 @@ The full pipeline is **DMP → cubeless money → cubeful money → 1-ply**. Leg
 
 Cubeful evaluation plays the real GNU Backgammon 1.08 binary over its external-player socket (`--model2 gnubg-ext`, `third_party_opponents/gnubg/gnubg_external.py`): gnubg picks its own checker plays and makes its native money-cube decisions (Jacoby).
 
-Checkpoint sides play through the C API (`simd` backend by default), matching Python agent decisions up to float near-ties. 2-ply sides and `--bf16` prob5 sides fall back to Python with a NOTE (`--python-api` forces Python; `--c-api` turns fallback into an error).
+Checkpoint sides play through the C API (`neon` backend by default on Apple Silicon, `simd` on x86-64), matching Python agent decisions up to float near-ties. 2-ply sides and `--bf16` prob5 sides fall back to Python with a NOTE (`--python-api` forces Python; `--c-api` turns fallback into an error).
 
 ```bash
 # 1. Best 4L cubeful model vs gnubg (real 1.08 binary, cubeful money, mEq/game)
@@ -264,6 +297,7 @@ Prints architecture, parameter count, encoder, and output mode of a saved `.pt` 
 ```bash
 pytest                                              # Python default tier (~8 min on 4 threads; no CUDA needed)
 pytest --slow                                       # full Python suite (or BG_TESTS_SLOW=1)
+pytest tests/test_apple_silicon_pipeline.py         # Apple Silicon threaded C collector & MLX GPU parity
 cargo test --release --manifest-path rust/Cargo.toml  # Apple Silicon Rust engine & parity tests
 ```
 
@@ -271,6 +305,10 @@ cargo test --release --manifest-path rust/Cargo.toml  # Apple Silicon Rust engin
 
 | Path | Description |
 |------|-------------|
+| `docs/training-guide.md` | Beginner-friendly user documentation explaining self-play RL, all training flags, local M4 Pro setup, and recipes |
+| `threaded_collect.py` | In-process dynamic-chunked threaded C collector for Apple Silicon P+E cores (L2-shared `Arc<Model>`) |
+| `mlx_trainer.py` | Compiled MLX Metal GPU master trainers (`--device mlx`) for `TDNetwork` and `ProbNetwork` |
+| `rust/puretd-capi-neon/` | C-ABI `staticlib` bridging `puretd-nn` to `c_api/backend_neon.c` (`libpuretd_neon.so`) |
 | `rust/puretd-search/` | Pure-Rust 0–2 ply expectimax engine, mmap bearoff store, 32 MiB cache, P-core / all-core rayon, match play (`prob5` + Kazaross-XG2 MET + Janowski), and 14-core truncated cubeful VR rollouts |
 | `rust/puretd-py/` | Localized PyO3/maturin Python harness (`puretd_rs`) for `play_models.py --rust-api`, `variance.py --backend rust`, and `pytest`; see [`rust/puretd-py/README.md`](rust/puretd-py/README.md) |
 | `rust/puretd-nn/` | Format-2 `BGNV` loader and 0-ULP batch-invariant sparse k-list NEON forward pass |
@@ -319,7 +357,7 @@ Paper tables → code, commands, and results: [EXPERIMENTS.md](EXPERIMENTS.md).
 
 ## Attribution
 
-PureTD, its training pipeline, models, and paper were written by **Alexander Strehl** ([alexstrehl/puretd](https://github.com/alexstrehl/puretd)), with coding assistance from Claude (Anthropic). The Apple Silicon Rust analysis engine (`rust/`, `tools/export_bgnv_stdlib.py`, and macOS Accelerate `bg_nply` support) in this fork is maintained by **Hendrik Reh**.
+PureTD, its training pipeline, models, and paper were written by **Alexander Strehl** ([alexstrehl/puretd](https://github.com/alexstrehl/puretd)), with coding assistance from Claude (Anthropic). The Apple Silicon Rust analysis engine (`rust/`, `tools/export_bgnv_stdlib.py`, macOS Accelerate `bg_nply` support) and Apple Silicon training pipeline (`rust/puretd-capi-neon`, `threaded_collect.py`, `mlx_trainer.py`) in this fork are maintained by **Hendrik Reh**.
 
 Inspired by and references:
 - **Øystein Schønning-Johansen**: discussions, bugs found in the backgammon engine, and the conceptual fix treating cube actions as state transitions

@@ -43,6 +43,7 @@ from modes import GameMode, cube_perspective
 from pool_guard import (PoolWatch, WorkerDied, announce_restart,
                         max_pool_restarts, shutdown_pool, GuardedPool)
 import row_transport
+import threaded_collect
 
 
 # Safety bound on self-play episode length, in plies (turns).
@@ -681,6 +682,7 @@ class Trainer:
         optimizer_cls: type = torch.optim.Adam,
         optimizer_kwargs: Optional[dict] = None,
         grad_clip: Optional[float] = None,
+        device: Optional[str] = None,
     ):
         """
         Args:
@@ -689,8 +691,16 @@ class Trainer:
             optimizer_cls: default Adam; SGD for online TD(0).
             optimizer_kwargs: forwarded to the optimizer.
             grad_clip: max gradient norm. None disables clipping.
+            device: master training device override (e.g. 'mlx'). Defaults to
+                `agent.device`.
         """
         self.agent = agent
+        self.train_device = (
+            str(device) if device is not None else str(getattr(agent, "device", "cpu"))
+        )
+        self._optimizer_cls = optimizer_cls
+        self._optimizer_kwargs = dict(optimizer_kwargs or {})
+        self._mlx_trainer = None
         self.optimizer = build_optimizer(
             optimizer_cls,
             agent.network.parameters(),
@@ -918,9 +928,10 @@ class Trainer:
         if _dump_dir:
             os.makedirs(_dump_dir, exist_ok=True)
 
-        # BG_COLLECT_SHM / BG_TRAIN_CUDA_GRAPH, read (and validated)
-        # before any process starts.
+        # BG_COLLECT_SHM / BG_COLLECT_THREADS / BG_TRAIN_CUDA_GRAPH, read
+        # (and validated) before any process starts.
         shm_env = row_transport.enabled()
+        threads_env = threaded_collect.enabled(shm_explicit=row_transport.explicit())
         graph_env = mode_from_env()
 
         # C collector: preconditions, the library (built on demand), then
@@ -1106,7 +1117,13 @@ class Trainer:
         # Signal handlers installed by this call (shared-context path),
         # restored in the finally.
         _prev_handlers = {}
-        if vec_active and vec_shared:
+        thread_collector = None
+        if c_active and workers > 1 and not vec_active and threads_env:
+            thread_collector = threaded_collect.ThreadedCollector(
+                workers, c_collect_backend,
+            )
+            pool = None
+        elif vec_active and vec_shared:
             # Eval-server process(es) own the net on the GPU. Each worker
             # claims its shared-memory slot in the pool initializer, so
             # the pool must not recycle processes.
@@ -1365,20 +1382,34 @@ class Trainer:
         ph = {}
 
         # Pipeline pre-roll: start round 0's collect before the loop.
-        use_pipeline = pipeline_collect and pool is not None and not vec_active
+        use_pipeline = (
+            pipeline_collect
+            and (pool is not None or thread_collector is not None)
+            and not vec_active
+        )
         if use_pipeline:
             print("  pipelined collection: ON (round N+1 collects during "
                   "round N's training step)", flush=True)
 
-        # Row transport, C collector (row_transport.py): shared-memory
-        # arenas (one per round in flight; BG_COLLECT_SHM unset or 1, the
-        # default), or the pool pipe (BG_COLLECT_SHM=0).
+        # Row transport, C collector (threaded_collect.py / row_transport.py):
+        # in-process thread pool (default on macOS), shared-memory arenas
+        # (BG_COLLECT_SHM unset or 1 on Linux / explicit), or pool pipe.
         shm = None
         if c_active and pool is not None and shm_env:
             shm = row_transport.ShmTransport(
                 input_size, slots=2 if use_pipeline else 1)
         if c_active:
-            if shm is not None:
+            if thread_collector is not None:
+                transport = "threads"
+                _ch = threaded_collect.default_chunk_eps(
+                    min(episodes_per_round, num_episodes), workers, oneply)
+                _how_flag = (f"{threaded_collect.ENV}=1"
+                             if threaded_collect.explicit()
+                             else f"the default on macOS, {threaded_collect.ENV}=0 "
+                                  f"for multiprocessing")
+                how = (f"in-process thread pool ({workers} threads, dynamic "
+                       f"chunks of {_ch} eps; {_how_flag})")
+            elif shm is not None:
                 transport = "shm"
                 how = (f"shared-memory arenas ("
                        + (f"{row_transport.ENV}=1" if row_transport.explicit()
@@ -1398,17 +1429,33 @@ class Trainer:
         if shm_env and row_transport.explicit() and shm is None:
             # The default stays quiet where it does not apply.
             why = ("the Python collector" if not c_active
+                   else f"{threaded_collect.ENV}=1 uses in-process threads"
+                   if thread_collector is not None
                    else "--workers 1 collects in the master")
             print(f"  NOTE: {row_transport.ENV}=1 ignored ({why}); rows "
                   f"{'stay in-process' if c_active else 'go through the pool pipe'}.",
                   flush=True)
+
+        def _submit_threaded(r_size: int, r_idx: int):
+            h = thread_collector.submit_round(
+                _c_export(r_idx), r_size, rng,
+                oneply=oneply,
+                jacoby=bool(getattr(mode, "jacoby", False)),
+                max_plies=max_episode_plies,
+            )
+            round_seeds[r_idx] = h.seeds
+            return h
+
         pending = None
         pending_round_size = 0
         if use_pipeline:
             pending_round_size = min(episodes_per_round, num_episodes)
-            pending = pool.map_async(
-                _collect_worker, _build_worker_args(pending_round_size, 0),
-            )
+            if thread_collector is not None:
+                pending = _submit_threaded(pending_round_size, 0)
+            else:
+                pending = pool.map_async(
+                    _collect_worker, _build_worker_args(pending_round_size, 0),
+                )
 
         def _collect_round(round_size, round_idx, pending):
             """One round's collection -> (enc_chunks, tgt_chunks,
@@ -1437,7 +1484,26 @@ class Trainer:
                 return discarded
 
             n_discarded = 0
-            if vec_active:
+            if thread_collector is not None:
+                if use_pipeline:
+                    if pending is None:
+                        pending = _submit_threaded(round_size, round_idx)
+                    next_pending = None
+                    _t_submit = time.perf_counter()
+                    if round_idx + 1 < num_rounds:
+                        next_round_size = min(
+                            episodes_per_round,
+                            num_episodes - (episodes_played + round_size),
+                        )
+                        next_pending = _submit_threaded(
+                            next_round_size, round_idx + 1)
+                    ph["submit"] = time.perf_counter() - _t_submit
+                    enc_chunks, tgt_chunks, n_discarded, worker_rows = pending.get()
+                    pending = next_pending
+                else:
+                    handle = _submit_threaded(round_size, round_idx)
+                    enc_chunks, tgt_chunks, n_discarded, worker_rows = handle.get()
+            elif vec_active:
                 # Same (enc, tgt, n_discarded) result as
                 # _collect_worker.
                 from vectorized_collect import vectorized_collect_worker
@@ -1516,6 +1582,24 @@ class Trainer:
 
             return enc_chunks, tgt_chunks, n_discarded, pending, worker_rows
 
+        # MLX Apple Silicon GPU master step (--device mlx): compiled Metal
+        # forward+loss+backward+Adam/SGD over unified memory while keeping the
+        # PyTorch network on CPU for checkpoints and C-collector exports.
+        mlx_trainer = None
+        if self.train_device == "mlx":
+            if self._mlx_trainer is None:
+                from mlx_trainer import MlxTDTrainer
+                self._mlx_trainer = MlxTDTrainer(
+                    self.agent.network,
+                    lr=start_lr,
+                    optimizer_cls=self._optimizer_cls,
+                    optimizer_kwargs=self._optimizer_kwargs,
+                    grad_clip=self.grad_clip,
+                )
+            mlx_trainer = self._mlx_trainer
+            print(f"  MLX GPU master: ON (mx.compile, "
+                  f"eval_every={mlx_trainer.eval_every})", flush=True)
+
         # BG_TRAIN_CUDA_GRAPH (unset or 1 = on, the default; 0 = off):
         # replay full batches of the train step from a CUDA graph
         # (cuda_graph_step.py). Bitwise equal to train_step_dev; implies
@@ -1562,6 +1646,8 @@ class Trainer:
                 if end_lr is not None or warmup_cycles > 0:
                     for pg in self.optimizer.param_groups:
                         pg["lr"] = current_lr
+                    if mlx_trainer is not None:
+                        mlx_trainer.set_lr(current_lr)
 
                 # ── Collect this round into (encodings, targets) ───
                 ph.clear()
@@ -1698,6 +1784,13 @@ class Trainer:
                     _t_steps = time.perf_counter()
                     ph["perm"] += _t_steps - _t
                     ph.setdefault("t_steps0", _t_steps)
+                    if mlx_trainer is not None:
+                        round_losses = mlx_trainer.train_epoch(
+                            pool_enc, pool_tgt, perm, batch_size,
+                        )
+                        losses.extend(round_losses)
+                        ph["steps"] += time.perf_counter() - _t_steps
+                        continue
                     if pool_on_dev:
                         round_losses = []
                         for start in range(0, n, batch_size):
@@ -1720,6 +1813,8 @@ class Trainer:
                             self.train_step_nosync(batch_e, batch_t))
                     losses.extend(torch.stack(round_losses).tolist())
                     ph["steps"] += time.perf_counter() - _t_steps
+                if mlx_trainer is not None:
+                    mlx_trainer.sync_to_torch(self.agent.network)
 
                 if metrics_out is not None:
                     metrics_out.setdefault("train_times", []).append(
@@ -1769,6 +1864,8 @@ class Trainer:
                         next_save += save_every
 
         finally:
+            if thread_collector is not None:
+                thread_collector.close()
             if pool is not None:
                 if sys.exc_info()[0] is None:
                     pool.close()

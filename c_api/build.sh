@@ -44,7 +44,7 @@ if [ "$named" -eq 0 ]; then backends=(ref simd neon cblas torch); fi
 built=()
 skipped=()
 objdirs=()
-trap 'rm -rf "${objdirs[@]}" "$OUT"/.tmp.$$.*' EXIT
+trap 'rm -rf ${objdirs[@]+"${objdirs[@]}"} "$OUT"/.tmp.$$.*' EXIT
 for b in "${backends[@]}"; do
     bf="backend_$b.build.sh"
     if [ ! -f "$bf" ]; then echo "[$b] skip: no $bf"; skipped+=("$b"); continue; fi

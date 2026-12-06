@@ -65,6 +65,7 @@ from encoding import (
 from model import (ProbNetwork, prob5_to_equity, prob5_postprocess,
                    suggested_depth_expand_eps)
 import row_transport
+import threaded_collect
 from c_api.puretd_py import BACKENDS as CAPI_BACKENDS, PLAY_BACKEND as DEFAULT_C_COLLECT_BACKEND
 from cuda_graph_step import (ENV as GRAPH_ENV, GraphedTrainStep, StepSpec,
                              env_explicit as graph_env_explicit,
@@ -1149,7 +1150,8 @@ def train(
     BG_ROUND_PHASES=1 one dict of phase seconds per round
     ("round_phases").
     """
-    optimizer = build_optimizer(
+    mlx_active = (str(device) == "mlx")
+    optimizer = None if mlx_active else build_optimizer(
         torch.optim.Adam, net.parameters(), lr=lr, device=device,
     )
     if net.raw_logits:
@@ -1182,10 +1184,11 @@ def train(
             "(the C collector runs its own forwards; the server only serves "
             "the Python collector). Drop one of the two flags.")
 
-    # BG_TRAIN_CUDA_GRAPH / BG_COLLECT_SHM, read (and validated) before any
-    # process starts.
+    # BG_TRAIN_CUDA_GRAPH / BG_COLLECT_SHM / BG_COLLECT_THREADS, read (and
+    # validated) before any process starts.
     graph_env = mode_from_env()
     shm_env = row_transport.enabled()
+    threads_env = threaded_collect.enabled(shm_explicit=row_transport.explicit())
 
     # C collector: preconditions, the library (built on demand), then one
     # probe open (a kind mismatch fails here, before the pool starts).
@@ -1496,7 +1499,14 @@ def train(
                             context=mp.get_context("spawn"))
                 if workers > 1 else None)
 
-    pool = _new_pool(eval_server)
+    thread_collector = None
+    if c_active and workers > 1 and not vectorized_collect and eval_server is None and threads_env:
+        thread_collector = threaded_collect.ThreadedCollector(
+            workers, c_collect_backend,
+        )
+        pool = None
+    else:
+        pool = _new_pool(eval_server)
     if eval_server is not None:
         # SIGTERM runs neither `finally` nor atexit, which would leave
         # the server alive holding VRAM. Order matters: pool first (else
@@ -1621,23 +1631,32 @@ def train(
             "no worker is mid-request, but pipelining keeps the next round's "
             "workers running across that push. Pick one."
         )
-    use_pipeline = pipeline_collect and pool is not None
-    if pipeline_collect and pool is None:
+    use_pipeline = pipeline_collect and (pool is not None or thread_collector is not None)
+    if pipeline_collect and pool is None and thread_collector is None:
         print("  NOTE: --pipeline-collect ignored (needs --workers > 1)")
     elif use_pipeline:
         print("  pipelined collection: ON (round N+1 collects during "
               "round N's training step)")
 
-    # Row transport, C collector (row_transport.py, as in trainer.py):
-    # shared-memory arenas (one per round in flight; BG_COLLECT_SHM unset
-    # or 1, the default), or the pool pipe (BG_COLLECT_SHM=0).
+    # Row transport, C collector (threaded_collect.py / row_transport.py):
+    # in-process thread pool (default on macOS), shared-memory arenas, or pipe.
     shm = None
     if c_active and pool is not None and shm_env:
         shm = row_transport.ShmTransport(
             net.input_size, slots=2 if use_pipeline else 1,
             out_dim=NUM_OUTPUTS)
     if c_active:
-        if shm is not None:
+        if thread_collector is not None:
+            transport = "threads"
+            _ch = threaded_collect.default_chunk_eps(
+                min(episodes_per_round, num_episodes), workers, oneply)
+            _how_flag = (f"{threaded_collect.ENV}=1"
+                         if threaded_collect.explicit()
+                         else f"the default on macOS, {threaded_collect.ENV}=0 "
+                              f"for multiprocessing")
+            how = (f"in-process thread pool ({workers} threads, dynamic "
+                   f"chunks of {_ch} eps; {_how_flag})")
+        elif shm is not None:
             transport = "shm"
             how = (f"shared-memory arenas ("
                    + (f"{row_transport.ENV}=1" if row_transport.explicit()
@@ -1657,6 +1676,8 @@ def train(
     if shm_env and row_transport.explicit() and shm is None:
         # The default stays quiet where it does not apply.
         why = ("the Python collector" if not c_active
+               else f"{threaded_collect.ENV}=1 uses in-process threads"
+               if thread_collector is not None
                else "--workers 1 collects in the master")
         print(f"  NOTE: {row_transport.ENV}=1 ignored ({why}); rows "
               f"{'stay in-process' if c_active else 'go through the pool pipe'}.",
@@ -1668,12 +1689,35 @@ def train(
     phases_on = os.environ.get("BG_ROUND_PHASES") == "1"
     ph = {}
 
+    def _submit_threaded(size: int, r_idx: int):
+        h = thread_collector.submit_round(
+            _c_export(r_idx), size, rng,
+            oneply=oneply,
+            jacoby=False,
+            max_plies=max_episode_plies,
+        )
+        round_seeds[r_idx] = h.seeds
+        return h
+
     pending = None
     if use_pipeline:
-        pending = pool.map_async(
-            _collect_worker,
-            _build_worker_args(min(episodes_per_round, num_episodes), 0),
+        first_size = min(episodes_per_round, num_episodes)
+        if thread_collector is not None:
+            pending = _submit_threaded(first_size, 0)
+        else:
+            pending = pool.map_async(
+                _collect_worker,
+                _build_worker_args(first_size, 0),
+            )
+
+    mlx_trainer = None
+    if mlx_active:
+        from mlx_trainer import MlxProb5Trainer
+        mlx_trainer = MlxProb5Trainer(
+            net, lr=lr, pw_weight=pw_weight, use_mse=use_mse,
         )
+        print(f"  MLX GPU master: ON (mx.compile, "
+              f"eval_every={mlx_trainer.eval_every})", flush=True)
 
     # ── The train step ────────────────────────────────────────────────
     # _train_step, or under BG_TRAIN_CUDA_GRAPH (unset or 1 = on, the
@@ -1724,6 +1768,26 @@ def train(
         worker_rows: the rows of each worker's result, in worker order
         (BG_COLLECT_DUMP). BG_COLLECT_SHM: the chunks are views of the
         round's slabs."""
+        if thread_collector is not None:
+            if use_pipeline:
+                if pending is None:
+                    pending = _submit_threaded(round_size, round_idx)
+                next_pending = None
+                _t_submit = time.perf_counter()
+                if round_idx + 1 < num_rounds:
+                    next_size = min(
+                        episodes_per_round,
+                        num_episodes - (episodes_played + round_size),
+                    )
+                    if next_size > 0:
+                        next_pending = _submit_threaded(next_size, round_idx + 1)
+                ph["submit"] = time.perf_counter() - _t_submit
+                enc_chunks, tgt_chunks, n_disc, worker_rows = pending.get()
+                pending = next_pending
+            else:
+                handle = _submit_threaded(round_size, round_idx)
+                enc_chunks, tgt_chunks, n_disc, worker_rows = handle.get()
+            return enc_chunks, tgt_chunks, pending, worker_rows, n_disc
         if pool is None and c_active:
             # Single-process C: the round on a seed drawn from the run RNG.
             weights = _CWeights(_c_export(round_idx), c_collect_backend)
@@ -1812,8 +1876,11 @@ def train(
             if warmup_cycles > 0 and round_idx < warmup_cycles:
                 warmup_frac = (round_idx + 1) / warmup_cycles
                 cur_lr = cur_lr * (0.1 + 0.9 * warmup_frac)
-            for pg in optimizer.param_groups:
-                pg["lr"] = cur_lr
+            if mlx_trainer is not None:
+                mlx_trainer.set_lr(cur_lr)
+            else:
+                for pg in optimizer.param_groups:
+                    pg["lr"] = cur_lr
 
             # ── Collect ───────────────────────────────────────────
             ph.clear()
@@ -1911,60 +1978,80 @@ def train(
 
             # ── Train: shuffle + per-output loss ──────────────────
             t_t0 = time.perf_counter()
-            if loss_fn is None:
-                loss_fn, graph_step = _make_train_step()
-            if graph_step is not None:
-                graph_step.bind()       # net.to(device), into the graph's storage
+            if mlx_trainer is not None:
+                _t = time.perf_counter()
+                ph["bind"] = _t - t_t0
+                ph["h2d"] = 0.0
+                _t_perm = time.perf_counter()
+                perm_np = torch.randperm(n).numpy()
+                _t_steps = time.perf_counter()
+                ph["perm"] = _t_steps - _t_perm
+                batch_losses, per_out_avg = mlx_trainer.train_round(
+                    pool_enc, pool_tgt, perm_np, batch_size,
+                )
+                n_batches = len(batch_losses)
+                total_loss = sum(batch_losses)
+                _t = time.perf_counter()
+                ph["steps"] = _t - _t_steps
+                mlx_trainer.sync_to_torch(net)
+                t_train = time.perf_counter() - t_t0
+                ph["unbind"] = time.perf_counter() - _t
+                avg_loss = total_loss / max(n_batches, 1)
             else:
-                net.to(device)
-            net.train()
-            _t = time.perf_counter()
-            ph["bind"] = _t - t_t0
-            if shm_direct:
-                # Pinned slabs -> the device pool (the tensors the
-                # concatenate + .to(device) below gives).
-                x_all, y_all = shm.to_device(*slab_chunks, device)
-                slab_chunks = None
-            else:
-                x_all = torch.from_numpy(pool_enc).to(device)
-                y_all = torch.from_numpy(pool_tgt).to(device)
-            if phases_on and str(device).startswith("cuda"):
-                torch.cuda.synchronize(device)
-            _t_perm = time.perf_counter()
-            ph["h2d"] = _t_perm - _t
-            perm = torch.randperm(n, device=device)
-            _t_steps = time.perf_counter()
-            ph["perm"] = _t_steps - _t_perm
-
-            per_output_sum = torch.zeros(NUM_OUTPUTS, device=device)
-            round_losses = []
-            for start in range(0, n, batch_size):
-                idx = perm[start:start + batch_size]
+                if loss_fn is None:
+                    loss_fn, graph_step = _make_train_step()
                 if graph_step is not None:
-                    loss, per_out = graph_step.step(x_all, y_all, idx)
+                    graph_step.bind()       # net.to(device), into the graph's storage
                 else:
-                    loss, per_out = _train_step(net, optimizer, loss_fn,
-                                                x_all[idx], y_all[idx])
-                round_losses.append(loss)
-                per_output_sum += per_out
-            n_batches = len(round_losses)
-            # One host sync per round, not per batch: the same
-            # float32 values, summed in the same order.
-            batch_losses = torch.stack(round_losses).tolist()
-            total_loss = 0.0
-            for v in batch_losses:
-                total_loss += v
-            _t = time.perf_counter()
-            ph["steps"] = _t - _t_steps
+                    net.to(device)
+                net.train()
+                _t = time.perf_counter()
+                ph["bind"] = _t - t_t0
+                if shm_direct:
+                    # Pinned slabs -> the device pool (the tensors the
+                    # concatenate + .to(device) below gives).
+                    x_all, y_all = shm.to_device(*slab_chunks, device)
+                    slab_chunks = None
+                else:
+                    x_all = torch.from_numpy(pool_enc).to(device)
+                    y_all = torch.from_numpy(pool_tgt).to(device)
+                if phases_on and str(device).startswith("cuda"):
+                    torch.cuda.synchronize(device)
+                _t_perm = time.perf_counter()
+                ph["h2d"] = _t_perm - _t
+                perm = torch.randperm(n, device=device)
+                _t_steps = time.perf_counter()
+                ph["perm"] = _t_steps - _t_perm
 
-            if graph_step is not None:
-                graph_step.unbind()
-            net.to("cpu")
-            t_train = time.perf_counter() - t_t0
-            ph["unbind"] = time.perf_counter() - _t
+                per_output_sum = torch.zeros(NUM_OUTPUTS, device=device)
+                round_losses = []
+                for start in range(0, n, batch_size):
+                    idx = perm[start:start + batch_size]
+                    if graph_step is not None:
+                        loss, per_out = graph_step.step(x_all, y_all, idx)
+                    else:
+                        loss, per_out = _train_step(net, optimizer, loss_fn,
+                                                    x_all[idx], y_all[idx])
+                    round_losses.append(loss)
+                    per_output_sum += per_out
+                n_batches = len(round_losses)
+                # One host sync per round, not per batch: the same
+                # float32 values, summed in the same order.
+                batch_losses = torch.stack(round_losses).tolist()
+                total_loss = 0.0
+                for v in batch_losses:
+                    total_loss += v
+                _t = time.perf_counter()
+                ph["steps"] = _t - _t_steps
 
-            avg_loss = total_loss / max(n_batches, 1)
-            per_out_avg = (per_output_sum / max(n_batches, 1)).cpu().numpy()
+                if graph_step is not None:
+                    graph_step.unbind()
+                net.to("cpu")
+                t_train = time.perf_counter() - t_t0
+                ph["unbind"] = time.perf_counter() - _t
+
+                avg_loss = total_loss / max(n_batches, 1)
+                per_out_avg = (per_output_sum / max(n_batches, 1)).cpu().numpy()
             if metrics_out is not None:
                 metrics_out.setdefault("batch_losses", []).extend(batch_losses)
                 metrics_out.setdefault("per_output", []).append(per_out_avg)
@@ -2025,6 +2112,8 @@ def train(
                 print(f"    -> checkpoint saved to {ck_path}")
 
     finally:
+        if thread_collector is not None:
+            thread_collector.close()
         if pool is not None:
             if sys.exc_info()[0] is None:
                 pool.close()

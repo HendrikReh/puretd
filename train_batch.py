@@ -399,7 +399,8 @@ def main():
         torch.manual_seed(args.torch_seed)
 
     net = build_network(args)
-    agent = TDAgent(net, device=args.device, oneply=args.oneply_acting,
+    agent_device = "cpu" if args.device == "mlx" else args.device
+    agent = TDAgent(net, device=agent_device, oneply=args.oneply_acting,
                     boltzmann_temp=args.boltzmann_temp)
     mode = build_mode(args.game_mode, jacoby=args.jacoby)
 
@@ -431,6 +432,7 @@ def main():
         optimizer_cls=optimizer_cls,
         optimizer_kwargs=optimizer_kwargs,
         grad_clip=args.grad_clip,
+        device=args.device,
     )
 
     print(
