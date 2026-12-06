@@ -739,6 +739,12 @@ def estimate_job(
         py = _python_bin(repo_root, use_rust_venv=use_rust)
         eval_workers = min(10, workers) if use_rust else workers
         var_mode = "cubeful-money" if game_mode == "cubeful-money" else "cubeless-money"
+        out_npz = save_path
+        if not out_npz:
+            if metrics_log_path:
+                out_npz = str(Path(metrics_log_path).with_name("variance_results.npz"))
+            else:
+                out_npz = "logs/vr_eval.npz"
         argv = [
             py, str(repo_root / "experiments" / "head_to_head" / "variance.py"),
             "--backend", backend,
@@ -749,7 +755,12 @@ def estimate_job(
             "--reference", ref_p or "",
             "--pairs", str(pairs),
             "--workers", str(eval_workers),
+            "--out", out_npz,
         ]
+        if payload.get("pair_start") not in (None, ""):
+            argv.extend(["--pair-start", str(max(0, int(float(payload["pair_start"]))))])
+        if payload.get("seed") not in (None, ""):
+            argv.extend(["--seed", str(int(float(payload["seed"])))])
         if use_rust:
             argv.extend(["--rust-threads", "1", "--rust-cache-mb", "16"])
             if plies1 > 0:
