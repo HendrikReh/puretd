@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use puretd_nn::{flip_prob5_f64, prob5_postprocess, EvalScratch, Model, BASE_FEATURES_196};
+use puretd_nn::{flip_prob5_f64, EvalScratch, Model, BASE_FEATURES_196};
 use puretd_sys::{BoardState, Play};
 use rayon::prelude::*;
 
@@ -20,7 +20,7 @@ use crate::bearoff_api::BearoffLookup;
 use crate::cache::{CacheKey, CacheValue};
 use crate::engine::{Engine, MAX_DEPTH};
 use crate::expand::{expand21_dedup, expand_roll_root, pack_board, ExpandScratch, DICE_WEIGHTS};
-use crate::leaves::eval_prob5_net_single;
+use crate::leaves::{eval_prob5_net_single, prob5_postprocess_board};
 use crate::met::{
     fold_match_cube, match_cube_decision, match_janowski_mwc, match_janowski_mwc_folded,
     mwc_to_emg_unit, MatchContext,
@@ -226,10 +226,7 @@ fn eval_match_prob5_single(
     eval_scratch: &mut EvalScratch,
 ) -> [f64; 5] {
     if let Some(bo) = bearoff {
-        if let Some(p0) = bo.ts_win_prob(board) {
-            return [p0, 0.0, 0.0, 0.0, 0.0];
-        }
-        if let Some(p) = bo.exact_probs5(board) {
+        if let Some((p, _)) = bo.exact_prob5_with_ts(board) {
             return p;
         }
     }
@@ -272,10 +269,7 @@ fn eval_match_prob5_batch(
         handled_by_bo.resize(n, false);
         n_nn = 0;
         for (i, b) in boards.iter().enumerate() {
-            if let Some(p0) = bo.ts_win_prob(b) {
-                probs_out[i] = [p0, 0.0, 0.0, 0.0, 0.0];
-                handled_by_bo[i] = true;
-            } else if let Some(p) = bo.exact_probs5(b) {
+            if let Some((p, _)) = bo.exact_prob5_with_ts(b) {
                 probs_out[i] = p;
                 handled_by_bo[i] = true;
             } else {
@@ -301,12 +295,8 @@ fn eval_match_prob5_batch(
                 raw_out[base + 3],
                 raw_out[base + 4],
             ];
-            let sanity = if board_sanity {
-                Some(&feats196[i * BASE_FEATURES_196..(i + 1) * BASE_FEATURES_196])
-            } else {
-                None
-            };
-            let (clamped, _) = prob5_postprocess(raw, sanity);
+            let sanity = board_sanity.then_some(&boards[i]);
+            let (clamped, _) = prob5_postprocess_board(raw, sanity);
             probs_out[i] = [
                 clamped[0] as f64,
                 clamped[1] as f64,
@@ -339,12 +329,8 @@ fn eval_match_prob5_batch(
                 raw_out[base + 3],
                 raw_out[base + 4],
             ];
-            let sanity = if board_sanity {
-                Some(&compact_feats[ci * BASE_FEATURES_196..(ci + 1) * BASE_FEATURES_196])
-            } else {
-                None
-            };
-            let (clamped, _) = prob5_postprocess(raw, sanity);
+            let sanity = board_sanity.then_some(&boards[orig_i]);
+            let (clamped, _) = prob5_postprocess_board(raw, sanity);
             probs_out[orig_i] = [
                 clamped[0] as f64,
                 clamped[1] as f64,

@@ -10,8 +10,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use puretd_nn::{
-    prob5_impossible_mask, CubeContext, CubePerspective, EngineKind, EvalScratch, Model,
-    OutputMode, BASE_FEATURES_196,
+    prob5_impossible_mask, prob5_impossible_mask_board, CubeContext, CubePerspective, EngineKind,
+    EvalScratch, Model, OutputMode, BASE_FEATURES_196,
 };
 use puretd_sys::oracle::{OracleBgcEngine, OracleNnModel};
 use puretd_sys::{
@@ -285,14 +285,21 @@ fn prob5_clamps_board_sanity_and_equity5_match_oracle_bgc_and_janowski() {
     for (i, board) in boards.iter().enumerate() {
         let feat: &[f32; 196] = feats_196[i * 196..(i + 1) * 196].try_into().unwrap();
 
-        // 1. Exact impossible-mask parity against C `prob5_impossible_mask`.
+        // 1. Exact impossible-mask parity against C `prob5_impossible_mask` (both float & integer board paths).
         let rust_mask = prob5_impossible_mask(feat);
+        let board_bits =
+            prob5_impossible_mask_board(&board.points, board.bar, board.off, board.turn);
         let c_mask = prob5_impossible_mask_one(feat);
         for j in 0..4 {
             assert_eq!(
                 u8::from(rust_mask[j]),
                 c_mask[j],
                 "prob5_impossible_mask mismatch at row {i} slot {j}"
+            );
+            assert_eq!(
+                (board_bits >> j) & 1,
+                c_mask[j],
+                "prob5_impossible_mask_board mismatch at row {i} slot {j}"
             );
         }
         if rust_mask.iter().any(|&b| b) {

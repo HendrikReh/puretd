@@ -39,25 +39,36 @@ use std::arch::aarch64::*;
 
 /// Default rows per L2-resident chunk in `forward_batch` (for `max_dim < 768`).
 ///
-/// `144` is divisible by `2`, `3`, `4`, and `6`, keeping per-thread working scratch
-/// around ~1.0 MB so 10 P-cores plus a 2.25 MB 4-layer model fit comfortably inside
+/// `144` is divisible by `2`, `3`, `4`, `6`, `8`, `9`, and `16`, keeping per-thread working
+/// scratch around ~1.0 MB so 10 P-cores plus a 2.25 MB 4-layer model fit comfortably inside
 /// Apple M4 Pro's 16 MB shared L2 cache.
 pub const CHUNK_ROWS: usize = 144;
 
-/// L2-resident chunk size for wide networks (`max_dim >= 768`, e.g. 5L `[768,768,512,256,256]`).
+/// L2-resident chunk size for wide networks (`768 <= max_dim < 1024`, e.g. 5L `[768,768,512,256,256]`).
 ///
 /// `72` is divisible by `2`, `3`, `4`, `6`, `8`, and `9`, halving per-thread live scratch
 /// so 10 P-cores + wide weights stay inside Apple M4 Pro's 16 MB shared L2 cache
 /// (~10.6 MB vs ~15.9 MB) while preserving 0-ULP bit-exactness.
 pub const WIDE_CHUNK_ROWS: usize = 72;
 
+/// L2-resident chunk size for ultra-wide networks (`max_dim >= 1024`).
+///
+/// `48` is divisible by `2`, `3`, `4`, `6`, `8`, `12`, and `16`, keeping 10 P-cores +
+/// `1024`-wide weights cleanly inside Apple M4 Pro's 16 MB shared L2 cache.
+pub const CHUNK_1024: usize = 48;
+
 /// Hidden-width threshold above which [`chunk_rows_for_dim`] selects [`WIDE_CHUNK_ROWS`].
 pub const WIDE_DIM_THRESHOLD: usize = 768;
+
+/// Hidden-width threshold above which [`chunk_rows_for_dim`] selects [`CHUNK_1024`].
+pub const ULTRA_WIDE_DIM_THRESHOLD: usize = 1024;
 
 /// Adaptive L2-friendly chunk size for a model's maximum layer width.
 #[inline]
 pub const fn chunk_rows_for_dim(max_dim: usize) -> usize {
-    if max_dim >= WIDE_DIM_THRESHOLD {
+    if max_dim >= ULTRA_WIDE_DIM_THRESHOLD {
+        CHUNK_1024
+    } else if max_dim >= WIDE_DIM_THRESHOLD {
         WIDE_CHUNK_ROWS
     } else {
         CHUNK_ROWS
@@ -653,21 +664,77 @@ unsafe fn pack_mr3_neon(
 // Zero-Spill NEON Panel Microkernels (PANEL_WIDTH = 32)
 // ============================================================================
 
-/// Epilogue helper: add bias, apply ReLU if `RELU == true`, and store 32 floats.
+/// Compile-time fused epilogue activation modes (0-ULP bit-identical to scalar).
+#[cfg(target_arch = "aarch64")]
+const ACT_NONE: u8 = 0;
+#[cfg(target_arch = "aarch64")]
+const ACT_RELU: u8 = 1;
+#[cfg(target_arch = "aarch64")]
+const ACT_LEAKY_RELU: u8 = 2;
+#[cfg(target_arch = "aarch64")]
+const ACT_HARDSIGMOID: u8 = 3;
+
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-unsafe fn store_panel32_row<const RELU: bool>(
-    acc: [float32x4_t; 8],
-    bp: *const f32,
-    dst: *mut f32,
-) {
-    let zero = vdupq_n_f32(0.0);
+const fn act_to_fused_mode(act: Activation) -> u8 {
+    match act {
+        Activation::Relu => ACT_RELU,
+        Activation::LeakyRelu => ACT_LEAKY_RELU,
+        Activation::Hardsigmoid => ACT_HARDSIGMOID,
+        Activation::Sigmoid | Activation::Tanh => ACT_NONE,
+    }
+}
+
+/// Apply fused NEON activation to one `float32x4_t` vector (0-ULP bit-identical
+/// to `apply_activation_scalar`).
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn apply_act_vec<const ACT: u8>(y: float32x4_t) -> float32x4_t {
+    match ACT {
+        ACT_RELU => vmaxq_f32(y, vdupq_n_f32(0.0)),
+        ACT_LEAKY_RELU => {
+            let zero = vdupq_n_f32(0.0);
+            let mask = vcgtq_f32(y, zero);
+            let neg = vmulq_n_f32(y, 0.01f32);
+            vbslq_f32(mask, y, neg)
+        }
+        ACT_HARDSIGMOID => {
+            // Exact IEEE-754 RNE match for `if x <= -3.0 { 0.0 } else if x >= 3.0 { 1.0 } else { x / 6.0 + 0.5 }`.
+            let zero = vdupq_n_f32(0.0);
+            let one = vdupq_n_f32(1.0);
+            let neg_three = vdupq_n_f32(-3.0);
+            let pos_three = vdupq_n_f32(3.0);
+            let six = vdupq_n_f32(6.0);
+            let half = vdupq_n_f32(0.5);
+            let mid = vaddq_f32(vdivq_f32(y, six), half);
+            let le_m3 = vcleq_f32(y, neg_three);
+            let ge_p3 = vcgeq_f32(y, pos_three);
+            vbslq_f32(le_m3, zero, vbslq_f32(ge_p3, one, mid))
+        }
+        _ => y,
+    }
+}
+
+/// Dispatch helper to invoke a `const ACT: u8`-generic function from a runtime `act_mode`.
+#[cfg(target_arch = "aarch64")]
+macro_rules! dispatch_act {
+    ($act_mode:expr, $f:ident, $($arg:expr),* $(,)?) => {{
+        match $act_mode {
+            ACT_RELU => $f::<ACT_RELU>($($arg),*),
+            ACT_LEAKY_RELU => $f::<ACT_LEAKY_RELU>($($arg),*),
+            ACT_HARDSIGMOID => $f::<ACT_HARDSIGMOID>($($arg),*),
+            _ => $f::<ACT_NONE>($($arg),*),
+        }
+    }};
+}
+
+/// Epilogue helper: add bias, apply fused activation `ACT`, and store 32 floats.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn store_panel32_row<const ACT: u8>(acc: [float32x4_t; 8], bp: *const f32, dst: *mut f32) {
     macro_rules! st {
         ($i:expr, $off:expr) => {{
-            let mut y = vaddq_f32(acc[$i], vld1q_f32(bp.add($off)));
-            if RELU {
-                y = vmaxq_f32(y, zero);
-            }
+            let y = apply_act_vec::<ACT>(vaddq_f32(acc[$i], vld1q_f32(bp.add($off))));
             vst1q_f32(dst.add($off), y);
         }};
     }
@@ -740,7 +807,7 @@ unsafe fn accum_mr1_nv8_prescaled(
 /// `MR = 1 × NV = 16` (two adjacent PW=32 panels = 64 outputs, 16 accumulators, zero FMA stall).
 #[cfg(target_arch = "aarch64")]
 #[inline(never)]
-unsafe fn kern_mr1_nv16<const RELU: bool>(
+unsafe fn kern_mr1_nv16<const ACT: u8>(
     wp0: *const f32,
     wp1: *const f32,
     k_off: *const u16,
@@ -822,8 +889,8 @@ unsafe fn kern_mr1_nv16<const RELU: bool>(
         i += 1;
     }
 
-    store_panel32_row::<RELU>([a0, a1, a2, a3, a4, a5, a6, a7], bp, o0);
-    store_panel32_row::<RELU>(
+    store_panel32_row::<ACT>([a0, a1, a2, a3, a4, a5, a6, a7], bp, o0);
+    store_panel32_row::<ACT>(
         [c0, c1, c2, c3, c4, c5, c6, c7],
         bp.add(PANEL_WIDTH),
         o0.add(PANEL_WIDTH),
@@ -885,7 +952,7 @@ unsafe fn accum_mr1_nv8_dense(wp: *const f32, x0: *const f32, in_dim: usize) -> 
 /// Dense `MR = 1 × NV = 16` (two adjacent PW=32 panels, 4× `k`-unrolled, zero packing overhead).
 #[cfg(target_arch = "aarch64")]
 #[inline(never)]
-unsafe fn kern_mr1_nv16_dense<const RELU: bool>(
+unsafe fn kern_mr1_nv16_dense<const ACT: u8>(
     wp0: *const f32,
     wp1: *const f32,
     x0: *const f32,
@@ -966,8 +1033,8 @@ unsafe fn kern_mr1_nv16_dense<const RELU: bool>(
         k += 1;
     }
 
-    store_panel32_row::<RELU>([a0, a1, a2, a3, a4, a5, a6, a7], bp, o0);
-    store_panel32_row::<RELU>(
+    store_panel32_row::<ACT>([a0, a1, a2, a3, a4, a5, a6, a7], bp, o0);
+    store_panel32_row::<ACT>(
         [c0, c1, c2, c3, c4, c5, c6, c7],
         bp.add(PANEL_WIDTH),
         o0.add(PANEL_WIDTH),
@@ -1094,7 +1161,7 @@ unsafe fn accum_mr2_nv8_prescaled(
 
 #[cfg(target_arch = "aarch64")]
 #[inline(never)]
-unsafe fn kern_mr2_nv8<const RELU: bool>(
+unsafe fn kern_mr2_nv8<const ACT: u8>(
     wp: *const f32,
     k_off: *const u16,
     xv: *const f32,
@@ -1104,16 +1171,11 @@ unsafe fn kern_mr2_nv8<const RELU: bool>(
     o1: *mut f32,
 ) {
     let (a, c) = accum_mr2_nv8_prescaled(wp, k_off, xv, len);
-    let zero = vdupq_n_f32(0.0);
     macro_rules! ep {
         ($i:expr, $off:expr) => {{
             let b = vld1q_f32(bp.add($off));
-            let mut y0 = vaddq_f32(a[$i], b);
-            let mut y1 = vaddq_f32(c[$i], b);
-            if RELU {
-                y0 = vmaxq_f32(y0, zero);
-                y1 = vmaxq_f32(y1, zero);
-            }
+            let y0 = apply_act_vec::<ACT>(vaddq_f32(a[$i], b));
+            let y1 = apply_act_vec::<ACT>(vaddq_f32(c[$i], b));
             vst1q_f32(o0.add($off), y0);
             vst1q_f32(o1.add($off), y1);
         }};
@@ -1128,10 +1190,10 @@ unsafe fn kern_mr2_nv8<const RELU: bool>(
     ep!(7, 28);
 }
 
-/// Dense fallback for `MR = 2 × NV = 8` when `union_len > 7 * K / 8` (no `k_off` indirection).
+/// Dense fallback for `MR = 2 × NV = 8` when dense (no `k_off` indirection).
 #[cfg(target_arch = "aarch64")]
 #[inline(never)]
-unsafe fn kern_mr2_nv8_dense<const RELU: bool>(
+unsafe fn kern_mr2_nv8_dense<const ACT: u8>(
     wp: *const f32,
     x0: *const f32,
     x1: *const f32,
@@ -1228,16 +1290,11 @@ unsafe fn kern_mr2_nv8_dense<const RELU: bool>(
         k += 1;
     }
 
-    let zero = vdupq_n_f32(0.0);
     macro_rules! ep {
         ($off:expr, $a:expr, $c:expr) => {{
             let b = vld1q_f32(bp.add($off));
-            let mut y0 = vaddq_f32($a, b);
-            let mut y1 = vaddq_f32($c, b);
-            if RELU {
-                y0 = vmaxq_f32(y0, zero);
-                y1 = vmaxq_f32(y1, zero);
-            }
+            let y0 = apply_act_vec::<ACT>(vaddq_f32($a, b));
+            let y1 = apply_act_vec::<ACT>(vaddq_f32($c, b));
             vst1q_f32(o0.add($off), y0);
             vst1q_f32(o1.add($off), y1);
         }};
@@ -1252,21 +1309,16 @@ unsafe fn kern_mr2_nv8_dense<const RELU: bool>(
     ep!(28, a7, c7);
 }
 
-/// Zero-spill `MR = 3 × NV = 8` (24 accumulators + 2 weights + 1 xv = 27 regs <= 32,
+/// Accumulate `MR = 3 × NV = 8` (24 accumulators + 2 weights + 1 xv = 27 regs <= 32,
 /// 2× `k`-unrolled with pre-scaled `u16` panel offsets).
 #[cfg(target_arch = "aarch64")]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn kern_mr3_nv8<const RELU: bool>(
+#[inline(always)]
+unsafe fn accum_mr3_nv8_prescaled(
     wp: *const f32,
     k_off: *const u16,
     xv4: *const f32,
     len: usize,
-    bp: *const f32,
-    o0: *mut f32,
-    o1: *mut f32,
-    o2: *mut f32,
-) {
+) -> ([float32x4_t; 8], [float32x4_t; 8], [float32x4_t; 8]) {
     let mut a0 = vdupq_n_f32(0.0);
     let mut a1 = vdupq_n_f32(0.0);
     let mut a2 = vdupq_n_f32(0.0);
@@ -1341,38 +1393,55 @@ unsafe fn kern_mr3_nv8<const RELU: bool>(
         body!(i);
     }
 
-    let zero = vdupq_n_f32(0.0);
+    (
+        [a0, a1, a2, a3, a4, a5, a6, a7],
+        [c0, c1, c2, c3, c4, c5, c6, c7],
+        [d0, d1, d2, d3, d4, d5, d6, d7],
+    )
+}
+
+/// Zero-spill `MR = 3 × NV = 8` (24 accumulators + 2 weights + 1 xv = 27 regs <= 32,
+/// 2× `k`-unrolled with pre-scaled `u16` panel offsets).
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn kern_mr3_nv8<const ACT: u8>(
+    wp: *const f32,
+    k_off: *const u16,
+    xv4: *const f32,
+    len: usize,
+    bp: *const f32,
+    o0: *mut f32,
+    o1: *mut f32,
+    o2: *mut f32,
+) {
+    let (a, c, d) = accum_mr3_nv8_prescaled(wp, k_off, xv4, len);
     macro_rules! ep {
-        ($off:expr, $a:expr, $c:expr, $d:expr) => {{
+        ($i:expr, $off:expr) => {{
             let b = vld1q_f32(bp.add($off));
-            let mut y0 = vaddq_f32($a, b);
-            let mut y1 = vaddq_f32($c, b);
-            let mut y2 = vaddq_f32($d, b);
-            if RELU {
-                y0 = vmaxq_f32(y0, zero);
-                y1 = vmaxq_f32(y1, zero);
-                y2 = vmaxq_f32(y2, zero);
-            }
+            let y0 = apply_act_vec::<ACT>(vaddq_f32(a[$i], b));
+            let y1 = apply_act_vec::<ACT>(vaddq_f32(c[$i], b));
+            let y2 = apply_act_vec::<ACT>(vaddq_f32(d[$i], b));
             vst1q_f32(o0.add($off), y0);
             vst1q_f32(o1.add($off), y1);
             vst1q_f32(o2.add($off), y2);
         }};
     }
-    ep!(0, a0, c0, d0);
-    ep!(4, a1, c1, d1);
-    ep!(8, a2, c2, d2);
-    ep!(12, a3, c3, d3);
-    ep!(16, a4, c4, d4);
-    ep!(20, a5, c5, d5);
-    ep!(24, a6, c6, d6);
-    ep!(28, a7, c7, d7);
+    ep!(0, 0);
+    ep!(1, 4);
+    ep!(2, 8);
+    ep!(3, 12);
+    ep!(4, 16);
+    ep!(5, 20);
+    ep!(6, 24);
+    ep!(7, 28);
 }
 
-/// Dense fallback for `MR = 3 × NV = 8` when `union_len > 7 * K / 8` (no `k_off` indirection).
+/// Dense fallback for `MR = 3 × NV = 8` when dense (no `k_off` indirection).
 #[cfg(target_arch = "aarch64")]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn kern_mr3_nv8_dense<const RELU: bool>(
+unsafe fn kern_mr3_nv8_dense<const ACT: u8>(
     wp: *const f32,
     x0: *const f32,
     x1: *const f32,
@@ -1497,18 +1566,12 @@ unsafe fn kern_mr3_nv8_dense<const RELU: bool>(
         k += 1;
     }
 
-    let zero = vdupq_n_f32(0.0);
     macro_rules! ep {
         ($off:expr, $a:expr, $c:expr, $d:expr) => {{
             let b = vld1q_f32(bp.add($off));
-            let mut y0 = vaddq_f32($a, b);
-            let mut y1 = vaddq_f32($c, b);
-            let mut y2 = vaddq_f32($d, b);
-            if RELU {
-                y0 = vmaxq_f32(y0, zero);
-                y1 = vmaxq_f32(y1, zero);
-                y2 = vmaxq_f32(y2, zero);
-            }
+            let y0 = apply_act_vec::<ACT>(vaddq_f32($a, b));
+            let y1 = apply_act_vec::<ACT>(vaddq_f32($c, b));
+            let y2 = apply_act_vec::<ACT>(vaddq_f32($d, b));
             vst1q_f32(o0.add($off), y0);
             vst1q_f32(o1.add($off), y1);
             vst1q_f32(o2.add($off), y2);
@@ -1522,6 +1585,205 @@ unsafe fn kern_mr3_nv8_dense<const RELU: bool>(
     ep!(20, a5, c5, d5);
     ep!(24, a6, c6, d6);
     ep!(28, a7, c7, d7);
+}
+
+/// Helper for `kern_mr6_nv4_dense`: computes 16 outputs (4 NEON vectors, one half-panel)
+/// across 6 rows in strictly ascending `k` order (24 accs + 6 input vecs + 1 weight = 31 regs).
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn kern_mr6_nv4_half_dense<const ACT: u8>(
+    wp_half: *const f32,
+    x0: *const f32,
+    x1: *const f32,
+    x2: *const f32,
+    x3: *const f32,
+    x4: *const f32,
+    x5: *const f32,
+    in_dim: usize,
+    bp_half: *const f32,
+    o0: *mut f32,
+    o1: *mut f32,
+    o2: *mut f32,
+    o3: *mut f32,
+    o4: *mut f32,
+    o5: *mut f32,
+) {
+    let mut a0 = vdupq_n_f32(0.0);
+    let mut a1 = vdupq_n_f32(0.0);
+    let mut a2 = vdupq_n_f32(0.0);
+    let mut a3 = vdupq_n_f32(0.0);
+    let mut b0 = vdupq_n_f32(0.0);
+    let mut b1 = vdupq_n_f32(0.0);
+    let mut b2 = vdupq_n_f32(0.0);
+    let mut b3 = vdupq_n_f32(0.0);
+    let mut c0 = vdupq_n_f32(0.0);
+    let mut c1 = vdupq_n_f32(0.0);
+    let mut c2 = vdupq_n_f32(0.0);
+    let mut c3 = vdupq_n_f32(0.0);
+    let mut d0 = vdupq_n_f32(0.0);
+    let mut d1 = vdupq_n_f32(0.0);
+    let mut d2 = vdupq_n_f32(0.0);
+    let mut d3 = vdupq_n_f32(0.0);
+    let mut e0 = vdupq_n_f32(0.0);
+    let mut e1 = vdupq_n_f32(0.0);
+    let mut e2 = vdupq_n_f32(0.0);
+    let mut e3 = vdupq_n_f32(0.0);
+    let mut f0 = vdupq_n_f32(0.0);
+    let mut f1 = vdupq_n_f32(0.0);
+    let mut f2 = vdupq_n_f32(0.0);
+    let mut f3 = vdupq_n_f32(0.0);
+
+    let mut k = 0usize;
+    let mut p = wp_half;
+    while k + 4 <= in_dim {
+        let v0 = vld1q_f32(x0.add(k));
+        let v1 = vld1q_f32(x1.add(k));
+        let v2 = vld1q_f32(x2.add(k));
+        let v3 = vld1q_f32(x3.add(k));
+        let v4 = vld1q_f32(x4.add(k));
+        let v5 = vld1q_f32(x5.add(k));
+        macro_rules! step {
+            ($lane:expr) => {{
+                let w = vld1q_f32(p);
+                a0 = vfmaq_laneq_f32::<$lane>(a0, w, v0);
+                b0 = vfmaq_laneq_f32::<$lane>(b0, w, v1);
+                c0 = vfmaq_laneq_f32::<$lane>(c0, w, v2);
+                d0 = vfmaq_laneq_f32::<$lane>(d0, w, v3);
+                e0 = vfmaq_laneq_f32::<$lane>(e0, w, v4);
+                f0 = vfmaq_laneq_f32::<$lane>(f0, w, v5);
+
+                let w = vld1q_f32(p.add(4));
+                a1 = vfmaq_laneq_f32::<$lane>(a1, w, v0);
+                b1 = vfmaq_laneq_f32::<$lane>(b1, w, v1);
+                c1 = vfmaq_laneq_f32::<$lane>(c1, w, v2);
+                d1 = vfmaq_laneq_f32::<$lane>(d1, w, v3);
+                e1 = vfmaq_laneq_f32::<$lane>(e1, w, v4);
+                f1 = vfmaq_laneq_f32::<$lane>(f1, w, v5);
+
+                let w = vld1q_f32(p.add(8));
+                a2 = vfmaq_laneq_f32::<$lane>(a2, w, v0);
+                b2 = vfmaq_laneq_f32::<$lane>(b2, w, v1);
+                c2 = vfmaq_laneq_f32::<$lane>(c2, w, v2);
+                d2 = vfmaq_laneq_f32::<$lane>(d2, w, v3);
+                e2 = vfmaq_laneq_f32::<$lane>(e2, w, v4);
+                f2 = vfmaq_laneq_f32::<$lane>(f2, w, v5);
+
+                let w = vld1q_f32(p.add(12));
+                a3 = vfmaq_laneq_f32::<$lane>(a3, w, v0);
+                b3 = vfmaq_laneq_f32::<$lane>(b3, w, v1);
+                c3 = vfmaq_laneq_f32::<$lane>(c3, w, v2);
+                d3 = vfmaq_laneq_f32::<$lane>(d3, w, v3);
+                e3 = vfmaq_laneq_f32::<$lane>(e3, w, v4);
+                f3 = vfmaq_laneq_f32::<$lane>(f3, w, v5);
+
+                p = p.add(PANEL_WIDTH);
+            }};
+        }
+        step!(0);
+        step!(1);
+        step!(2);
+        step!(3);
+        k += 4;
+    }
+    while k < in_dim {
+        let s0 = *x0.add(k);
+        let s1 = *x1.add(k);
+        let s2 = *x2.add(k);
+        let s3 = *x3.add(k);
+        let s4 = *x4.add(k);
+        let s5 = *x5.add(k);
+        let w = vld1q_f32(p);
+        a0 = vfmaq_n_f32(a0, w, s0);
+        b0 = vfmaq_n_f32(b0, w, s1);
+        c0 = vfmaq_n_f32(c0, w, s2);
+        d0 = vfmaq_n_f32(d0, w, s3);
+        e0 = vfmaq_n_f32(e0, w, s4);
+        f0 = vfmaq_n_f32(f0, w, s5);
+        let w = vld1q_f32(p.add(4));
+        a1 = vfmaq_n_f32(a1, w, s0);
+        b1 = vfmaq_n_f32(b1, w, s1);
+        c1 = vfmaq_n_f32(c1, w, s2);
+        d1 = vfmaq_n_f32(d1, w, s3);
+        e1 = vfmaq_n_f32(e1, w, s4);
+        f1 = vfmaq_n_f32(f1, w, s5);
+        let w = vld1q_f32(p.add(8));
+        a2 = vfmaq_n_f32(a2, w, s0);
+        b2 = vfmaq_n_f32(b2, w, s1);
+        c2 = vfmaq_n_f32(c2, w, s2);
+        d2 = vfmaq_n_f32(d2, w, s3);
+        e2 = vfmaq_n_f32(e2, w, s4);
+        f2 = vfmaq_n_f32(f2, w, s5);
+        let w = vld1q_f32(p.add(12));
+        a3 = vfmaq_n_f32(a3, w, s0);
+        b3 = vfmaq_n_f32(b3, w, s1);
+        c3 = vfmaq_n_f32(c3, w, s2);
+        d3 = vfmaq_n_f32(d3, w, s3);
+        e3 = vfmaq_n_f32(e3, w, s4);
+        f3 = vfmaq_n_f32(f3, w, s5);
+        p = p.add(PANEL_WIDTH);
+        k += 1;
+    }
+
+    macro_rules! ep {
+        ($off:expr, $a:expr, $b:expr, $c:expr, $d:expr, $e:expr, $f:expr) => {{
+            let bv = vld1q_f32(bp_half.add($off));
+            vst1q_f32(o0.add($off), apply_act_vec::<ACT>(vaddq_f32($a, bv)));
+            vst1q_f32(o1.add($off), apply_act_vec::<ACT>(vaddq_f32($b, bv)));
+            vst1q_f32(o2.add($off), apply_act_vec::<ACT>(vaddq_f32($c, bv)));
+            vst1q_f32(o3.add($off), apply_act_vec::<ACT>(vaddq_f32($d, bv)));
+            vst1q_f32(o4.add($off), apply_act_vec::<ACT>(vaddq_f32($e, bv)));
+            vst1q_f32(o5.add($off), apply_act_vec::<ACT>(vaddq_f32($f, bv)));
+        }};
+    }
+    ep!(0, a0, b0, c0, d0, e0, f0);
+    ep!(4, a1, b1, c1, d1, e1, f1);
+    ep!(8, a2, b2, c2, d2, e2, f2);
+    ep!(12, a3, b3, c3, d3, e3, f3);
+}
+
+/// Zero-spill dense `MR = 6 × NV = 4` (2-half panel = 32 outputs, 6.0 FMAs per weight load,
+/// cutting weight read traffic by 50% vs `MR = 3 × NV = 8` while preserving 0-ULP order).
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn kern_mr6_nv4_dense<const ACT: u8>(
+    wp: *const f32,
+    x0: *const f32,
+    x1: *const f32,
+    x2: *const f32,
+    x3: *const f32,
+    x4: *const f32,
+    x5: *const f32,
+    in_dim: usize,
+    bp: *const f32,
+    o0: *mut f32,
+    o1: *mut f32,
+    o2: *mut f32,
+    o3: *mut f32,
+    o4: *mut f32,
+    o5: *mut f32,
+) {
+    kern_mr6_nv4_half_dense::<ACT>(
+        wp, x0, x1, x2, x3, x4, x5, in_dim, bp, o0, o1, o2, o3, o4, o5,
+    );
+    kern_mr6_nv4_half_dense::<ACT>(
+        wp.add(16),
+        x0,
+        x1,
+        x2,
+        x3,
+        x4,
+        x5,
+        in_dim,
+        bp.add(16),
+        o0.add(16),
+        o1.add(16),
+        o2.add(16),
+        o3.add(16),
+        o4.add(16),
+        o5.add(16),
+    );
 }
 
 // ============================================================================
@@ -1566,6 +1828,7 @@ fn run_hidden_from_slice(
                 layer,
                 act,
                 false,
+                false,
                 src_slice.as_ptr(),
                 src_ld,
                 dst_ptr,
@@ -1605,6 +1868,7 @@ fn run_hidden_pingpong(
                 layer,
                 act,
                 act != Activation::Relu,
+                true,
                 src_slice.as_ptr(),
                 src_ld,
                 dst_slice.as_mut_ptr(),
@@ -1626,10 +1890,147 @@ fn run_hidden_pingpong(
 
 #[cfg(target_arch = "aarch64")]
 #[allow(clippy::too_many_arguments)]
+unsafe fn run_hidden_dense_neon(
+    layer: &Layer,
+    act_mode: u8,
+    src: *const f32,
+    src_ld: usize,
+    dst: *mut f32,
+    dst_ld: usize,
+    c: usize,
+) {
+    let in_dim = layer.in_dim;
+    let w_base = layer.w_panels.as_ptr();
+    let b_base = layer.bias.as_ptr();
+    let p_stride = layer.panel_stride();
+
+    if c == 1 {
+        let mut p = 0usize;
+        while p + 2 <= layer.num_panels {
+            let wp0 = w_base.add(p * p_stride);
+            let wp1 = w_base.add((p + 1) * p_stride);
+            let bp = b_base.add(p * PANEL_WIDTH);
+            let out_p = dst.add(p * PANEL_WIDTH);
+            dispatch_act!(
+                act_mode,
+                kern_mr1_nv16_dense,
+                wp0,
+                wp1,
+                src,
+                in_dim,
+                bp,
+                out_p
+            );
+            p += 2;
+        }
+        if p < layer.num_panels {
+            let wp = w_base.add(p * p_stride);
+            let bp = b_base.add(p * PANEL_WIDTH);
+            let acc = accum_mr1_nv8_dense(wp, src, in_dim);
+            dispatch_act!(
+                act_mode,
+                store_panel32_row,
+                acc,
+                bp,
+                dst.add(p * PANEL_WIDTH)
+            );
+        }
+        return;
+    }
+
+    // Use zero-spill MR=6 × NV=4 when 1 panel fits comfortably in L1D (`in_dim <= 768`),
+    // falling back to MR=3 × NV=8 for the 0..5 remainder rows or wider panels.
+    let n6 = if in_dim <= 768 { c / 6 } else { 0 };
+    let rem_base = n6 * 6;
+    let rem = c - rem_base;
+    let (n3, n2, n1) = if rem == 0 {
+        (0, 0, 0)
+    } else {
+        decompose_tiles(rem, 3)
+    };
+    let base_r2 = rem_base + n3 * 3;
+
+    for p in 0..layer.num_panels {
+        let wp = w_base.add(p * p_stride);
+        let bp = b_base.add(p * PANEL_WIDTH);
+        let p_out = p * PANEL_WIDTH;
+
+        for ti in 0..n6 {
+            let r = ti * 6;
+            dispatch_act!(
+                act_mode,
+                kern_mr6_nv4_dense,
+                wp,
+                src.add(r * src_ld),
+                src.add((r + 1) * src_ld),
+                src.add((r + 2) * src_ld),
+                src.add((r + 3) * src_ld),
+                src.add((r + 4) * src_ld),
+                src.add((r + 5) * src_ld),
+                in_dim,
+                bp,
+                dst.add(r * dst_ld + p_out),
+                dst.add((r + 1) * dst_ld + p_out),
+                dst.add((r + 2) * dst_ld + p_out),
+                dst.add((r + 3) * dst_ld + p_out),
+                dst.add((r + 4) * dst_ld + p_out),
+                dst.add((r + 5) * dst_ld + p_out),
+            );
+        }
+
+        for ti in 0..n3 {
+            let r = rem_base + ti * 3;
+            let x0 = src.add(r * src_ld);
+            let x1 = src.add((r + 1) * src_ld);
+            let x2 = src.add((r + 2) * src_ld);
+            let o0 = dst.add(r * dst_ld + p_out);
+            let o1 = dst.add((r + 1) * dst_ld + p_out);
+            let o2 = dst.add((r + 2) * dst_ld + p_out);
+            dispatch_act!(
+                act_mode,
+                kern_mr3_nv8_dense,
+                wp,
+                x0,
+                x1,
+                x2,
+                in_dim,
+                bp,
+                o0,
+                o1,
+                o2
+            );
+        }
+
+        for ti in 0..n2 {
+            let r = base_r2 + ti * 2;
+            let x0 = src.add(r * src_ld);
+            let x1 = src.add((r + 1) * src_ld);
+            let o0 = dst.add(r * dst_ld + p_out);
+            let o1 = dst.add((r + 1) * dst_ld + p_out);
+            dispatch_act!(act_mode, kern_mr2_nv8_dense, wp, x0, x1, in_dim, bp, o0, o1);
+        }
+
+        if n1 == 1 {
+            let r = base_r2 + n2 * 2;
+            let acc = accum_mr1_nv8_dense(wp, src.add(r * src_ld), in_dim);
+            dispatch_act!(
+                act_mode,
+                store_panel32_row,
+                acc,
+                bp,
+                dst.add(r * dst_ld + p_out)
+            );
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
 unsafe fn run_hidden_neon_core(
     layer: &Layer,
     act: Activation,
     src_is_dense: bool,
+    allow_dense_probe: bool,
     src: *const f32,
     src_ld: usize,
     dst: *mut f32,
@@ -1641,161 +2042,115 @@ unsafe fn run_hidden_neon_core(
     tile_off: &mut [usize],
     tile_len: &mut [usize],
 ) {
-    let is_relu = act == Activation::Relu;
+    let act_mode = act_to_fused_mode(act);
     let in_dim = layer.in_dim;
-    let dense_thresh = (7 * in_dim) / 8;
+    let dense_thresh = (3 * in_dim) / 4;
     let (n3, n2, n1) = decompose_tiles(c, preferred_mr);
 
     let w_base = layer.w_panels.as_ptr();
     let b_base = layer.bias.as_ptr();
     let p_stride = layer.panel_stride();
 
-    if src_is_dense {
-        // Non-ReLU hidden-to-hidden layers (`Sigmoid`/`Tanh`/`LeakyRelu`/`Hardsigmoid`)
-        // have dense inputs: skip sparse k-list packing completely and run dense NEON kernels.
-        if n3 == 0 && n2 == 0 && n1 == 1 {
-            let mut p = 0usize;
-            while p + 2 <= layer.num_panels {
-                let wp0 = w_base.add(p * p_stride);
-                let wp1 = w_base.add((p + 1) * p_stride);
-                let bp = b_base.add(p * PANEL_WIDTH);
-                let out_p = dst.add(p * PANEL_WIDTH);
-                if is_relu {
-                    kern_mr1_nv16_dense::<true>(wp0, wp1, src, in_dim, bp, out_p);
-                } else {
-                    kern_mr1_nv16_dense::<false>(wp0, wp1, src, in_dim, bp, out_p);
-                }
-                p += 2;
-            }
-            if p < layer.num_panels {
-                let wp = w_base.add(p * p_stride);
-                let bp = b_base.add(p * PANEL_WIDTH);
-                let acc = accum_mr1_nv8_dense(wp, src, in_dim);
-                if is_relu {
-                    store_panel32_row::<true>(acc, bp, dst.add(p * PANEL_WIDTH));
-                } else {
-                    store_panel32_row::<false>(acc, bp, dst.add(p * PANEL_WIDTH));
-                }
-            }
-        } else {
-            let base_r2 = n3 * 3;
-            for p in 0..layer.num_panels {
-                let wp = w_base.add(p * p_stride);
-                let bp = b_base.add(p * PANEL_WIDTH);
-                let p_out = p * PANEL_WIDTH;
+    let mut run_dense = src_is_dense;
 
-                for ti in 0..n3 {
-                    let r = ti * 3;
-                    let x0 = src.add(r * src_ld);
-                    let x1 = src.add((r + 1) * src_ld);
-                    let x2 = src.add((r + 2) * src_ld);
-                    let o0 = dst.add(r * dst_ld + p_out);
-                    let o1 = dst.add((r + 1) * dst_ld + p_out);
-                    let o2 = dst.add((r + 2) * dst_ld + p_out);
-                    if is_relu {
-                        kern_mr3_nv8_dense::<true>(wp, x0, x1, x2, in_dim, bp, o0, o1, o2);
-                    } else {
-                        kern_mr3_nv8_dense::<false>(wp, x0, x1, x2, in_dim, bp, o0, o1, o2);
-                    }
-                }
-
-                for ti in 0..n2 {
-                    let r = base_r2 + ti * 2;
-                    let x0 = src.add(r * src_ld);
-                    let x1 = src.add((r + 1) * src_ld);
-                    let o0 = dst.add(r * dst_ld + p_out);
-                    let o1 = dst.add((r + 1) * dst_ld + p_out);
-                    if is_relu {
-                        kern_mr2_nv8_dense::<true>(wp, x0, x1, in_dim, bp, o0, o1);
-                    } else {
-                        kern_mr2_nv8_dense::<false>(wp, x0, x1, in_dim, bp, o0, o1);
-                    }
-                }
-
-                if n1 == 1 {
-                    let r = base_r2 + n2 * 2;
-                    let acc = accum_mr1_nv8_dense(wp, src.add(r * src_ld), in_dim);
-                    if is_relu {
-                        store_panel32_row::<true>(acc, bp, dst.add(r * dst_ld + p_out));
-                    } else {
-                        store_panel32_row::<false>(acc, bp, dst.add(r * dst_ld + p_out));
-                    }
-                }
-            }
-        }
-    } else {
+    if !run_dense {
         // 1. Pack sparse union k-lists for all tiles contiguously.
+        //    On hidden layers `l >= 1`, probe the first 2 MR=3 tiles: if both exceed
+        //    `dense_thresh`, skip packing the remaining tiles and run the dense path.
         let k_ptr = k_off.as_mut_ptr();
         let xv_ptr = xv.as_mut_ptr();
         let mut off = 0usize;
         let mut row = 0usize;
         let mut t = 0usize;
 
-        for _ in 0..n3 {
-            tile_off[t] = off;
-            let len = pack_mr3_neon(
-                src.add(row * src_ld),
-                src.add((row + 1) * src_ld),
-                src.add((row + 2) * src_ld),
-                in_dim,
-                k_ptr.add(off),
-                xv_ptr.add(off * 4),
-            );
-            tile_len[t] = len;
-            off += len + TILE_PACK_PAD;
-            row += 3;
-            t += 1;
+        if allow_dense_probe && n3 >= 4 {
+            for _ in 0..2 {
+                tile_off[t] = off;
+                let len = pack_mr3_neon(
+                    src.add(row * src_ld),
+                    src.add((row + 1) * src_ld),
+                    src.add((row + 2) * src_ld),
+                    in_dim,
+                    k_ptr.add(off),
+                    xv_ptr.add(off * 4),
+                );
+                tile_len[t] = len;
+                off += len + TILE_PACK_PAD;
+                row += 3;
+                t += 1;
+            }
+            if tile_len[0] > dense_thresh && tile_len[1] > dense_thresh {
+                run_dense = true;
+            }
         }
-        let mr2_xv_base = off * 4;
-        let mut off2 = 0usize;
-        for _ in 0..n2 {
-            tile_off[t] = off;
-            let len = pack_mr2_neon(
-                src.add(row * src_ld),
-                src.add((row + 1) * src_ld),
-                in_dim,
-                k_ptr.add(off),
-                xv_ptr.add(mr2_xv_base + off2 * 2),
-            );
-            tile_len[t] = len;
-            let adv = (len + TILE_PACK_PAD + 1) & !1;
-            off += adv;
-            off2 += adv;
-            row += 2;
-            t += 1;
-        }
-        let mr1_xv_base = mr2_xv_base + off2 * 2;
-        let mut off1 = 0usize;
-        for _ in 0..n1 {
-            tile_off[t] = off;
-            let len = pack_mr1_neon(
-                src.add(row * src_ld),
-                in_dim,
-                k_ptr.add(off),
-                xv_ptr.add(mr1_xv_base + off1),
-            );
-            tile_len[t] = len;
-            let adv = (len + TILE_PACK_PAD + 3) & !3;
-            off += adv;
-            off1 += adv;
-            row += 1;
-            t += 1;
-        }
-        debug_assert_eq!(row, c);
 
-        // 2. Panel-outer, tile-inner GEMM + fused bias (+ ReLU when active).
-        if n3 == 0 && n2 == 0 && n1 == 1 {
-            // Fast single-row path: MR=1 x NV=16 (2 panels simultaneously = 16 accs).
-            let to = tile_off[0];
-            let len = tile_len[0];
-            let mut p = 0usize;
-            while p + 2 <= layer.num_panels {
-                let wp0 = w_base.add(p * p_stride);
-                let wp1 = w_base.add((p + 1) * p_stride);
-                let bp = b_base.add(p * PANEL_WIDTH);
-                let out_p = dst.add(p * PANEL_WIDTH);
-                if is_relu {
-                    kern_mr1_nv16::<true>(
+        if !run_dense {
+            while t < n3 {
+                tile_off[t] = off;
+                let len = pack_mr3_neon(
+                    src.add(row * src_ld),
+                    src.add((row + 1) * src_ld),
+                    src.add((row + 2) * src_ld),
+                    in_dim,
+                    k_ptr.add(off),
+                    xv_ptr.add(off * 4),
+                );
+                tile_len[t] = len;
+                off += len + TILE_PACK_PAD;
+                row += 3;
+                t += 1;
+            }
+            let mr2_xv_base = off * 4;
+            let mut off2 = 0usize;
+            for _ in 0..n2 {
+                tile_off[t] = off;
+                let len = pack_mr2_neon(
+                    src.add(row * src_ld),
+                    src.add((row + 1) * src_ld),
+                    in_dim,
+                    k_ptr.add(off),
+                    xv_ptr.add(mr2_xv_base + off2 * 2),
+                );
+                tile_len[t] = len;
+                let adv = (len + TILE_PACK_PAD + 1) & !1;
+                off += adv;
+                off2 += adv;
+                row += 2;
+                t += 1;
+            }
+            let mr1_xv_base = mr2_xv_base + off2 * 2;
+            let mut off1 = 0usize;
+            for _ in 0..n1 {
+                tile_off[t] = off;
+                let len = pack_mr1_neon(
+                    src.add(row * src_ld),
+                    in_dim,
+                    k_ptr.add(off),
+                    xv_ptr.add(mr1_xv_base + off1),
+                );
+                tile_len[t] = len;
+                let adv = (len + TILE_PACK_PAD + 3) & !3;
+                off += adv;
+                off1 += adv;
+                row += 1;
+                t += 1;
+            }
+            debug_assert_eq!(row, c);
+
+            // 2. Panel-outer, tile-inner GEMM + fused bias + fused activation.
+            if n3 == 0 && n2 == 0 && n1 == 1 {
+                // Fast single-row path: MR=1 x NV=16 (2 panels simultaneously = 16 accs).
+                let to = tile_off[0];
+                let len = tile_len[0];
+                let mut p = 0usize;
+                while p + 2 <= layer.num_panels {
+                    let wp0 = w_base.add(p * p_stride);
+                    let wp1 = w_base.add((p + 1) * p_stride);
+                    let bp = b_base.add(p * PANEL_WIDTH);
+                    let out_p = dst.add(p * PANEL_WIDTH);
+                    dispatch_act!(
+                        act_mode,
+                        kern_mr1_nv16,
                         wp0,
                         wp1,
                         k_ptr.add(to),
@@ -1804,139 +2159,140 @@ unsafe fn run_hidden_neon_core(
                         bp,
                         out_p,
                     );
-                } else {
-                    kern_mr1_nv16::<false>(
-                        wp0,
-                        wp1,
-                        k_ptr.add(to),
-                        xv_ptr.add(mr1_xv_base),
-                        len,
-                        bp,
-                        out_p,
-                    );
+                    p += 2;
                 }
-                p += 2;
-            }
-            if p < layer.num_panels {
-                let wp = w_base.add(p * p_stride);
-                let bp = b_base.add(p * PANEL_WIDTH);
-                let acc = accum_mr1_nv8_prescaled(wp, k_ptr.add(to), xv_ptr.add(mr1_xv_base), len);
-                if is_relu {
-                    store_panel32_row::<true>(acc, bp, dst.add(p * PANEL_WIDTH));
-                } else {
-                    store_panel32_row::<false>(acc, bp, dst.add(p * PANEL_WIDTH));
-                }
-            }
-        } else {
-            for p in 0..layer.num_panels {
-                let wp = w_base.add(p * p_stride);
-                let bp = b_base.add(p * PANEL_WIDTH);
-                let p_out = p * PANEL_WIDTH;
-
-                // MR=3 tiles
-                for ti in 0..n3 {
-                    let r = ti * 3;
-                    let to = tile_off[ti];
-                    let len = tile_len[ti];
-                    let o0 = dst.add(r * dst_ld + p_out);
-                    let o1 = dst.add((r + 1) * dst_ld + p_out);
-                    let o2 = dst.add((r + 2) * dst_ld + p_out);
-                    if len > dense_thresh {
-                        let x0 = src.add(r * src_ld);
-                        let x1 = src.add((r + 1) * src_ld);
-                        let x2 = src.add((r + 2) * src_ld);
-                        if is_relu {
-                            kern_mr3_nv8_dense::<true>(wp, x0, x1, x2, in_dim, bp, o0, o1, o2);
-                        } else {
-                            kern_mr3_nv8_dense::<false>(wp, x0, x1, x2, in_dim, bp, o0, o1, o2);
-                        }
-                    } else if is_relu {
-                        kern_mr3_nv8::<true>(
-                            wp,
-                            k_ptr.add(to),
-                            xv_ptr.add(to * 4),
-                            len,
-                            bp,
-                            o0,
-                            o1,
-                            o2,
-                        );
-                    } else {
-                        kern_mr3_nv8::<false>(
-                            wp,
-                            k_ptr.add(to),
-                            xv_ptr.add(to * 4),
-                            len,
-                            bp,
-                            o0,
-                            o1,
-                            o2,
-                        );
-                    }
-                }
-
-                // MR=2 tiles
-                let base_r2 = n3 * 3;
-                let mut cur_off2 = 0usize;
-                for ti in 0..n2 {
-                    let t_idx = n3 + ti;
-                    let r = base_r2 + ti * 2;
-                    let to = tile_off[t_idx];
-                    let len = tile_len[t_idx];
-                    let o0 = dst.add(r * dst_ld + p_out);
-                    let o1 = dst.add((r + 1) * dst_ld + p_out);
-                    if len > dense_thresh {
-                        let x0 = src.add(r * src_ld);
-                        let x1 = src.add((r + 1) * src_ld);
-                        if is_relu {
-                            kern_mr2_nv8_dense::<true>(wp, x0, x1, in_dim, bp, o0, o1);
-                        } else {
-                            kern_mr2_nv8_dense::<false>(wp, x0, x1, in_dim, bp, o0, o1);
-                        }
-                    } else if is_relu {
-                        kern_mr2_nv8::<true>(
-                            wp,
-                            k_ptr.add(to),
-                            xv_ptr.add(mr2_xv_base + cur_off2 * 2),
-                            len,
-                            bp,
-                            o0,
-                            o1,
-                        );
-                    } else {
-                        kern_mr2_nv8::<false>(
-                            wp,
-                            k_ptr.add(to),
-                            xv_ptr.add(mr2_xv_base + cur_off2 * 2),
-                            len,
-                            bp,
-                            o0,
-                            o1,
-                        );
-                    }
-                    cur_off2 += (len + TILE_PACK_PAD + 1) & !1;
-                }
-
-                // Optional MR=1 tail (only when `preferred_mr == 2` and `c` is odd)
-                if n1 == 1 {
-                    let t_idx = n3 + n2;
-                    let r = base_r2 + n2 * 2;
-                    let to = tile_off[t_idx];
-                    let len = tile_len[t_idx];
+                if p < layer.num_panels {
+                    let wp = w_base.add(p * p_stride);
+                    let bp = b_base.add(p * PANEL_WIDTH);
                     let acc =
                         accum_mr1_nv8_prescaled(wp, k_ptr.add(to), xv_ptr.add(mr1_xv_base), len);
-                    if is_relu {
-                        store_panel32_row::<true>(acc, bp, dst.add(r * dst_ld + p_out));
-                    } else {
-                        store_panel32_row::<false>(acc, bp, dst.add(r * dst_ld + p_out));
+                    dispatch_act!(
+                        act_mode,
+                        store_panel32_row,
+                        acc,
+                        bp,
+                        dst.add(p * PANEL_WIDTH),
+                    );
+                }
+            } else {
+                for p in 0..layer.num_panels {
+                    let wp = w_base.add(p * p_stride);
+                    let bp = b_base.add(p * PANEL_WIDTH);
+                    let p_out = p * PANEL_WIDTH;
+
+                    // MR=3 tiles
+                    for ti in 0..n3 {
+                        let r = ti * 3;
+                        let to = tile_off[ti];
+                        let len = tile_len[ti];
+                        let o0 = dst.add(r * dst_ld + p_out);
+                        let o1 = dst.add((r + 1) * dst_ld + p_out);
+                        let o2 = dst.add((r + 2) * dst_ld + p_out);
+                        if len > dense_thresh {
+                            let x0 = src.add(r * src_ld);
+                            let x1 = src.add((r + 1) * src_ld);
+                            let x2 = src.add((r + 2) * src_ld);
+                            dispatch_act!(
+                                act_mode,
+                                kern_mr3_nv8_dense,
+                                wp,
+                                x0,
+                                x1,
+                                x2,
+                                in_dim,
+                                bp,
+                                o0,
+                                o1,
+                                o2,
+                            );
+                        } else {
+                            dispatch_act!(
+                                act_mode,
+                                kern_mr3_nv8,
+                                wp,
+                                k_ptr.add(to),
+                                xv_ptr.add(to * 4),
+                                len,
+                                bp,
+                                o0,
+                                o1,
+                                o2,
+                            );
+                        }
+                    }
+
+                    // MR=2 tiles
+                    let base_r2 = n3 * 3;
+                    let mut cur_off2 = 0usize;
+                    for ti in 0..n2 {
+                        let t_idx = n3 + ti;
+                        let r = base_r2 + ti * 2;
+                        let to = tile_off[t_idx];
+                        let len = tile_len[t_idx];
+                        let o0 = dst.add(r * dst_ld + p_out);
+                        let o1 = dst.add((r + 1) * dst_ld + p_out);
+                        if len > dense_thresh {
+                            let x0 = src.add(r * src_ld);
+                            let x1 = src.add((r + 1) * src_ld);
+                            dispatch_act!(
+                                act_mode,
+                                kern_mr2_nv8_dense,
+                                wp,
+                                x0,
+                                x1,
+                                in_dim,
+                                bp,
+                                o0,
+                                o1,
+                            );
+                        } else {
+                            dispatch_act!(
+                                act_mode,
+                                kern_mr2_nv8,
+                                wp,
+                                k_ptr.add(to),
+                                xv_ptr.add(mr2_xv_base + cur_off2 * 2),
+                                len,
+                                bp,
+                                o0,
+                                o1,
+                            );
+                        }
+                        cur_off2 += (len + TILE_PACK_PAD + 1) & !1;
+                    }
+
+                    // Optional MR=1 tail (only when `preferred_mr == 2` and `c` is odd)
+                    if n1 == 1 {
+                        let t_idx = n3 + n2;
+                        let r = base_r2 + n2 * 2;
+                        let to = tile_off[t_idx];
+                        let len = tile_len[t_idx];
+                        let acc = accum_mr1_nv8_prescaled(
+                            wp,
+                            k_ptr.add(to),
+                            xv_ptr.add(mr1_xv_base),
+                            len,
+                        );
+                        dispatch_act!(
+                            act_mode,
+                            store_panel32_row,
+                            acc,
+                            bp,
+                            dst.add(r * dst_ld + p_out),
+                        );
                     }
                 }
             }
         }
     }
 
-    // 3. Apply non-ReLU activation on `0..out_dim` (ReLU was already fused above).
-    if !is_relu {
+    if run_dense {
+        run_hidden_dense_neon(layer, act_mode, src, src_ld, dst, dst_ld, c);
+    }
+
+    // 3. Apply transcendental activation (`Sigmoid`/`Tanh`) on `0..out_dim`.
+    //    `Relu`, `LeakyRelu`, and `Hardsigmoid` were already fused in NEON above.
+    if act_mode == ACT_NONE {
         for r in 0..c {
             let row_slice = std::slice::from_raw_parts_mut(dst.add(r * dst_ld), layer.out_dim);
             apply_activation_slice(row_slice, act);
@@ -1944,9 +2300,9 @@ unsafe fn run_hidden_neon_core(
     }
 }
 
-/// Layer-0 cubeful sharing: computes `0..196` once per board (using `MR=2` across board
-/// pairs when `nb >= 2`), then adds active cube columns (`196 + persp`, optional `199`) +
-/// bias (+ ReLU) for each context in ascending `k` order.
+/// Layer-0 cubeful sharing: computes `0..196` once per board (using `MR=3`/`MR=2` across
+/// boards via `decompose_tiles(nb, 3)`), then adds active cube columns (`196 + persp`,
+/// optional `199`) + bias + fused activation for each context in ascending `k` order.
 #[allow(clippy::too_many_arguments)]
 fn run_layer0_cubeful(
     layer0: &Layer,
@@ -1963,37 +2319,60 @@ fn run_layer0_cubeful(
 
     #[cfg(target_arch = "aarch64")]
     {
-        let is_relu = act == Activation::Relu;
+        let act_mode = act_to_fused_mode(act);
         let k_ptr = scratch.k_off.as_mut_ptr();
         let xv_ptr = scratch.xv.as_mut_ptr();
         let dst = scratch.buf[dst_buf].as_mut_ptr();
         let b_ptr = bases.as_ptr();
-        let n_pairs = nb / 2;
-        let has_odd = (nb & 1) != 0;
+        let (n3, n2, n1) = decompose_tiles(nb, 3);
 
         unsafe {
-            // Pack `0..196` for pairs of boards (MR=2) + optional single trailing board.
+            // Pack `0..196` for MR=3 triples, MR=2 pairs, and optional single board (only when nb == 1).
             let mut off = 0usize;
-            for t in 0..n_pairs {
+            let mut row = 0usize;
+            let mut t = 0usize;
+
+            for _ in 0..n3 {
                 scratch.tile_off[t] = off;
-                let len = pack_mr2_neon(
-                    b_ptr.add((t * 2) * base_stride),
-                    b_ptr.add((t * 2 + 1) * base_stride),
+                let len = pack_mr3_neon(
+                    b_ptr.add(row * base_stride),
+                    b_ptr.add((row + 1) * base_stride),
+                    b_ptr.add((row + 2) * base_stride),
                     BASE_FEATURES_196,
                     k_ptr.add(off),
-                    xv_ptr.add(off * 2),
+                    xv_ptr.add(off * 4),
                 );
                 scratch.tile_len[t] = len;
-                off += (len + TILE_PACK_PAD + 1) & !1;
+                off += len + TILE_PACK_PAD;
+                row += 3;
+                t += 1;
             }
-            let odd_off = off;
-            let odd_xv_base = off * 2;
-            let odd_len = if has_odd {
-                pack_mr1_neon(
-                    b_ptr.add((n_pairs * 2) * base_stride),
+            let mr2_xv_base = off * 4;
+            let mut off2 = 0usize;
+            for _ in 0..n2 {
+                scratch.tile_off[t] = off;
+                let len = pack_mr2_neon(
+                    b_ptr.add(row * base_stride),
+                    b_ptr.add((row + 1) * base_stride),
                     BASE_FEATURES_196,
-                    k_ptr.add(odd_off),
-                    xv_ptr.add(odd_xv_base),
+                    k_ptr.add(off),
+                    xv_ptr.add(mr2_xv_base + off2 * 2),
+                );
+                scratch.tile_len[t] = len;
+                let adv = (len + TILE_PACK_PAD + 1) & !1;
+                off += adv;
+                off2 += adv;
+                row += 2;
+                t += 1;
+            }
+            let mr1_xv_base = mr2_xv_base + off2 * 2;
+            let mr1_off = off;
+            let mr1_len = if n1 == 1 {
+                pack_mr1_neon(
+                    b_ptr.add(row * base_stride),
+                    BASE_FEATURES_196,
+                    k_ptr.add(mr1_off),
+                    xv_ptr.add(mr1_xv_base),
                 )
             } else {
                 0
@@ -2002,6 +2381,7 @@ fn run_layer0_cubeful(
             let w_base = layer0.w_panels.as_ptr();
             let bias_base = layer0.bias.as_ptr();
             let p_stride = layer0.panel_stride();
+            let base_b2 = n3 * 3;
 
             for p in 0..layer0.num_panels {
                 let panel_ptr = w_base.add(p * p_stride);
@@ -2009,13 +2389,60 @@ fn run_layer0_cubeful(
                 let bias_ptr = bias_base.add(base_out);
                 let w_ica = panel_ptr.add((BASE_FEATURES_196 + 3) * PANEL_WIDTH);
 
-                for t in 0..n_pairs {
-                    let to = scratch.tile_off[t];
-                    let len = scratch.tile_len[t];
-                    let (acc0, acc1) =
-                        accum_mr2_nv8_prescaled(panel_ptr, k_ptr.add(to), xv_ptr.add(to * 2), len);
+                // MR=3 board triples
+                for ti in 0..n3 {
+                    let to = scratch.tile_off[ti];
+                    let len = scratch.tile_len[ti];
+                    let (acc0, acc1, acc2) =
+                        accum_mr3_nv8_prescaled(panel_ptr, k_ptr.add(to), xv_ptr.add(to * 4), len);
 
-                    let b0 = t * 2;
+                    let b0 = ti * 3;
+                    let b1 = b0 + 1;
+                    let b2 = b0 + 2;
+                    for (ci, ctx) in contexts.iter().enumerate() {
+                        let wp = panel_ptr
+                            .add((BASE_FEATURES_196 + ctx.perspective as usize) * PANEL_WIDTH);
+                        let mut a0 = acc0;
+                        let mut a1 = acc1;
+                        let mut a2 = acc2;
+                        for v in 0..8 {
+                            let wv = vld1q_f32(wp.add(v * 4));
+                            a0[v] = vfmaq_n_f32(a0[v], wv, 1.0);
+                            a1[v] = vfmaq_n_f32(a1[v], wv, 1.0);
+                            a2[v] = vfmaq_n_f32(a2[v], wv, 1.0);
+                        }
+                        if ctx.is_cube_action {
+                            for v in 0..8 {
+                                let wi = vld1q_f32(w_ica.add(v * 4));
+                                a0[v] = vfmaq_n_f32(a0[v], wi, 1.0);
+                                a1[v] = vfmaq_n_f32(a1[v], wi, 1.0);
+                                a2[v] = vfmaq_n_f32(a2[v], wi, 1.0);
+                            }
+                        }
+                        let o0 = dst.add((b0 * n_ctx + ci) * dst_ld + base_out);
+                        let o1 = dst.add((b1 * n_ctx + ci) * dst_ld + base_out);
+                        let o2 = dst.add((b2 * n_ctx + ci) * dst_ld + base_out);
+                        dispatch_act!(act_mode, store_panel32_row, a0, bias_ptr, o0);
+                        dispatch_act!(act_mode, store_panel32_row, a1, bias_ptr, o1);
+                        dispatch_act!(act_mode, store_panel32_row, a2, bias_ptr, o2);
+                    }
+                }
+
+                // MR=2 board pairs (0, 1, or 2 pairs)
+                let mut cur_off2 = 0usize;
+                for ti in 0..n2 {
+                    let t_idx = n3 + ti;
+                    let to = scratch.tile_off[t_idx];
+                    let len = scratch.tile_len[t_idx];
+                    let (acc0, acc1) = accum_mr2_nv8_prescaled(
+                        panel_ptr,
+                        k_ptr.add(to),
+                        xv_ptr.add(mr2_xv_base + cur_off2 * 2),
+                        len,
+                    );
+                    cur_off2 += (len + TILE_PACK_PAD + 1) & !1;
+
+                    let b0 = base_b2 + ti * 2;
                     let b1 = b0 + 1;
                     for (ci, ctx) in contexts.iter().enumerate() {
                         let wp = panel_ptr
@@ -2036,23 +2463,19 @@ fn run_layer0_cubeful(
                         }
                         let o0 = dst.add((b0 * n_ctx + ci) * dst_ld + base_out);
                         let o1 = dst.add((b1 * n_ctx + ci) * dst_ld + base_out);
-                        if is_relu {
-                            store_panel32_row::<true>(a0, bias_ptr, o0);
-                            store_panel32_row::<true>(a1, bias_ptr, o1);
-                        } else {
-                            store_panel32_row::<false>(a0, bias_ptr, o0);
-                            store_panel32_row::<false>(a1, bias_ptr, o1);
-                        }
+                        dispatch_act!(act_mode, store_panel32_row, a0, bias_ptr, o0);
+                        dispatch_act!(act_mode, store_panel32_row, a1, bias_ptr, o1);
                     }
                 }
 
-                if has_odd {
-                    let b_last = n_pairs * 2;
+                // Single board (`nb == 1`)
+                if n1 == 1 {
+                    let b_last = base_b2 + n2 * 2;
                     let base_acc = accum_mr1_nv8_prescaled(
                         panel_ptr,
-                        k_ptr.add(odd_off),
-                        xv_ptr.add(odd_xv_base),
-                        odd_len,
+                        k_ptr.add(mr1_off),
+                        xv_ptr.add(mr1_xv_base),
+                        mr1_len,
                     );
                     for (ci, ctx) in contexts.iter().enumerate() {
                         let wp = panel_ptr
@@ -2067,16 +2490,12 @@ fn run_layer0_cubeful(
                             }
                         }
                         let o = dst.add((b_last * n_ctx + ci) * dst_ld + base_out);
-                        if is_relu {
-                            store_panel32_row::<true>(a, bias_ptr, o);
-                        } else {
-                            store_panel32_row::<false>(a, bias_ptr, o);
-                        }
+                        dispatch_act!(act_mode, store_panel32_row, a, bias_ptr, o);
                     }
                 }
             }
 
-            if !is_relu {
+            if act_mode == ACT_NONE {
                 let total_rows = nb * n_ctx;
                 for r in 0..total_rows {
                     let row_slice =
@@ -2148,8 +2567,117 @@ fn run_output_layer(
             let bias_v = vdupq_n_f32(bias);
             let mut r = 0usize;
 
-            // Process 8 rows (2 × MR=4) per pass to reuse weight loads and hide FMA latency,
-            // strictly preserving ascending `k = 0..in_dim` FMA order per row.
+            macro_rules! load_trn4x4 {
+                ($p0:expr, $p1:expr, $p2:expr, $p3:expr, $k:expr) => {{
+                    let v0 = vld1q_f32($p0.add($k));
+                    let v1 = vld1q_f32($p1.add($k));
+                    let v2 = vld1q_f32($p2.add($k));
+                    let v3 = vld1q_f32($p3.add($k));
+                    let t0 = vtrn1q_f32(v0, v1);
+                    let t1 = vtrn2q_f32(v0, v1);
+                    let t2 = vtrn1q_f32(v2, v3);
+                    let t3 = vtrn2q_f32(v2, v3);
+                    (
+                        vreinterpretq_f32_f64(vtrn1q_f64(
+                            vreinterpretq_f64_f32(t0),
+                            vreinterpretq_f64_f32(t2),
+                        )),
+                        vreinterpretq_f32_f64(vtrn1q_f64(
+                            vreinterpretq_f64_f32(t1),
+                            vreinterpretq_f64_f32(t3),
+                        )),
+                        vreinterpretq_f32_f64(vtrn2q_f64(
+                            vreinterpretq_f64_f32(t0),
+                            vreinterpretq_f64_f32(t2),
+                        )),
+                        vreinterpretq_f32_f64(vtrn2q_f64(
+                            vreinterpretq_f64_f32(t1),
+                            vreinterpretq_f64_f32(t3),
+                        )),
+                    )
+                }};
+            }
+
+            // Process 16 rows (4 × MR=4 -> 4 independent FMA chains) per pass to saturate
+            // M4's 4 NEON FMA pipes while keeping strictly ascending `k = 0..in_dim` order.
+            while r + 16 <= c {
+                let r0 = src_ptr.add(r * src_ld);
+                let r1 = src_ptr.add((r + 1) * src_ld);
+                let r2 = src_ptr.add((r + 2) * src_ld);
+                let r3 = src_ptr.add((r + 3) * src_ld);
+                let r4 = src_ptr.add((r + 4) * src_ld);
+                let r5 = src_ptr.add((r + 5) * src_ld);
+                let r6 = src_ptr.add((r + 6) * src_ld);
+                let r7 = src_ptr.add((r + 7) * src_ld);
+                let r8 = src_ptr.add((r + 8) * src_ld);
+                let r9 = src_ptr.add((r + 9) * src_ld);
+                let r10 = src_ptr.add((r + 10) * src_ld);
+                let r11 = src_ptr.add((r + 11) * src_ld);
+                let r12 = src_ptr.add((r + 12) * src_ld);
+                let r13 = src_ptr.add((r + 13) * src_ld);
+                let r14 = src_ptr.add((r + 14) * src_ld);
+                let r15 = src_ptr.add((r + 15) * src_ld);
+                let mut acc0 = vdupq_n_f32(0.0);
+                let mut acc1 = vdupq_n_f32(0.0);
+                let mut acc2 = vdupq_n_f32(0.0);
+                let mut acc3 = vdupq_n_f32(0.0);
+                let mut k = 0usize;
+                while k + 4 <= in_dim {
+                    let wv = vld1q_f32(w.add(k));
+                    let (c0, c1, c2, c3) = load_trn4x4!(r0, r1, r2, r3, k);
+                    let (d0, d1, d2, d3) = load_trn4x4!(r4, r5, r6, r7, k);
+                    let (e0, e1, e2, e3) = load_trn4x4!(r8, r9, r10, r11, k);
+                    let (f0, f1, f2, f3) = load_trn4x4!(r12, r13, r14, r15, k);
+
+                    acc0 = vfmaq_laneq_f32::<0>(acc0, c0, wv);
+                    acc1 = vfmaq_laneq_f32::<0>(acc1, d0, wv);
+                    acc2 = vfmaq_laneq_f32::<0>(acc2, e0, wv);
+                    acc3 = vfmaq_laneq_f32::<0>(acc3, f0, wv);
+
+                    acc0 = vfmaq_laneq_f32::<1>(acc0, c1, wv);
+                    acc1 = vfmaq_laneq_f32::<1>(acc1, d1, wv);
+                    acc2 = vfmaq_laneq_f32::<1>(acc2, e1, wv);
+                    acc3 = vfmaq_laneq_f32::<1>(acc3, f1, wv);
+
+                    acc0 = vfmaq_laneq_f32::<2>(acc0, c2, wv);
+                    acc1 = vfmaq_laneq_f32::<2>(acc1, d2, wv);
+                    acc2 = vfmaq_laneq_f32::<2>(acc2, e2, wv);
+                    acc3 = vfmaq_laneq_f32::<2>(acc3, f2, wv);
+
+                    acc0 = vfmaq_laneq_f32::<3>(acc0, c3, wv);
+                    acc1 = vfmaq_laneq_f32::<3>(acc1, d3, wv);
+                    acc2 = vfmaq_laneq_f32::<3>(acc2, e3, wv);
+                    acc3 = vfmaq_laneq_f32::<3>(acc3, f3, wv);
+                    k += 4;
+                }
+                while k < in_dim {
+                    let wk = *w.add(k);
+                    let x0 = [*r0.add(k), *r1.add(k), *r2.add(k), *r3.add(k)];
+                    let x1 = [*r4.add(k), *r5.add(k), *r6.add(k), *r7.add(k)];
+                    let x2 = [*r8.add(k), *r9.add(k), *r10.add(k), *r11.add(k)];
+                    let x3 = [*r12.add(k), *r13.add(k), *r14.add(k), *r15.add(k)];
+                    acc0 = vfmaq_n_f32(acc0, vld1q_f32(x0.as_ptr()), wk);
+                    acc1 = vfmaq_n_f32(acc1, vld1q_f32(x1.as_ptr()), wk);
+                    acc2 = vfmaq_n_f32(acc2, vld1q_f32(x2.as_ptr()), wk);
+                    acc3 = vfmaq_n_f32(acc3, vld1q_f32(x3.as_ptr()), wk);
+                    k += 1;
+                }
+                let mut tmp = [0.0f32; 16];
+                vst1q_f32(tmp.as_mut_ptr(), vaddq_f32(acc0, bias_v));
+                vst1q_f32(tmp.as_mut_ptr().add(4), vaddq_f32(acc1, bias_v));
+                vst1q_f32(tmp.as_mut_ptr().add(8), vaddq_f32(acc2, bias_v));
+                vst1q_f32(tmp.as_mut_ptr().add(12), vaddq_f32(acc3, bias_v));
+                if apply_sig {
+                    for i in 0..16 {
+                        out[r + i] = sigmoid(tmp[i]);
+                    }
+                } else {
+                    out[r..r + 16].copy_from_slice(&tmp);
+                }
+                r += 16;
+            }
+
+            // MR=8 tail (2 × MR=4)
             while r + 8 <= c {
                 let r0 = src_ptr.add(r * src_ld);
                 let r1 = src_ptr.add((r + 1) * src_ld);
@@ -2164,56 +2692,8 @@ fn run_output_layer(
                 let mut k = 0usize;
                 while k + 4 <= in_dim {
                     let wv = vld1q_f32(w.add(k));
-
-                    let v0 = vld1q_f32(r0.add(k));
-                    let v1 = vld1q_f32(r1.add(k));
-                    let v2 = vld1q_f32(r2.add(k));
-                    let v3 = vld1q_f32(r3.add(k));
-                    let t0 = vtrn1q_f32(v0, v1);
-                    let t1 = vtrn2q_f32(v0, v1);
-                    let t2 = vtrn1q_f32(v2, v3);
-                    let t3 = vtrn2q_f32(v2, v3);
-                    let c0 = vreinterpretq_f32_f64(vtrn1q_f64(
-                        vreinterpretq_f64_f32(t0),
-                        vreinterpretq_f64_f32(t2),
-                    ));
-                    let c1 = vreinterpretq_f32_f64(vtrn1q_f64(
-                        vreinterpretq_f64_f32(t1),
-                        vreinterpretq_f64_f32(t3),
-                    ));
-                    let c2 = vreinterpretq_f32_f64(vtrn2q_f64(
-                        vreinterpretq_f64_f32(t0),
-                        vreinterpretq_f64_f32(t2),
-                    ));
-                    let c3 = vreinterpretq_f32_f64(vtrn2q_f64(
-                        vreinterpretq_f64_f32(t1),
-                        vreinterpretq_f64_f32(t3),
-                    ));
-
-                    let v4 = vld1q_f32(r4.add(k));
-                    let v5 = vld1q_f32(r5.add(k));
-                    let v6 = vld1q_f32(r6.add(k));
-                    let v7 = vld1q_f32(r7.add(k));
-                    let u0 = vtrn1q_f32(v4, v5);
-                    let u1 = vtrn2q_f32(v4, v5);
-                    let u2 = vtrn1q_f32(v6, v7);
-                    let u3 = vtrn2q_f32(v6, v7);
-                    let d0 = vreinterpretq_f32_f64(vtrn1q_f64(
-                        vreinterpretq_f64_f32(u0),
-                        vreinterpretq_f64_f32(u2),
-                    ));
-                    let d1 = vreinterpretq_f32_f64(vtrn1q_f64(
-                        vreinterpretq_f64_f32(u1),
-                        vreinterpretq_f64_f32(u3),
-                    ));
-                    let d2 = vreinterpretq_f32_f64(vtrn2q_f64(
-                        vreinterpretq_f64_f32(u0),
-                        vreinterpretq_f64_f32(u2),
-                    ));
-                    let d3 = vreinterpretq_f32_f64(vtrn2q_f64(
-                        vreinterpretq_f64_f32(u1),
-                        vreinterpretq_f64_f32(u3),
-                    ));
+                    let (c0, c1, c2, c3) = load_trn4x4!(r0, r1, r2, r3, k);
+                    let (d0, d1, d2, d3) = load_trn4x4!(r4, r5, r6, r7, k);
 
                     acc0 = vfmaq_laneq_f32::<0>(acc0, c0, wv);
                     acc1 = vfmaq_laneq_f32::<0>(acc1, d0, wv);
@@ -2256,30 +2736,7 @@ fn run_output_layer(
                 let mut k = 0usize;
                 while k + 4 <= in_dim {
                     let wv = vld1q_f32(w.add(k));
-                    let v0 = vld1q_f32(r0.add(k));
-                    let v1 = vld1q_f32(r1.add(k));
-                    let v2 = vld1q_f32(r2.add(k));
-                    let v3 = vld1q_f32(r3.add(k));
-                    let t0 = vtrn1q_f32(v0, v1);
-                    let t1 = vtrn2q_f32(v0, v1);
-                    let t2 = vtrn1q_f32(v2, v3);
-                    let t3 = vtrn2q_f32(v2, v3);
-                    let c0 = vreinterpretq_f32_f64(vtrn1q_f64(
-                        vreinterpretq_f64_f32(t0),
-                        vreinterpretq_f64_f32(t2),
-                    ));
-                    let c1 = vreinterpretq_f32_f64(vtrn1q_f64(
-                        vreinterpretq_f64_f32(t1),
-                        vreinterpretq_f64_f32(t3),
-                    ));
-                    let c2 = vreinterpretq_f32_f64(vtrn2q_f64(
-                        vreinterpretq_f64_f32(t0),
-                        vreinterpretq_f64_f32(t2),
-                    ));
-                    let c3 = vreinterpretq_f32_f64(vtrn2q_f64(
-                        vreinterpretq_f64_f32(t1),
-                        vreinterpretq_f64_f32(t3),
-                    ));
+                    let (c0, c1, c2, c3) = load_trn4x4!(r0, r1, r2, r3, k);
                     acc = vfmaq_laneq_f32::<0>(acc, c0, wv);
                     acc = vfmaq_laneq_f32::<1>(acc, c1, wv);
                     acc = vfmaq_laneq_f32::<2>(acc, c2, wv);
@@ -2355,12 +2812,15 @@ fn run_output_layer(
             let src_ptr = src.as_ptr();
 
             let mut r = 0usize;
-            // Branchless MR=4 across rows: reuses each weight pair `(w0, w1)` 4× and hides FMA latency.
-            while r + 4 <= c {
+            // Branchless MR=6 across rows (12 independent accs): saturates M4's 4 FMA pipes
+            // × 3-cycle latency while reusing each weight pair `(w0, w1)` 6× in strictly ascending `k`.
+            while r + 6 <= c {
                 let r0 = src_ptr.add(r * src_ld);
                 let r1 = src_ptr.add((r + 1) * src_ld);
                 let r2 = src_ptr.add((r + 2) * src_ld);
                 let r3 = src_ptr.add((r + 3) * src_ld);
+                let r4 = src_ptr.add((r + 4) * src_ld);
+                let r5 = src_ptr.add((r + 5) * src_ld);
                 let mut a00 = vdupq_n_f32(0.0);
                 let mut a01 = vdupq_n_f32(0.0);
                 let mut a10 = vdupq_n_f32(0.0);
@@ -2369,6 +2829,10 @@ fn run_output_layer(
                 let mut a21 = vdupq_n_f32(0.0);
                 let mut a30 = vdupq_n_f32(0.0);
                 let mut a31 = vdupq_n_f32(0.0);
+                let mut a40 = vdupq_n_f32(0.0);
+                let mut a41 = vdupq_n_f32(0.0);
+                let mut a50 = vdupq_n_f32(0.0);
+                let mut a51 = vdupq_n_f32(0.0);
 
                 let mut k = 0usize;
                 let mut wk = w_ptr;
@@ -2377,6 +2841,8 @@ fn run_output_layer(
                     let xv1 = vld1q_f32(r1.add(k));
                     let xv2 = vld1q_f32(r2.add(k));
                     let xv3 = vld1q_f32(r3.add(k));
+                    let xv4 = vld1q_f32(r4.add(k));
+                    let xv5 = vld1q_f32(r5.add(k));
                     macro_rules! step {
                         ($lane:expr) => {{
                             let w0 = vld1q_f32(wk);
@@ -2389,6 +2855,10 @@ fn run_output_layer(
                             a21 = vfmaq_laneq_f32::<$lane>(a21, w1, xv2);
                             a30 = vfmaq_laneq_f32::<$lane>(a30, w0, xv3);
                             a31 = vfmaq_laneq_f32::<$lane>(a31, w1, xv3);
+                            a40 = vfmaq_laneq_f32::<$lane>(a40, w0, xv4);
+                            a41 = vfmaq_laneq_f32::<$lane>(a41, w1, xv4);
+                            a50 = vfmaq_laneq_f32::<$lane>(a50, w0, xv5);
+                            a51 = vfmaq_laneq_f32::<$lane>(a51, w1, xv5);
                             wk = wk.add(8);
                         }};
                     }
@@ -2405,6 +2875,8 @@ fn run_output_layer(
                     let x1 = *r1.add(k);
                     let x2 = *r2.add(k);
                     let x3 = *r3.add(k);
+                    let x4 = *r4.add(k);
+                    let x5 = *r5.add(k);
                     a00 = vfmaq_n_f32(a00, w0, x0);
                     a01 = vfmaq_n_f32(a01, w1, x0);
                     a10 = vfmaq_n_f32(a10, w0, x1);
@@ -2413,11 +2885,22 @@ fn run_output_layer(
                     a21 = vfmaq_n_f32(a21, w1, x2);
                     a30 = vfmaq_n_f32(a30, w0, x3);
                     a31 = vfmaq_n_f32(a31, w1, x3);
+                    a40 = vfmaq_n_f32(a40, w0, x4);
+                    a41 = vfmaq_n_f32(a41, w1, x4);
+                    a50 = vfmaq_n_f32(a50, w0, x5);
+                    a51 = vfmaq_n_f32(a51, w1, x5);
                     wk = wk.add(8);
                     k += 1;
                 }
 
-                let rows = [(a00, a01), (a10, a11), (a20, a21), (a30, a31)];
+                let rows = [
+                    (a00, a01),
+                    (a10, a11),
+                    (a20, a21),
+                    (a30, a31),
+                    (a40, a41),
+                    (a50, a51),
+                ];
                 for (ri, (lo, hi)) in rows.into_iter().enumerate() {
                     let mut tmp = [0.0f32; 8];
                     vst1q_f32(tmp.as_mut_ptr(), vaddq_f32(lo, b0));
@@ -2427,10 +2910,64 @@ fn run_output_layer(
                         dst[j] = if apply_sig { sigmoid(tmp[j]) } else { tmp[j] };
                     }
                 }
-                r += 4;
+                r += 6;
             }
 
-            // Remaining 0..3 rows (branchless 4× k-unrolled NEON)
+            // MR=2 tail (4 accs, reuses `(w0, w1)` 2×)
+            while r + 2 <= c {
+                let r0 = src_ptr.add(r * src_ld);
+                let r1 = src_ptr.add((r + 1) * src_ld);
+                let mut a00 = vdupq_n_f32(0.0);
+                let mut a01 = vdupq_n_f32(0.0);
+                let mut a10 = vdupq_n_f32(0.0);
+                let mut a11 = vdupq_n_f32(0.0);
+                let mut k = 0usize;
+                let mut wk = w_ptr;
+                while k + 4 <= in_dim {
+                    let xv0 = vld1q_f32(r0.add(k));
+                    let xv1 = vld1q_f32(r1.add(k));
+                    macro_rules! step {
+                        ($lane:expr) => {{
+                            let w0 = vld1q_f32(wk);
+                            let w1 = vld1q_f32(wk.add(4));
+                            a00 = vfmaq_laneq_f32::<$lane>(a00, w0, xv0);
+                            a01 = vfmaq_laneq_f32::<$lane>(a01, w1, xv0);
+                            a10 = vfmaq_laneq_f32::<$lane>(a10, w0, xv1);
+                            a11 = vfmaq_laneq_f32::<$lane>(a11, w1, xv1);
+                            wk = wk.add(8);
+                        }};
+                    }
+                    step!(0);
+                    step!(1);
+                    step!(2);
+                    step!(3);
+                    k += 4;
+                }
+                while k < in_dim {
+                    let w0 = vld1q_f32(wk);
+                    let w1 = vld1q_f32(wk.add(4));
+                    let x0 = *r0.add(k);
+                    let x1 = *r1.add(k);
+                    a00 = vfmaq_n_f32(a00, w0, x0);
+                    a01 = vfmaq_n_f32(a01, w1, x0);
+                    a10 = vfmaq_n_f32(a10, w0, x1);
+                    a11 = vfmaq_n_f32(a11, w1, x1);
+                    wk = wk.add(8);
+                    k += 1;
+                }
+                for (ri, (lo, hi)) in [(a00, a01), (a10, a11)].into_iter().enumerate() {
+                    let mut tmp = [0.0f32; 8];
+                    vst1q_f32(tmp.as_mut_ptr(), vaddq_f32(lo, b0));
+                    vst1q_f32(tmp.as_mut_ptr().add(4), vaddq_f32(hi, b1));
+                    let dst = &mut out[(r + ri) * out_dim..(r + ri + 1) * out_dim];
+                    for j in 0..out_dim {
+                        dst[j] = if apply_sig { sigmoid(tmp[j]) } else { tmp[j] };
+                    }
+                }
+                r += 2;
+            }
+
+            // Remaining 0..1 row (branchless 4× k-unrolled NEON)
             while r < c {
                 let row = src_ptr.add(r * src_ld);
                 let mut a0 = vdupq_n_f32(0.0);
@@ -2810,7 +3347,9 @@ mod tests {
         assert_eq!(chunk_rows_for_dim(512), CHUNK_ROWS);
         assert_eq!(chunk_rows_for_dim(736), CHUNK_ROWS);
         assert_eq!(chunk_rows_for_dim(768), WIDE_CHUNK_ROWS);
-        assert_eq!(chunk_rows_for_dim(1024), WIDE_CHUNK_ROWS);
+        assert_eq!(chunk_rows_for_dim(992), WIDE_CHUNK_ROWS);
+        assert_eq!(chunk_rows_for_dim(1024), CHUNK_1024);
+        assert_eq!(chunk_rows_for_dim(1536), CHUNK_1024);
 
         let narrow = make_synthetic_model(
             "cubeful_perspective196",
@@ -2884,6 +3423,133 @@ mod tests {
                     direct[0].to_bits(),
                     "wide model cubeful context 0-ULP mismatch board={b} ctx={ci}"
                 );
+            }
+        }
+
+        // Ultra-wide `max_dim >= 1024` tier (`CHUNK_1024 = 48`).
+        let ultra = make_synthetic_model(
+            "cubeful_perspective196",
+            200,
+            &[1024, 256],
+            Activation::Relu,
+            OutputMode::Equity,
+            903,
+        );
+        let mut ultra_scratch = EvalScratch::new(&ultra);
+        assert_eq!(ultra_scratch.max_chunk, CHUNK_1024);
+        for &n in &[1usize, 47, 48, 49, 100] {
+            let xs = make_sparse_inputs(n, 200, 200, 960 + n as u64);
+            let mut batch_out = vec![0.0f32; n];
+            ultra.forward_batch(&xs, 200, n, &mut batch_out, &mut ultra_scratch);
+            assert_eq!(ultra_scratch.max_chunk, CHUNK_1024);
+            for r in 0..n {
+                let mut single_out = [0.0f32; 1];
+                ultra.forward_single(
+                    &xs[r * 200..(r + 1) * 200],
+                    &mut single_out,
+                    &mut ultra_scratch,
+                );
+                assert_eq!(
+                    batch_out[r].to_bits(),
+                    single_out[0].to_bits(),
+                    "ultra-wide 1024 0-ULP mismatch at n={n} row={r}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dense_relu_probe_mr6_output_unrolls_and_fused_activations_are_zero_ulp_exact() {
+        // 1. Positive-biased ReLU model forces hidden layer l >= 1 union density > 95%,
+        //    exercising the dense probe + `kern_mr6_nv4_dense` + `MR=16/8/4` and `MR=6/2/1` output paths.
+        for mode in [
+            OutputMode::Equity,
+            OutputMode::Probability,
+            OutputMode::Prob5,
+        ] {
+            let mut rng = Rng(1234 + mode as u64);
+            let hidden = [64usize, 64, 37];
+            let out_dim = mode.output_dim();
+            let dims = [196usize, 64, 64, 37, out_dim];
+            let mut weights = Vec::new();
+            let mut biases = Vec::new();
+            for (li, pair) in dims.windows(2).enumerate() {
+                let (id, od) = (pair[0], pair[1]);
+                weights.push((0..od * id).map(|_| rng.f32_signed() * 0.2).collect());
+                // Strong positive bias on hidden layers so ReLU outputs are >95% non-zero.
+                let b_shift = if li < hidden.len() { 2.5f32 } else { 0.0f32 };
+                biases.push((0..od).map(|_| rng.f32_signed() + b_shift).collect());
+            }
+            let model = Model::from_parts(
+                "perspective196",
+                196,
+                Activation::Relu,
+                mode,
+                hidden.to_vec(),
+                &weights,
+                &biases,
+            )
+            .unwrap();
+            let mut scratch = EvalScratch::new(&model);
+
+            // Cover every MR=16, MR=8, MR=6, MR=4, MR=3, MR=2, MR=1 combination & tail.
+            for n in [
+                1usize, 2, 3, 5, 6, 7, 11, 12, 13, 15, 16, 17, 23, 24, 25, 31, 37,
+            ] {
+                let xs = make_sparse_inputs(n, 196, 196, 5000 + n as u64);
+                let mut batch_out = vec![0.0f32; n * out_dim];
+                model.forward_batch(&xs, 196, n, &mut batch_out, &mut scratch);
+                for r in 0..n {
+                    let mut single_out = vec![0.0f32; out_dim];
+                    model.forward_single(
+                        &xs[r * 196..(r + 1) * 196],
+                        &mut single_out,
+                        &mut scratch,
+                    );
+                    for j in 0..out_dim {
+                        assert_eq!(
+                            batch_out[r * out_dim + j].to_bits(),
+                            single_out[j].to_bits(),
+                            "dense probe / output unroll 0-ULP mismatch mode={mode:?} n={n} r={r} j={j}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Verify fused NEON LeakyRelu & Hardsigmoid match `apply_activation_scalar` bit-for-bit
+        //    on boundary, signed-zero, and interior values.
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            let test_vals: [f32; 20] = [
+                -10.0, -3.5, -3.0, -2.9999998, -1.5, -0.5, -1e-7, -0.0, 0.0, 1e-7, 0.5, 1.0,
+                1.234567, 2.5, 2.9999998, 3.0, 3.0000002, 4.5, 100.0, -100.0,
+            ];
+            for chunk in test_vals.as_chunks::<4>().0 {
+                let v = vld1q_f32(chunk.as_ptr());
+                for (act, mode) in [
+                    (Activation::Relu, ACT_RELU),
+                    (Activation::LeakyRelu, ACT_LEAKY_RELU),
+                    (Activation::Hardsigmoid, ACT_HARDSIGMOID),
+                ] {
+                    let got_v = dispatch_act!(mode, apply_act_vec, v);
+                    let mut got = [0.0f32; 4];
+                    vst1q_f32(got.as_mut_ptr(), got_v);
+                    for i in 0..4 {
+                        let expected = apply_activation_scalar(chunk[i], act);
+                        assert_eq!(
+                            got[i].to_bits(),
+                            expected.to_bits(),
+                            "fused NEON {act:?} mismatch on x={:?} (bits {:08x}): got={:?} ({:08x}) expected={:?} ({:08x})",
+                            chunk[i],
+                            chunk[i].to_bits(),
+                            got[i],
+                            got[i].to_bits(),
+                            expected,
+                            expected.to_bits()
+                        );
+                    }
+                }
             }
         }
     }

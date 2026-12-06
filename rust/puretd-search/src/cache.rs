@@ -27,8 +27,9 @@ pub struct CacheKey {
     /// 128-bit Zobrist hash of `(board, folded, depth, ctx_tag, filter_hash, config_hash)`.
     pub hash_lo: u64,
     pub hash_hi: u64,
-    /// Exact packed board representation (24 points + 2 bars + 2 offs + turn = 29 bytes).
-    pub packed_board: [u8; 29],
+    /// Exact packed board representation stored directly as 4 little-endian `u64` words
+    /// (24 points + 2 bars + 2 offs + turn = 29 bytes; upper 3 bytes of word 3 are 0).
+    pub packed_words: [u64; 4],
     /// `false` = post-cube `W`, `true` = pre-cube `V`.
     pub folded: bool,
     /// Search depth `d` of this cached node (`d >= 1`).
@@ -57,7 +58,55 @@ impl CacheKey {
         out
     }
 
+    /// Pack a `BoardState` directly into 4 little-endian `u64` words (upper 3 bytes of word 3 are 0).
+    #[inline(always)]
+    pub fn pack_board_words(board: &BoardState) -> [u64; 4] {
+        let p = &board.points;
+        let w0 = u64::from_le_bytes([
+            p[0] as i8 as u8,
+            p[1] as i8 as u8,
+            p[2] as i8 as u8,
+            p[3] as i8 as u8,
+            p[4] as i8 as u8,
+            p[5] as i8 as u8,
+            p[6] as i8 as u8,
+            p[7] as i8 as u8,
+        ]);
+        let w1 = u64::from_le_bytes([
+            p[8] as i8 as u8,
+            p[9] as i8 as u8,
+            p[10] as i8 as u8,
+            p[11] as i8 as u8,
+            p[12] as i8 as u8,
+            p[13] as i8 as u8,
+            p[14] as i8 as u8,
+            p[15] as i8 as u8,
+        ]);
+        let w2 = u64::from_le_bytes([
+            p[16] as i8 as u8,
+            p[17] as i8 as u8,
+            p[18] as i8 as u8,
+            p[19] as i8 as u8,
+            p[20] as i8 as u8,
+            p[21] as i8 as u8,
+            p[22] as i8 as u8,
+            p[23] as i8 as u8,
+        ]);
+        let w3 = u64::from_le_bytes([
+            board.bar[0] as u8,
+            board.bar[1] as u8,
+            board.off[0] as u8,
+            board.off[1] as u8,
+            board.turn as u8,
+            0,
+            0,
+            0,
+        ]);
+        [w0, w1, w2, w3]
+    }
+
     /// Construct a `CacheKey` with a deterministic 128-bit Zobrist hash.
+    #[inline]
     pub fn new(
         board: &BoardState,
         folded: bool,
@@ -66,9 +115,9 @@ impl CacheKey {
         filter_hash: u64,
         config_hash: u64,
     ) -> Self {
-        let packed_board = Self::pack_board(board);
-        let (hash_lo, hash_hi) = zobrist_128(
-            &packed_board,
+        let packed_words = Self::pack_board_words(board);
+        let (hash_lo, hash_hi) = zobrist_128_words(
+            &packed_words,
             folded,
             depth,
             ctx_tag,
@@ -78,7 +127,7 @@ impl CacheKey {
         Self {
             hash_lo,
             hash_hi,
-            packed_board,
+            packed_words,
             folded,
             depth,
             ctx_tag,
@@ -129,14 +178,10 @@ const fn wymix(a: u64, b: u64) -> u64 {
     (p as u64) ^ ((p >> 64) as u64)
 }
 
-/// Compute a deterministic, table-free 128-bit hash for a cache key.
-///
-/// Packs the 29-byte board + `(folded, depth)` into four `u64` words and mixes
-/// them with `(ctx_tag, filter_hash, config_hash)` via 128-bit WyHash/SplitMix64
-/// avalanche — zero L1d table footprint and full sensitivity to every bit.
-#[inline]
-pub fn zobrist_128(
-    packed_board: &[u8; 29],
+/// Compute a deterministic, table-free 128-bit hash directly from packed board words.
+#[inline(always)]
+pub fn zobrist_128_words(
+    words: &[u64; 4],
     folded: bool,
     depth: u8,
     ctx_tag: u64,
@@ -152,46 +197,10 @@ pub fn zobrist_128(
     const S6: u64 = 0xbf58_476d_1ce4_e5b9;
     const S7: u64 = 0x94d0_49bb_1331_11eb;
 
-    let w0 = u64::from_le_bytes([
-        packed_board[0],
-        packed_board[1],
-        packed_board[2],
-        packed_board[3],
-        packed_board[4],
-        packed_board[5],
-        packed_board[6],
-        packed_board[7],
-    ]);
-    let w1 = u64::from_le_bytes([
-        packed_board[8],
-        packed_board[9],
-        packed_board[10],
-        packed_board[11],
-        packed_board[12],
-        packed_board[13],
-        packed_board[14],
-        packed_board[15],
-    ]);
-    let w2 = u64::from_le_bytes([
-        packed_board[16],
-        packed_board[17],
-        packed_board[18],
-        packed_board[19],
-        packed_board[20],
-        packed_board[21],
-        packed_board[22],
-        packed_board[23],
-    ]);
-    let w3 = u64::from_le_bytes([
-        packed_board[24],
-        packed_board[25],
-        packed_board[26],
-        packed_board[27],
-        packed_board[28],
-        u8::from(folded),
-        depth,
-        0,
-    ]);
+    let w0 = words[0];
+    let w1 = words[1];
+    let w2 = words[2];
+    let w3 = words[3] | ((u64::from(u8::from(folded))) << 40) | ((u64::from(depth)) << 48);
 
     let mut lo = wymix(w0 ^ S0, S1) ^ wymix(w1 ^ S2, S3);
     let mut hi = wymix(w0.wrapping_add(S4), S5) ^ wymix(w1.wrapping_add(S6), S7);
@@ -208,6 +217,24 @@ pub fn zobrist_128(
     let final_lo = splitmix64_mix(lo ^ hi.rotate_left(17));
     let final_hi = splitmix64_mix(hi ^ final_lo.rotate_left(31));
     (final_lo, final_hi)
+}
+
+/// Compute a deterministic, table-free 128-bit hash for a cache key.
+///
+/// Packs the 29-byte board + `(folded, depth)` into four `u64` words and mixes
+/// them with `(ctx_tag, filter_hash, config_hash)` via 128-bit WyHash/SplitMix64
+/// avalanche — zero L1d table footprint and full sensitivity to every bit.
+#[inline]
+pub fn zobrist_128(
+    packed_board: &[u8; 29],
+    folded: bool,
+    depth: u8,
+    ctx_tag: u64,
+    filter_hash: u64,
+    config_hash: u64,
+) -> (u64, u64) {
+    let words = pack_board_words(packed_board);
+    zobrist_128_words(&words, folded, depth, ctx_tag, filter_hash, config_hash)
 }
 
 /// Pack a 29-byte board key into 4 little-endian `u64` words (upper 3 bytes of word 3 are 0).
@@ -517,30 +544,45 @@ pub struct TranspositionCache {
     mask: usize,
     generation: AtomicU32,
     counters: Box<[CounterShard]>,
+    track_stats: bool,
 }
 
 impl fmt::Debug for TranspositionCache {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TranspositionCache")
             .field("enabled", &self.is_enabled())
+            .field("track_stats", &self.track_stats)
             .field("stats", &self.stats())
             .finish()
     }
 }
 
 impl TranspositionCache {
-    /// Create a cache sized to approximately `cache_mb` MiB (`0` disables caching).
+    /// Create a cache sized to approximately `cache_mb` MiB (`0` disables caching),
+    /// with telemetry counters enabled.
     pub fn new(cache_mb: usize) -> Self {
+        Self::with_options(cache_mb, true)
+    }
+
+    /// Create a cache sized to approximately `cache_mb` MiB (`0` disables caching)
+    /// with configurable runtime stats tracking (`track_stats = false` skips all
+    /// per-probe / per-store atomic RMW counter increments).
+    pub fn with_options(cache_mb: usize, track_stats: bool) -> Self {
         if cache_mb == 0 {
-            return Self::with_bucket_count(0);
+            return Self::with_bucket_count_opts(0, track_stats);
         }
         let target_bytes = cache_mb.saturating_mul(1024 * 1024);
         let raw_buckets = (target_bytes / size_of::<Bucket>()).max(1);
         let num_buckets = 1usize << raw_buckets.ilog2();
-        Self::with_bucket_count(num_buckets)
+        Self::with_bucket_count_opts(num_buckets, track_stats)
     }
 
+    #[cfg(test)]
     fn with_bucket_count(num_buckets: usize) -> Self {
+        Self::with_bucket_count_opts(num_buckets, true)
+    }
+
+    fn with_bucket_count_opts(num_buckets: usize, track_stats: bool) -> Self {
         debug_assert!(num_buckets == 0 || num_buckets.is_power_of_two());
         let buckets = if num_buckets == 0 {
             Box::default()
@@ -549,7 +591,7 @@ impl TranspositionCache {
             vec.resize_with(num_buckets, Bucket::empty);
             vec.into_boxed_slice()
         };
-        let counters = if num_buckets == 0 {
+        let counters = if num_buckets == 0 || !track_stats {
             Box::default()
         } else {
             let mut cvec = Vec::with_capacity(COUNTER_SHARDS);
@@ -562,7 +604,14 @@ impl TranspositionCache {
             mask,
             generation: AtomicU32::new(1),
             counters,
+            track_stats,
         }
+    }
+
+    /// Whether per-probe/store telemetry counters are tracked.
+    #[inline]
+    pub fn tracks_stats(&self) -> bool {
+        self.track_stats
     }
 
     /// Create a disabled (zero-allocation) cache.
@@ -634,7 +683,7 @@ impl TranspositionCache {
         }
         let idx = (key.hash_lo as usize) & self.mask;
         let bucket = &self.buckets[idx];
-        let key_board = pack_board_words(&key.packed_board);
+        let key_board = &key.packed_words;
         let mut spins: u32 = 0;
 
         loop {
@@ -649,12 +698,12 @@ impl TranspositionCache {
                 continue;
             }
 
-            let cur_gen = self.generation.load(Ordering::Acquire);
+            let cur_gen = self.generation.load(Ordering::Relaxed);
             let found = if cur_gen != 0 {
                 let expected_meta_lo = pack_meta_lo(cur_gen, key.folded, key.depth);
                 bucket.ways[0]
-                    .try_read_match(key, &key_board, expected_meta_lo)
-                    .or_else(|| bucket.ways[1].try_read_match(key, &key_board, expected_meta_lo))
+                    .try_read_match(key, key_board, expected_meta_lo)
+                    .or_else(|| bucket.ways[1].try_read_match(key, key_board, expected_meta_lo))
             } else {
                 None
             };
@@ -662,11 +711,13 @@ impl TranspositionCache {
             fence(Ordering::Acquire);
             let s2 = bucket.seq.load(Ordering::Relaxed);
             if s1 == s2 {
-                let shard = &self.counters[counter_shard_idx()];
-                if found.is_some() {
-                    shard.hits.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    shard.misses.fetch_add(1, Ordering::Relaxed);
+                if self.track_stats {
+                    let shard = &self.counters[counter_shard_idx()];
+                    if found.is_some() {
+                        shard.hits.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        shard.misses.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 return found;
             }
@@ -688,7 +739,7 @@ impl TranspositionCache {
         }
         let idx = (key.hash_lo as usize) & self.mask;
         let bucket = &self.buckets[idx];
-        let key_board = pack_board_words(&key.packed_board);
+        let key_board = &key.packed_words;
         let _guard = bucket.lock_write();
         let cur_gen = self.generation.load(Ordering::Acquire);
         if cur_gen == 0 {
@@ -696,9 +747,9 @@ impl TranspositionCache {
         }
 
         let expected_meta_lo = pack_meta_lo(cur_gen, key.folded, key.depth);
-        let slot = if bucket.ways[0].matches_under_write_lock(key, &key_board, expected_meta_lo) {
+        let slot = if bucket.ways[0].matches_under_write_lock(key, key_board, expected_meta_lo) {
             0
-        } else if bucket.ways[1].matches_under_write_lock(key, &key_board, expected_meta_lo) {
+        } else if bucket.ways[1].matches_under_write_lock(key, key_board, expected_meta_lo) {
             1
         } else if bucket.ways[0].generation() != cur_gen {
             0
@@ -712,11 +763,13 @@ impl TranspositionCache {
             (key.hash_hi & 1) as usize
         };
 
-        bucket.ways[slot].write_under_lock(key, &key_board, val, cur_gen);
+        bucket.ways[slot].write_under_lock(key, key_board, val, cur_gen);
         drop(_guard);
-        self.counters[counter_shard_idx()]
-            .stores
-            .fetch_add(1, Ordering::Relaxed);
+        if self.track_stats {
+            self.counters[counter_shard_idx()]
+                .stores
+                .fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Read current cache telemetry counters.
@@ -737,6 +790,233 @@ impl TranspositionCache {
             capacity_entries: num_buckets * 2,
             bytes: num_buckets * size_of::<Bucket>(),
         }
+    }
+}
+
+/// One way in a compact non-atomic single-thread 2-way bucket (120 bytes).
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct LocalWay {
+    words: [u64; 15],
+}
+
+impl LocalWay {
+    #[inline]
+    const fn empty() -> Self {
+        Self { words: [0u64; 15] }
+    }
+
+    #[inline(always)]
+    fn generation(&self) -> u32 {
+        self.words[10] as u32
+    }
+
+    #[inline(always)]
+    fn depth(&self) -> u8 {
+        ((self.words[10] >> 40) & 0xFF) as u8
+    }
+
+    #[inline(always)]
+    fn matches(&self, key: &CacheKey, expected_meta_lo: u64) -> bool {
+        self.words[0] == key.hash_lo
+            && (self.words[10] & META_KEY_MASK) == expected_meta_lo
+            && self.words[1] == key.hash_hi
+            && self.words[2] == key.ctx_tag
+            && self.words[3] == key.filter_hash
+            && self.words[4] == key.config_hash
+            && self.words[11] == key.packed_words[0]
+            && self.words[12] == key.packed_words[1]
+            && self.words[13] == key.packed_words[2]
+            && self.words[14] == key.packed_words[3]
+    }
+
+    #[inline(always)]
+    fn decode_value(&self) -> CacheValue {
+        let val_tag = ((self.words[10] >> 48) & 0xFF) as u8;
+        match val_tag {
+            TAG_SCALAR => CacheValue::Scalar(f64::from_bits(self.words[5])),
+            TAG_JANOWSKI => CacheValue::Janowski {
+                val: f64::from_bits(self.words[5]),
+                sec: f64::from_bits(self.words[6]),
+            },
+            _ => CacheValue::Prob5([
+                f64::from_bits(self.words[5]),
+                f64::from_bits(self.words[6]),
+                f64::from_bits(self.words[7]),
+                f64::from_bits(self.words[8]),
+                f64::from_bits(self.words[9]),
+            ]),
+        }
+    }
+
+    #[inline(always)]
+    fn write(&mut self, key: &CacheKey, value: CacheValue, generation: u32) {
+        let val_tag = match value {
+            CacheValue::Scalar(v) => {
+                self.words[5] = v.to_bits();
+                TAG_SCALAR
+            }
+            CacheValue::Janowski { val, sec } => {
+                self.words[5] = val.to_bits();
+                self.words[6] = sec.to_bits();
+                TAG_JANOWSKI
+            }
+            CacheValue::Prob5(p) => {
+                self.words[5] = p[0].to_bits();
+                self.words[6] = p[1].to_bits();
+                self.words[7] = p[2].to_bits();
+                self.words[8] = p[3].to_bits();
+                self.words[9] = p[4].to_bits();
+                TAG_PROB5
+            }
+        };
+        self.words[0] = key.hash_lo;
+        self.words[1] = key.hash_hi;
+        self.words[2] = key.ctx_tag;
+        self.words[3] = key.filter_hash;
+        self.words[4] = key.config_hash;
+        self.words[11] = key.packed_words[0];
+        self.words[12] = key.packed_words[1];
+        self.words[13] = key.packed_words[2];
+        self.words[14] = key.packed_words[3];
+        self.words[10] = pack_meta_lo(generation, key.folded, key.depth) | ((val_tag as u64) << 48);
+    }
+}
+
+/// 2-way non-atomic bucket (256 bytes, 64-byte aligned).
+#[derive(Clone, Copy)]
+#[repr(C, align(64))]
+struct LocalBucket {
+    ways: [LocalWay; 2],
+}
+
+impl LocalBucket {
+    #[inline]
+    const fn empty() -> Self {
+        Self {
+            ways: [LocalWay::empty(), LocalWay::empty()],
+        }
+    }
+}
+
+/// Compact single-thread / thread-local non-atomic transposition cache (512 KiB–1 MiB L2-resident).
+///
+/// Zero atomics, zero seqlock fences, zero counter contention, O(1) generation-counter clear
+/// between independent positions (ideal for multi-worker `label_bank.rs` broad labeling).
+pub struct LocalTranspositionCache {
+    buckets: Box<[LocalBucket]>,
+    mask: usize,
+    generation: u32,
+}
+
+impl fmt::Debug for LocalTranspositionCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LocalTranspositionCache")
+            .field("buckets", &self.buckets.len())
+            .field("bytes", &(self.buckets.len() * size_of::<LocalBucket>()))
+            .field("generation", &self.generation)
+            .finish()
+    }
+}
+
+impl LocalTranspositionCache {
+    /// Default per-worker L2-resident cache size in KiB (512 KiB = 2,048 2-way buckets).
+    pub const DEFAULT_KB: usize = 512;
+
+    /// Allocate a non-atomic local cache sized to approximately `cache_kb` KiB (`0` disables).
+    pub fn new_kb(cache_kb: usize) -> Self {
+        Self::new_bytes(cache_kb.saturating_mul(1024))
+    }
+
+    /// Allocate a non-atomic local cache sized to approximately `target_bytes` bytes (`0` disables).
+    pub fn new_bytes(target_bytes: usize) -> Self {
+        if target_bytes < size_of::<LocalBucket>() {
+            return Self {
+                buckets: Box::default(),
+                mask: 0,
+                generation: 1,
+            };
+        }
+        let raw_buckets = (target_bytes / size_of::<LocalBucket>()).max(1);
+        let num_buckets = 1usize << raw_buckets.ilog2();
+        let buckets = vec![LocalBucket::empty(); num_buckets].into_boxed_slice();
+        Self {
+            buckets,
+            mask: num_buckets - 1,
+            generation: 1,
+        }
+    }
+
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        !self.buckets.is_empty()
+    }
+
+    #[inline]
+    pub fn bytes(&self) -> usize {
+        self.buckets.len() * size_of::<LocalBucket>()
+    }
+
+    /// O(1) generation-counter clear between positions.
+    #[inline]
+    pub fn clear(&mut self) {
+        if self.buckets.is_empty() {
+            return;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            for b in self.buckets.iter_mut() {
+                b.ways[0].words[10] = 0;
+                b.ways[1].words[10] = 0;
+            }
+            self.generation = 1;
+        }
+    }
+
+    /// Probe the local cache for an exact match on `key` (zero atomics, zero fences).
+    #[inline]
+    pub fn get(&self, key: &CacheKey) -> Option<CacheValue> {
+        if self.buckets.is_empty() {
+            return None;
+        }
+        let idx = (key.hash_lo as usize) & self.mask;
+        let bucket = &self.buckets[idx];
+        let expected_meta_lo = pack_meta_lo(self.generation, key.folded, key.depth);
+        if bucket.ways[0].matches(key, expected_meta_lo) {
+            return Some(bucket.ways[0].decode_value());
+        }
+        if bucket.ways[1].matches(key, expected_meta_lo) {
+            return Some(bucket.ways[1].decode_value());
+        }
+        None
+    }
+
+    /// Insert `val` for `key` into its 2-way bucket (zero atomics, zero locks).
+    #[inline]
+    pub fn put(&mut self, key: &CacheKey, val: CacheValue) {
+        if self.buckets.is_empty() {
+            return;
+        }
+        let idx = (key.hash_lo as usize) & self.mask;
+        let bucket = &mut self.buckets[idx];
+        let cur_gen = self.generation;
+        let expected_meta_lo = pack_meta_lo(cur_gen, key.folded, key.depth);
+        let slot = if bucket.ways[0].matches(key, expected_meta_lo) {
+            0
+        } else if bucket.ways[1].matches(key, expected_meta_lo) {
+            1
+        } else if bucket.ways[0].generation() != cur_gen {
+            0
+        } else if bucket.ways[1].generation() != cur_gen {
+            1
+        } else if bucket.ways[0].depth() < bucket.ways[1].depth() {
+            0
+        } else if bucket.ways[1].depth() < bucket.ways[0].depth() {
+            1
+        } else {
+            (key.hash_hi & 1) as usize
+        };
+        bucket.ways[slot].write(key, val, cur_gen);
     }
 }
 
@@ -884,11 +1164,13 @@ mod tests {
         // `hash_lo` and `hash_hi` to verify full field-level collision rejection.
         for i in 0..29 {
             let mut k = base_key;
-            k.packed_board[i] = k.packed_board[i].wrapping_add(1);
+            let word = i / 8;
+            let shift = (i % 8) * 8;
+            k.packed_words[word] ^= 1u64 << shift;
             assert_eq!(
                 cache.get(&k),
                 None,
-                "forced collision matched with mutated packed_board[{i}]"
+                "forced collision matched with mutated packed_board byte {i}"
             );
         }
 
@@ -1264,5 +1546,42 @@ mod tests {
             hot_cache.stats().hits,
             (n_threads * reads_per_thread) as u64
         );
+    }
+
+    #[test]
+    fn track_stats_false_skips_counters_and_local_cache_roundtrips() {
+        let cache = TranspositionCache::with_options(1, false);
+        assert!(cache.is_enabled());
+        assert!(!cache.tracks_stats());
+        let k1 = CacheKey::new(&sample_board(5), false, 2, 10, 20, 30);
+        assert_eq!(cache.get(&k1), None);
+        cache.put(&k1, CacheValue::Scalar(0.75));
+        assert_eq!(cache.get(&k1), Some(CacheValue::Scalar(0.75)));
+        let st = cache.stats();
+        assert_eq!(st.hits, 0);
+        assert_eq!(st.misses, 0);
+        assert_eq!(st.stores, 0);
+
+        let mut local = LocalTranspositionCache::new_kb(512);
+        assert!(local.is_enabled());
+        assert_eq!(local.bytes(), 512 * 1024);
+        let k2 = CacheKey::new(&sample_board(9), true, 1, 99, 88, 77);
+        let v_p5 = CacheValue::Prob5([0.6, 0.2, 0.01, 0.1, 0.005]);
+        assert_eq!(local.get(&k1), None);
+        local.put(&k1, CacheValue::Scalar(-0.25));
+        local.put(&k2, v_p5);
+        assert_eq!(local.get(&k1), Some(CacheValue::Scalar(-0.25)));
+        assert_eq!(local.get(&k2), Some(v_p5));
+        local.clear();
+        assert_eq!(local.get(&k1), None);
+        assert_eq!(local.get(&k2), None);
+
+        // Generation wrap-around in local cache.
+        local.generation = u32::MAX;
+        local.put(&k1, CacheValue::Scalar(1.25));
+        assert_eq!(local.get(&k1), Some(CacheValue::Scalar(1.25)));
+        local.clear();
+        assert_eq!(local.generation, 1);
+        assert_eq!(local.get(&k1), None);
     }
 }

@@ -15,7 +15,10 @@ use std::slice;
 use puretd_nn::CubePerspective;
 use puretd_sys::{get_legal_plays, BoardState, Play, BLACK, MAX_PLAYS, WHITE};
 
-use crate::bearoff_api::{BearoffLookup, BearoffScratch, BearoffTier, BO_R_MAX, HAZ_CACHE_SLOTS};
+use crate::bearoff_api::{
+    is_bearoff_candidate, BearoffJanEval, BearoffLookup, BearoffPlayoutEval, BearoffScratch,
+    BearoffTier, BO_R_MAX, HAZ_CACHE_SLOTS,
+};
 
 const BO_N: usize = 15;
 const N_POINTS: usize = 6;
@@ -154,7 +157,6 @@ struct BoView {
     opp: [usize; N_POINTS],
     off_me: i32,
     off_opp: i32,
-    cls: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -385,12 +387,62 @@ impl BearoffStore {
         self.ldf(self.off_p, a * self.n_ts + b)
     }
 
-    fn exact_tier_ref(&self, board: &BoardState, hazard: bool) -> TierRef {
-        if is_terminal(board) {
-            return TierRef::None;
+    #[inline]
+    fn os_win_prob(&self, im: usize, io: usize) -> f64 {
+        let fm = self.os_dist(self.off_f, im);
+        let fo = self.os_dist(self.off_f, io);
+        let fo_cdf = cumsum(&fo);
+        let mut s = 0.0_f64;
+        for r in 0..BO_R_MAX {
+            let surv = if r > 0 { 1.0 - fo_cdf[r - 1] } else { 1.0 };
+            s += fm[r] * surv;
         }
-        let v = view_state(board);
-        if !v.cls || v.off_me >= BO_N as i32 || v.off_opp >= BO_N as i32 {
+        s
+    }
+
+    #[inline]
+    fn exact_probs5_from_view(&self, v: &BoView) -> [f64; 5] {
+        let im = self.os_row(&v.me);
+        let io = self.os_row(&v.opp);
+        let fm = self.os_dist(self.off_f, im);
+        let fo = self.os_dist(self.off_f, io);
+        let fo_cdf = cumsum(&fo);
+
+        let mut p = [0.0_f64; 5];
+        let mut s = 0.0_f64;
+        for r in 0..BO_R_MAX {
+            let surv = if r > 0 { 1.0 - fo_cdf[r - 1] } else { 1.0 };
+            s += fm[r] * surv;
+        }
+        p[0] = s;
+
+        if v.off_opp == 0 {
+            let go = self.os_dist(self.off_g, io);
+            let go_cdf = cumsum(&go);
+            let mut sg = 0.0_f64;
+            for r in 0..BO_R_MAX {
+                let surv = if r > 0 { 1.0 - go_cdf[r - 1] } else { 1.0 };
+                sg += fm[r] * surv;
+            }
+            p[1] = sg;
+        }
+
+        if v.off_me == 0 {
+            let gm = self.os_dist(self.off_g, im);
+            let gm_cdf = cumsum(&gm);
+            let mut sl = 0.0_f64;
+            for r in 0..BO_R_MAX {
+                sl += fo[r] * (1.0 - gm_cdf[r]);
+            }
+            p[3] = sl;
+        }
+
+        p
+    }
+
+    #[inline]
+    fn exact_tier_from_view(&self, v: &BoView, hazard: bool) -> TierRef {
+        if v.off_me >= BO_N as i32 || v.off_opp >= BO_N as i32 {
             return TierRef::None;
         }
         if sum6(&v.me) <= self.ts_max && sum6(&v.opp) <= self.ts_max {
@@ -413,6 +465,17 @@ impl BearoffStore {
         } else {
             TierRef::Hazard(a, b)
         }
+    }
+
+    #[inline]
+    fn exact_tier_ref(&self, board: &BoardState, hazard: bool) -> TierRef {
+        if is_terminal(board) {
+            return TierRef::None;
+        }
+        let Some(v) = view_state_fast(board) else {
+            return TierRef::None;
+        };
+        self.exact_tier_from_view(&v, hazard)
     }
 
     /// Zero-allocation conditional-hazard DP (`race_dp3` in `puretd_janowski.c`).
@@ -558,59 +621,134 @@ impl BearoffLookup for BearoffStore {
         if is_terminal(board) {
             return None;
         }
-        let v = view_state(board);
-        if !v.cls {
-            return None;
-        }
-        let im = self.os_row(&v.me);
-        let io = self.os_row(&v.opp);
-        let fm = self.os_dist(self.off_f, im);
-        let gm = self.os_dist(self.off_g, im);
-        let fo = self.os_dist(self.off_f, io);
-        let go = self.os_dist(self.off_g, io);
-        let fo_cdf = cumsum(&fo);
-        let go_cdf = cumsum(&go);
-        let gm_cdf = cumsum(&gm);
-
-        let mut p = [0.0_f64; 5];
-        let mut s = 0.0_f64;
-        for r in 0..BO_R_MAX {
-            let surv = if r > 0 { 1.0 - fo_cdf[r - 1] } else { 1.0 };
-            s += fm[r] * surv;
-        }
-        p[0] = s;
-
-        if v.off_opp == 0 {
-            let mut sg = 0.0_f64;
-            for r in 0..BO_R_MAX {
-                let surv = if r > 0 { 1.0 - go_cdf[r - 1] } else { 1.0 };
-                sg += fm[r] * surv;
-            }
-            p[1] = sg;
-        }
-
-        if v.off_me == 0 {
-            let mut sl = 0.0_f64;
-            for r in 0..BO_R_MAX {
-                sl += fo[r] * (1.0 - gm_cdf[r]);
-            }
-            p[3] = sl;
-        }
-
-        Some(p)
+        let v = view_state_fast(board)?;
+        Some(self.exact_probs5_from_view(&v))
     }
 
     fn ts_win_prob(&self, board: &BoardState) -> Option<f64> {
         if is_terminal(board) {
             return None;
         }
-        let v = view_state(board);
-        if !v.cls || sum6(&v.me) > self.ts_max || sum6(&v.opp) > self.ts_max {
+        let v = view_state_fast(board)?;
+        if sum6(&v.me) > self.ts_max || sum6(&v.opp) > self.ts_max {
             return None;
         }
         let a = self.ts_row(&v.me);
         let b = self.ts_row(&v.opp);
         Some(self.ts_p(a, b))
+    }
+
+    fn exact_prob5_with_ts(&self, board: &BoardState) -> Option<([f64; 5], bool)> {
+        if is_terminal(board) {
+            return None;
+        }
+        let v = view_state_fast(board)?;
+        if sum6(&v.me) <= self.ts_max && sum6(&v.opp) <= self.ts_max {
+            let a = self.ts_row(&v.me);
+            let b = self.ts_row(&v.opp);
+            return Some(([self.ts_p(a, b), 0.0, 0.0, 0.0, 0.0], true));
+        }
+        Some((self.exact_probs5_from_view(&v), false))
+    }
+
+    fn playout_eval(
+        &self,
+        board: &BoardState,
+        persp: CubePerspective,
+        fold: bool,
+        hazard: bool,
+        scratch: &mut BearoffScratch,
+    ) -> Option<BearoffPlayoutEval> {
+        let p = persp as usize;
+        match self.exact_tier_ref(board, hazard) {
+            TierRef::None => None,
+            TierRef::TwoSided(a, b) => {
+                let do_fold = fold && persp != CubePerspective::Theirs;
+                let race_equity = if do_fold || persp == CubePerspective::Theirs {
+                    self.ts_v(a, b, p)
+                } else {
+                    let w = self.ts_wnd(a, b, &mut scratch.plays);
+                    w[p]
+                };
+                let win_prob = self.ts_p(a, b);
+                Some(BearoffPlayoutEval {
+                    tier: BearoffTier::TwoSided,
+                    race_equity,
+                    win_prob,
+                })
+            }
+            TierRef::Hazard(a, b) => {
+                let dp = self.haz_cached(a, b, scratch);
+                let race_equity = haz_equity(&dp, p, fold);
+                let win_prob = self.os_win_prob(a, b);
+                Some(BearoffPlayoutEval {
+                    tier: BearoffTier::Hazard,
+                    race_equity,
+                    win_prob,
+                })
+            }
+        }
+    }
+
+    fn jan_leaf_eval(
+        &self,
+        board: &BoardState,
+        single_persp: Option<CubePerspective>,
+        exact_fold: bool,
+        hazard: bool,
+        scratch: &mut BearoffScratch,
+    ) -> Option<BearoffJanEval> {
+        if is_terminal(board) {
+            return None;
+        }
+        let v = view_state_fast(board)?;
+        match self.exact_tier_from_view(&v, hazard) {
+            TierRef::TwoSided(a, b) => {
+                let mut eqs = [0.0; 3];
+                if let Some(persp) = single_persp {
+                    let p = persp as usize;
+                    let do_fold = exact_fold && persp != CubePerspective::Theirs;
+                    eqs[p] = if do_fold || persp == CubePerspective::Theirs {
+                        self.ts_v(a, b, p)
+                    } else {
+                        let w = self.ts_wnd(a, b, &mut scratch.plays);
+                        w[p]
+                    };
+                } else if exact_fold {
+                    eqs = [self.ts_v(a, b, 0), self.ts_v(a, b, 1), self.ts_v(a, b, 2)];
+                } else {
+                    let w = self.ts_wnd(a, b, &mut scratch.plays);
+                    eqs = [w[0], w[1], self.ts_v(a, b, 2)];
+                }
+                let win_prob = self.ts_p(a, b);
+                Some(BearoffJanEval::Exact {
+                    tier: BearoffTier::TwoSided,
+                    eqs,
+                    win_prob,
+                })
+            }
+            TierRef::Hazard(a, b) => {
+                let dp = self.haz_cached(a, b, scratch);
+                let eqs = if let Some(persp) = single_persp {
+                    let mut e = [0.0; 3];
+                    e[persp as usize] = haz_equity(&dp, persp as usize, exact_fold);
+                    e
+                } else {
+                    [
+                        haz_equity(&dp, 0, exact_fold),
+                        haz_equity(&dp, 1, exact_fold),
+                        haz_equity(&dp, 2, exact_fold),
+                    ]
+                };
+                let win_prob = self.os_win_prob(a, b);
+                Some(BearoffJanEval::Exact {
+                    tier: BearoffTier::Hazard,
+                    eqs,
+                    win_prob,
+                })
+            }
+            TierRef::None => Some(BearoffJanEval::Probs5(self.exact_probs5_from_view(&v))),
+        }
     }
 
     fn race_equity(
@@ -787,66 +925,38 @@ fn sum6(c: &[usize; N_POINTS]) -> usize {
     c[0] + c[1] + c[2] + c[3] + c[4] + c[5]
 }
 
-fn view_state(s: &BoardState) -> BoView {
+#[inline]
+fn view_state_fast(s: &BoardState) -> Option<BoView> {
     if s.turn != WHITE && s.turn != BLACK {
-        return BoView {
-            me: [0; N_POINTS],
-            opp: [0; N_POINTS],
-            off_me: 0,
-            off_opp: 0,
-            cls: false,
-        };
+        return None;
+    }
+    if !is_bearoff_candidate(s) {
+        return None;
     }
     let me = s.turn;
-    let op = 1 - s.turn;
-    let mut cls = s.bar[WHITE as usize] == 0 && s.bar[BLACK as usize] == 0;
-    if cls {
-        for &v in &s.points[N_POINTS..24] {
-            if v > 0 {
-                cls = false;
-                break;
-            }
-        }
-    }
-    if cls {
-        for &v in &s.points[0..(24 - N_POINTS)] {
-            if v < 0 {
-                cls = false;
-                break;
-            }
-        }
-    }
+    let op = 1 - me;
     let mut v_me = [0usize; N_POINTS];
     let mut v_opp = [0usize; N_POINTS];
-    for i in 0..N_POINTS {
-        let w = if s.points[i] > 0 {
-            s.points[i] as usize
-        } else {
-            0
-        };
-        let bl = if s.points[23 - i] < 0 {
-            (-s.points[23 - i]) as usize
-        } else {
-            0
-        };
-        if me == WHITE {
-            v_me[i] = w;
-            v_opp[i] = bl;
-        } else {
-            v_me[i] = bl;
-            v_opp[i] = w;
+    if me == WHITE {
+        for i in 0..N_POINTS {
+            v_me[i] = s.points[i] as usize;
+            v_opp[i] = (-s.points[23 - i]) as usize;
+        }
+    } else {
+        for i in 0..N_POINTS {
+            v_me[i] = (-s.points[23 - i]) as usize;
+            v_opp[i] = s.points[i] as usize;
         }
     }
     if sum6(&v_me) > BO_N || sum6(&v_opp) > BO_N {
-        cls = false;
+        return None;
     }
-    BoView {
+    Some(BoView {
         me: v_me,
         opp: v_opp,
         off_me: s.off[me as usize],
         off_opp: s.off[op as usize],
-        cls,
-    }
+    })
 }
 
 #[inline]

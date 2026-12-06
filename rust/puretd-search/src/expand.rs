@@ -9,8 +9,137 @@
 //!    and record their summed probability weight in `forced_pass_weight`.
 
 use puretd_sys::{
-    encode_state_slice, get_legal_plays, BoardState, Play, MAX_PLAYS, NUM_FEATURES_196, NUM_POINTS,
+    get_legal_plays, BoardState, Play, BLACK, MAX_PLAYS, NUM_FEATURES_196, NUM_POINTS, WHITE,
 };
+
+/// 4-float thermometer LUT for `0..=15` checkers on a point (0-ULP identical to `bg_engine.c:encode_state`).
+const THERM_LUT: [[f32; 4]; 16] = [
+    [0.0, 0.0, 0.0, 0.0],
+    [1.0, 0.0, 0.0, 0.0],
+    [1.0, 1.0, 0.0, 0.0],
+    [1.0, 1.0, 1.0, 0.0],
+    [1.0, 1.0, 1.0, 0.5],
+    [1.0, 1.0, 1.0, 1.0],
+    [1.0, 1.0, 1.0, 1.5],
+    [1.0, 1.0, 1.0, 2.0],
+    [1.0, 1.0, 1.0, 2.5],
+    [1.0, 1.0, 1.0, 3.0],
+    [1.0, 1.0, 1.0, 3.5],
+    [1.0, 1.0, 1.0, 4.0],
+    [1.0, 1.0, 1.0, 4.5],
+    [1.0, 1.0, 1.0, 5.0],
+    [1.0, 1.0, 1.0, 5.5],
+    [1.0, 1.0, 1.0, 6.0],
+];
+
+/// Borne-off count LUT (`k / 15.0f32`) for `0..=15` checkers.
+const OFF_LUT: [f32; 16] = [
+    0.0 / 15.0,
+    1.0 / 15.0,
+    2.0 / 15.0,
+    3.0 / 15.0,
+    4.0 / 15.0,
+    5.0 / 15.0,
+    6.0 / 15.0,
+    7.0 / 15.0,
+    8.0 / 15.0,
+    9.0 / 15.0,
+    10.0 / 15.0,
+    11.0 / 15.0,
+    12.0 / 15.0,
+    13.0 / 15.0,
+    14.0 / 15.0,
+    1.0,
+];
+
+#[inline(always)]
+fn therm_quad(n: i32) -> [f32; 4] {
+    if (n as u32) <= 15 {
+        THERM_LUT[n as usize]
+    } else if n > 15 {
+        [1.0, 1.0, 1.0, (n - 3) as f32 * 0.5]
+    } else {
+        [0.0; 4]
+    }
+}
+
+#[inline(always)]
+fn off_f32(n: i32) -> f32 {
+    if (n as u32) <= 15 {
+        OFF_LUT[n as usize]
+    } else {
+        (n as f32) / 15.0
+    }
+}
+
+/// Write `perspective196` features for `board` directly into 196 contiguous uninitialized
+/// `f32` slots starting at `dst` without a preceding zero-fill pass.
+///
+/// Strictly 0-ULP bit-identical to `c_engine::encode_state`.
+///
+/// # Safety
+/// `dst` must be valid for writes of `NUM_FEATURES_196` (`196`) contiguous `f32` values.
+#[inline]
+pub unsafe fn encode_board_ptr(board: &BoardState, dst: *mut f32) {
+    const ZERO4: [f32; 4] = [0.0; 4];
+    if board.turn == WHITE {
+        for (idx, &v) in board.points.iter().enumerate() {
+            let (my, opp) = if v > 0 {
+                (therm_quad(v), ZERO4)
+            } else if v < 0 {
+                (ZERO4, therm_quad(-v))
+            } else {
+                (ZERO4, ZERO4)
+            };
+            std::ptr::write_unaligned(dst.add(idx * 4) as *mut [f32; 4], my);
+            std::ptr::write_unaligned(dst.add(98 + idx * 4) as *mut [f32; 4], opp);
+        }
+        *dst.add(96) = (board.bar[WHITE as usize] as f32) * 0.5;
+        *dst.add(97) = off_f32(board.off[WHITE as usize]);
+        *dst.add(194) = (board.bar[BLACK as usize] as f32) * 0.5;
+        *dst.add(195) = off_f32(board.off[BLACK as usize]);
+    } else {
+        for idx in 0..24 {
+            let v = board.points[23 - idx];
+            let (my, opp) = if v < 0 {
+                (therm_quad(-v), ZERO4)
+            } else if v > 0 {
+                (ZERO4, therm_quad(v))
+            } else {
+                (ZERO4, ZERO4)
+            };
+            std::ptr::write_unaligned(dst.add(idx * 4) as *mut [f32; 4], my);
+            std::ptr::write_unaligned(dst.add(98 + idx * 4) as *mut [f32; 4], opp);
+        }
+        *dst.add(96) = (board.bar[BLACK as usize] as f32) * 0.5;
+        *dst.add(97) = off_f32(board.off[BLACK as usize]);
+        *dst.add(194) = (board.bar[WHITE as usize] as f32) * 0.5;
+        *dst.add(195) = off_f32(board.off[WHITE as usize]);
+    }
+}
+
+/// Pure-Rust inlined LUT `perspective196` encoder (0-ULP bit-identical to `c_engine::encode_state`).
+#[inline]
+pub fn encode_board_196(board: &BoardState, out: &mut [f32; NUM_FEATURES_196]) {
+    // SAFETY: `out` has length `NUM_FEATURES_196`.
+    unsafe {
+        encode_board_ptr(board, out.as_mut_ptr());
+    }
+}
+
+/// Append a `perspective196` feature row directly into `dst`'s spare capacity without double-zeroing.
+#[inline]
+pub fn push_encoded_board_196(board: &BoardState, dst: &mut Vec<f32>) {
+    dst.reserve(NUM_FEATURES_196);
+    let old_len = dst.len();
+    // SAFETY: `reserve(NUM_FEATURES_196)` guarantees at least 196 spare `f32` elements,
+    // and `encode_board_ptr` initializes all 196 slots before `set_len`.
+    unsafe {
+        let ptr = dst.spare_capacity_mut().as_mut_ptr() as *mut f32;
+        encode_board_ptr(board, ptr);
+        dst.set_len(old_len + NUM_FEATURES_196);
+    }
+}
 
 /// The 21 unordered dice rolls `(d1, d2)` (`1 <= d1 <= d2 <= 6`) in fixed order.
 pub const DICE_PAIRS: [(i32, i32); 21] = [
@@ -248,9 +377,7 @@ impl ExpandScratch {
         let idx = self.unique_boards.len() as u32;
         self.unique_boards.push(*board);
         self.unique_keys.push(key);
-        let start = self.feats196.len();
-        self.feats196.resize(start + NUM_FEATURES_196, 0.0);
-        encode_state_slice(board, &mut self.feats196[start..start + NUM_FEATURES_196]);
+        push_encoded_board_196(board, &mut self.feats196);
         idx
     }
 
@@ -439,6 +566,116 @@ mod tests {
             assert!(scratch.roll_is_pass[k]);
             assert_eq!(scratch.roll_replies(k).len(), 1);
             assert_eq!(scratch.roll_replies(k)[0].unique_idx, 0);
+        }
+    }
+
+    #[test]
+    fn encode_board_196_lut_is_zero_ulp_bit_identical_to_c_encode_state() {
+        use puretd_sys::encode_state;
+
+        let check_board = |b: &BoardState| {
+            let mut c_out = [0.0f32; NUM_FEATURES_196];
+            encode_state(b, &mut c_out);
+
+            let mut rs_out = [f32::NAN; NUM_FEATURES_196];
+            encode_board_196(b, &mut rs_out);
+
+            let mut vec_out: Vec<f32> = Vec::with_capacity(NUM_FEATURES_196 * 2);
+            push_encoded_board_196(b, &mut vec_out);
+            push_encoded_board_196(b, &mut vec_out);
+
+            for i in 0..NUM_FEATURES_196 {
+                assert_eq!(
+                    rs_out[i].to_bits(),
+                    c_out[i].to_bits(),
+                    "encode_board_196 mismatch at col {i} turn={}",
+                    b.turn
+                );
+                assert_eq!(
+                    vec_out[i].to_bits(),
+                    c_out[i].to_bits(),
+                    "push_encoded_board_196 row 0 mismatch at col {i}"
+                );
+                assert_eq!(
+                    vec_out[NUM_FEATURES_196 + i].to_bits(),
+                    c_out[i].to_bits(),
+                    "push_encoded_board_196 row 1 mismatch at col {i}"
+                );
+            }
+        };
+
+        // Initial board in both turns.
+        let mut init = BoardState::initial();
+        check_board(&init);
+        init.turn = BLACK;
+        check_board(&init);
+
+        // Edge boards: 15 checkers stacked on a single point, on bar, borne off, all counts 0..=15.
+        for turn in [WHITE, BLACK] {
+            for k in 0..=15i32 {
+                let mut b = BoardState {
+                    points: [0; 24],
+                    bar: [k, 15 - k],
+                    off: [15 - k, k],
+                    turn,
+                };
+                check_board(&b);
+                for pt in [0usize, 5, 11, 12, 18, 23] {
+                    b = BoardState {
+                        points: [0; 24],
+                        bar: [0, 0],
+                        off: [15 - k, 15 - k],
+                        turn,
+                    };
+                    b.points[pt] = k;
+                    if pt != 23 - pt {
+                        b.points[23 - pt] = -k;
+                    }
+                    check_board(&b);
+                }
+            }
+        }
+
+        // 1,000 random valid boards across both turns.
+        let mut seed = 0x1234_5678_9ABC_DEF0u64;
+        let mut next_u64 = || {
+            seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+        for _ in 0..1000 {
+            let mut b = BoardState {
+                points: [0; 24],
+                bar: [0; 2],
+                off: [0; 2],
+                turn: (next_u64() & 1) as i32,
+            };
+            // Place 15 white checkers randomly (points 0..24, bar, off) avoiding overlap.
+            let mut w_pts = [false; 24];
+            for _ in 0..15 {
+                let r = (next_u64() % 26) as usize;
+                if r < 24 {
+                    b.points[r] += 1;
+                    w_pts[r] = true;
+                } else if r == 24 {
+                    b.bar[0] += 1;
+                } else {
+                    b.off[0] += 1;
+                }
+            }
+            for _ in 0..15 {
+                let r = (next_u64() % 26) as usize;
+                if r < 24 && !w_pts[r] {
+                    b.points[r] -= 1;
+                } else if r == 24 {
+                    b.bar[1] += 1;
+                } else {
+                    b.off[1] += 1;
+                }
+            }
+            check_board(&b);
         }
     }
 }

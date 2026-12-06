@@ -15,8 +15,11 @@ pub use bgnv::{
     Activation, AlignedF32Buf, BgnvError, EngineKind, Layer, Model, OutputMode, BASE_FEATURES_196,
     CACHE_LINE_BYTES, CUBE_FEATURES, PANEL_WIDTH, PROB5_OUTPUTS,
 };
-pub use neon::{CubeContext, CubePerspective, EvalScratch, CHUNK_ROWS};
+pub use neon::{
+    CubeContext, CubePerspective, EvalScratch, CHUNK_1024, CHUNK_ROWS, WIDE_CHUNK_ROWS,
+};
 pub use prob5::{
-    equity5, flip_prob5, flip_prob5_f64, prob5_clamp, prob5_impossible_mask, prob5_postprocess,
-    prob5_sanity_zero,
+    equity5, flip_prob5, flip_prob5_f64, prob5_clamp, prob5_impossible_mask,
+    prob5_impossible_mask_board, prob5_postprocess, prob5_sanity_zero, prob5_sanity_zero_mask,
+    PROB5_MASK_LBG, PROB5_MASK_LG, PROB5_MASK_WBG, PROB5_MASK_WG,
 };

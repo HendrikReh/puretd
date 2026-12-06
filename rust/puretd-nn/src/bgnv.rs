@@ -282,14 +282,27 @@ pub struct Layer {
 impl Layer {
     /// Constructs a `Layer` from row-major weights `W[out_dim][in_dim]` and `bias[out_dim]`.
     pub fn from_row_major(in_dim: usize, out_dim: usize, w_rm: &[f32], bias_in: &[f32]) -> Self {
+        Self::from_row_major_with_mode(in_dim, out_dim, w_rm, bias_in, false)
+    }
+
+    /// Internal constructor that drops the unused `w_panels` allocation on narrow
+    /// output layers (`is_output_layer && out_dim <= 8`), where `run_output_layer`
+    /// reads exclusively from `w_compact`.
+    pub(crate) fn from_row_major_with_mode(
+        in_dim: usize,
+        out_dim: usize,
+        w_rm: &[f32],
+        bias_in: &[f32],
+        is_output_layer: bool,
+    ) -> Self {
         assert_eq!(w_rm.len(), out_dim * in_dim);
         assert_eq!(bias_in.len(), out_dim);
 
         let num_panels = out_dim.div_ceil(PANEL_WIDTH);
         let out_dim_padded = num_panels * PANEL_WIDTH;
 
-        let mut w_panels = AlignedF32Buf::zeroed(num_panels * in_dim * PANEL_WIDTH);
         let mut bias = AlignedF32Buf::zeroed(out_dim_padded);
+        bias[..out_dim].copy_from_slice(bias_in);
 
         let compact_stride = if out_dim == 1 {
             1
@@ -299,19 +312,31 @@ impl Layer {
             0
         };
         let mut w_compact = AlignedF32Buf::zeroed(in_dim * compact_stride);
-
-        for j in 0..out_dim {
-            bias[j] = bias_in[j];
-            let p = j / PANEL_WIDTH;
-            let jp = j % PANEL_WIDTH;
-            let src_row = &w_rm[j * in_dim..(j + 1) * in_dim];
-            let panel_base = p * in_dim * PANEL_WIDTH + jp;
-            for (k, &val) in src_row.iter().enumerate() {
-                w_panels[panel_base + k * PANEL_WIDTH] = val;
-                if compact_stride > 0 {
-                    w_compact[k * compact_stride + j] = val;
+        if compact_stride == 1 {
+            w_compact[..in_dim].copy_from_slice(w_rm);
+        } else if compact_stride > 0 {
+            for k in 0..in_dim {
+                let dst_k = k * compact_stride;
+                for j in 0..out_dim {
+                    w_compact[dst_k + j] = w_rm[j * in_dim + k];
                 }
             }
+        }
+
+        let need_panels = !(is_output_layer && compact_stride > 0);
+        let mut w_panels = if need_panels {
+            AlignedF32Buf::zeroed(num_panels * in_dim * PANEL_WIDTH)
+        } else {
+            AlignedF32Buf::zeroed(0)
+        };
+
+        if need_panels {
+            #[cfg(target_arch = "aarch64")]
+            unsafe {
+                pack_w_panels_neon(w_rm, in_dim, out_dim, num_panels, &mut w_panels);
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            pack_w_panels_tiled_scalar(w_rm, in_dim, out_dim, num_panels, &mut w_panels);
         }
 
         Self {
@@ -330,6 +355,130 @@ impl Layer {
     #[inline]
     pub fn panel_stride(&self) -> usize {
         self.in_dim * PANEL_WIDTH
+    }
+}
+
+/// Cache-friendly 4×4 NEON transpose into 128-byte-aligned `PANEL_WIDTH = 32` panels.
+///
+/// Tiles `k` in blocks of 32 floats (128 B = 1 source cache line per row) and sweeps
+/// `jp` sequentially across each output panel so every destination cache line is filled
+/// contiguously with 16-byte NEON stores.
+#[cfg(target_arch = "aarch64")]
+unsafe fn pack_w_panels_neon(
+    w_rm: &[f32],
+    in_dim: usize,
+    out_dim: usize,
+    num_panels: usize,
+    w_panels: &mut [f32],
+) {
+    use std::arch::aarch64::*;
+
+    const K_TILE: usize = 32;
+    let src_base = w_rm.as_ptr();
+    let dst_base = w_panels.as_mut_ptr();
+
+    for p in 0..num_panels {
+        let j_base = p * PANEL_WIDTH;
+        let j_count = (out_dim - j_base).min(PANEL_WIDTH);
+        let panel_dst = dst_base.add(p * in_dim * PANEL_WIDTH);
+
+        let mut k0 = 0usize;
+        while k0 < in_dim {
+            let k_end = (k0 + K_TILE).min(in_dim);
+            let mut k = k0;
+            while k + 4 <= k_end {
+                let dst_k0 = panel_dst.add(k * PANEL_WIDTH);
+                let dst_k1 = panel_dst.add((k + 1) * PANEL_WIDTH);
+                let dst_k2 = panel_dst.add((k + 2) * PANEL_WIDTH);
+                let dst_k3 = panel_dst.add((k + 3) * PANEL_WIDTH);
+
+                let mut jp = 0usize;
+                while jp + 4 <= j_count {
+                    let r0 = src_base.add((j_base + jp) * in_dim + k);
+                    let r1 = src_base.add((j_base + jp + 1) * in_dim + k);
+                    let r2 = src_base.add((j_base + jp + 2) * in_dim + k);
+                    let r3 = src_base.add((j_base + jp + 3) * in_dim + k);
+
+                    let v0 = vld1q_f32(r0);
+                    let v1 = vld1q_f32(r1);
+                    let v2 = vld1q_f32(r2);
+                    let v3 = vld1q_f32(r3);
+
+                    let t0 = vtrn1q_f32(v0, v1);
+                    let t1 = vtrn2q_f32(v0, v1);
+                    let t2 = vtrn1q_f32(v2, v3);
+                    let t3 = vtrn2q_f32(v2, v3);
+
+                    let c0 = vreinterpretq_f32_f64(vtrn1q_f64(
+                        vreinterpretq_f64_f32(t0),
+                        vreinterpretq_f64_f32(t2),
+                    ));
+                    let c1 = vreinterpretq_f32_f64(vtrn1q_f64(
+                        vreinterpretq_f64_f32(t1),
+                        vreinterpretq_f64_f32(t3),
+                    ));
+                    let c2 = vreinterpretq_f32_f64(vtrn2q_f64(
+                        vreinterpretq_f64_f32(t0),
+                        vreinterpretq_f64_f32(t2),
+                    ));
+                    let c3 = vreinterpretq_f32_f64(vtrn2q_f64(
+                        vreinterpretq_f64_f32(t1),
+                        vreinterpretq_f64_f32(t3),
+                    ));
+
+                    vst1q_f32(dst_k0.add(jp), c0);
+                    vst1q_f32(dst_k1.add(jp), c1);
+                    vst1q_f32(dst_k2.add(jp), c2);
+                    vst1q_f32(dst_k3.add(jp), c3);
+                    jp += 4;
+                }
+                while jp < j_count {
+                    let r = src_base.add((j_base + jp) * in_dim + k);
+                    *dst_k0.add(jp) = *r;
+                    *dst_k1.add(jp) = *r.add(1);
+                    *dst_k2.add(jp) = *r.add(2);
+                    *dst_k3.add(jp) = *r.add(3);
+                    jp += 1;
+                }
+                k += 4;
+            }
+            while k < k_end {
+                let dst_k = panel_dst.add(k * PANEL_WIDTH);
+                for jp in 0..j_count {
+                    *dst_k.add(jp) = *src_base.add((j_base + jp) * in_dim + k);
+                }
+                k += 1;
+            }
+            k0 = k_end;
+        }
+    }
+}
+
+/// Cache-friendly tiled scalar panel packing for non-aarch64 targets.
+#[cfg(not(target_arch = "aarch64"))]
+fn pack_w_panels_tiled_scalar(
+    w_rm: &[f32],
+    in_dim: usize,
+    out_dim: usize,
+    num_panels: usize,
+    w_panels: &mut [f32],
+) {
+    const K_TILE: usize = 32;
+    for p in 0..num_panels {
+        let j_base = p * PANEL_WIDTH;
+        let j_count = (out_dim - j_base).min(PANEL_WIDTH);
+        let panel_base = p * in_dim * PANEL_WIDTH;
+        let mut k0 = 0usize;
+        while k0 < in_dim {
+            let k_end = (k0 + K_TILE).min(in_dim);
+            for k in k0..k_end {
+                let dst_k = panel_base + k * PANEL_WIDTH;
+                for jp in 0..j_count {
+                    w_panels[dst_k + jp] = w_rm[(j_base + jp) * in_dim + k];
+                }
+            }
+            k0 = k_end;
+        }
     }
 }
 
@@ -474,7 +623,9 @@ impl Model {
                 ))
             })?;
 
-            let layer = Layer::from_row_major(prev_dim, layer_out, &w_rm, &bias_in);
+            let is_output = layer_idx == num_hidden;
+            let layer =
+                Layer::from_row_major_with_mode(prev_dim, layer_out, &w_rm, &bias_in, is_output);
             max_dim = max_dim.max(layer_out);
             max_padded_dim = max_padded_dim.max(layer.out_dim_padded);
             layers.push(layer);
@@ -535,7 +686,14 @@ impl Model {
             .chain(std::iter::once(&out_dim))
             .enumerate()
         {
-            let layer = Layer::from_row_major(prev_dim, layer_out, &weights_rm[i], &biases[i]);
+            let is_output = i == hidden_sizes.len();
+            let layer = Layer::from_row_major_with_mode(
+                prev_dim,
+                layer_out,
+                &weights_rm[i],
+                &biases[i],
+                is_output,
+            );
             max_dim = max_dim.max(layer_out);
             max_padded_dim = max_padded_dim.max(layer.out_dim_padded);
             layers.push(layer);
@@ -615,7 +773,14 @@ impl Model {
                     biases[i].len()
                 )));
             }
-            let layer = Layer::from_row_major(prev_dim, layer_out, weights_rm[i], biases[i]);
+            let is_output = i == hidden_sizes.len();
+            let layer = Layer::from_row_major_with_mode(
+                prev_dim,
+                layer_out,
+                weights_rm[i],
+                biases[i],
+                is_output,
+            );
             max_dim = max_dim.max(layer_out);
             max_padded_dim = max_padded_dim.max(layer.out_dim_padded);
             layers.push(layer);
@@ -924,5 +1089,87 @@ mod tests {
             &[&b0, &b1]
         )
         .is_err());
+    }
+
+    #[test]
+    fn tiled_neon_panel_pack_matches_reference_and_drops_output_w_panels() {
+        for &(in_dim, out_dim) in &[
+            (1usize, 1usize),
+            (3, 5),
+            (7, 33),
+            (31, 63),
+            (32, 32),
+            (35, 37),
+            (196, 512),
+            (200, 77),
+            (257, 65),
+        ] {
+            let w_rm: Vec<f32> = (0..out_dim * in_dim)
+                .map(|i| ((i as f32) * 0.125) - 17.5)
+                .collect();
+            let bias: Vec<f32> = (0..out_dim).map(|j| j as f32 * 0.5).collect();
+
+            let layer = Layer::from_row_major(in_dim, out_dim, &w_rm, &bias);
+            assert_eq!(
+                layer.w_panels.len(),
+                layer.num_panels * in_dim * PANEL_WIDTH
+            );
+
+            // Reference scalar check for every element in w_panels and w_compact.
+            for p in 0..layer.num_panels {
+                for k in 0..in_dim {
+                    for jp in 0..PANEL_WIDTH {
+                        let j = p * PANEL_WIDTH + jp;
+                        let expected = if j < out_dim {
+                            w_rm[j * in_dim + k]
+                        } else {
+                            0.0f32
+                        };
+                        let got = layer.w_panels[p * in_dim * PANEL_WIDTH + k * PANEL_WIDTH + jp];
+                        assert_eq!(
+                            got.to_bits(),
+                            expected.to_bits(),
+                            "w_panels mismatch ({in_dim}x{out_dim}) p={p} k={k} jp={jp}"
+                        );
+                    }
+                }
+            }
+            if layer.compact_stride > 0 {
+                for k in 0..in_dim {
+                    for j in 0..layer.compact_stride {
+                        let expected = if j < out_dim {
+                            w_rm[j * in_dim + k]
+                        } else {
+                            0.0f32
+                        };
+                        assert_eq!(
+                            layer.w_compact[k * layer.compact_stride + j].to_bits(),
+                            expected.to_bits(),
+                            "w_compact mismatch ({in_dim}x{out_dim}) k={k} j={j}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Verify Model drops unused w_panels on narrow output layers (out_dim <= 8),
+        // while retaining w_panels on hidden layers even when hidden out_dim <= 8.
+        let w0 = vec![0.1f32; 6 * 196];
+        let b0 = vec![0.0f32; 6];
+        let w1 = vec![0.2f32; 5 * 6];
+        let b1 = vec![0.0f32; 5];
+        let m = Model::from_raw_layers(
+            196,
+            Activation::Relu,
+            OutputMode::Prob5,
+            vec![6],
+            &[&w0, &w1],
+            &[&b0, &b1],
+        )
+        .unwrap();
+        assert!(!m.layers()[0].w_panels.is_empty());
+        assert!(m.layers()[1].w_panels.is_empty());
+        assert_eq!(m.layers()[1].compact_stride, 8);
+        assert_eq!(m.layers()[1].w_compact.len(), 6 * 8);
     }
 }

@@ -74,6 +74,57 @@ impl BearoffScratch {
     }
 }
 
+/// Fast inline non-contact bearoff pre-filter: returns `false` immediately whenever
+/// either player has a checker on the bar or outside their home board (`0..6` for WHITE,
+/// `18..24` for BLACK).
+#[inline(always)]
+pub fn is_bearoff_candidate(board: &BoardState) -> bool {
+    if (board.bar[0] | board.bar[1]) != 0 {
+        return false;
+    }
+    for &v in &board.points[6..18] {
+        if v != 0 {
+            return false;
+        }
+    }
+    for &v in &board.points[0..6] {
+        if v < 0 {
+            return false;
+        }
+    }
+    for &v in &board.points[18..24] {
+        if v > 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Result of a single-pass bearoff lookup for playout short-circuits and truncation leaves.
+#[derive(Debug, Clone, Copy)]
+pub struct BearoffPlayoutEval {
+    pub tier: BearoffTier,
+    /// Exact cubeful money race equity for the requested perspective (valid for `TwoSided`/`Hazard`).
+    pub race_equity: f64,
+    /// Exact win probability `P(win)` (gammons/backgammons are 0 in `TwoSided`/`Hazard`).
+    pub win_prob: f64,
+}
+
+/// Result of a single-pass bearoff evaluation for `Prob5Jan` leaves.
+#[derive(Debug, Clone, Copy)]
+pub enum BearoffJanEval {
+    /// Exact gammon-free tier (`TwoSided` or `Hazard`): carries cubeful money equities
+    /// (`[Centered, Mine, Theirs]`, or at `persp as usize` when `single_persp` is `Some`)
+    /// and exact `P(win)`.
+    Exact {
+        tier: BearoffTier,
+        eqs: [f64; 3],
+        win_prob: f64,
+    },
+    /// Contact-free gammon-possible bearoff (not exact gammon-free tier): exact 5-outcome probs.
+    Probs5([f64; 5]),
+}
+
 /// Thread-safe, read-only bearoff table lookup interface.
 ///
 /// All implementations must guard terminal states (`board.is_game_over()`) or
@@ -89,6 +140,88 @@ pub trait BearoffLookup: Send + Sync {
 
     /// Exact two-sided expectimax win probability `P(win)` for `TIER_TS` positions.
     fn ts_win_prob(&self, board: &BoardState) -> Option<f64>;
+
+    /// Single-pass bearoff `prob5` lookup: returns `Some(([p_w, 0, 0, 0, 0], true))` for
+    /// `TwoSided` positions, `Some((exact_probs5, false))` for other bearoff positions, or `None`.
+    fn exact_prob5_with_ts(&self, board: &BoardState) -> Option<([f64; 5], bool)> {
+        if let Some(p0) = self.ts_win_prob(board) {
+            return Some(([p0, 0.0, 0.0, 0.0, 0.0], true));
+        }
+        self.exact_probs5(board).map(|p| (p, false))
+    }
+
+    /// Single-pass cubeful playout evaluation avoiding redundant `view_state`/`bo_rank` lookups.
+    fn playout_eval(
+        &self,
+        board: &BoardState,
+        persp: CubePerspective,
+        fold: bool,
+        hazard: bool,
+        scratch: &mut BearoffScratch,
+    ) -> Option<BearoffPlayoutEval> {
+        let tier = self.exact_tier(board, hazard);
+        if tier == BearoffTier::None {
+            return None;
+        }
+        let race_equity = self.race_equity(board, persp, fold, hazard, scratch)?;
+        let win_prob = match tier {
+            BearoffTier::TwoSided => self.ts_win_prob(board).unwrap_or(0.5),
+            BearoffTier::Hazard => self.exact_probs5(board).map_or(0.5, |p| p[0]),
+            BearoffTier::None => unreachable!(),
+        };
+        Some(BearoffPlayoutEval {
+            tier,
+            race_equity,
+            win_prob,
+        })
+    }
+
+    /// Single-pass `Prob5Jan` leaf lookup (checks `TwoSided`, `Hazard`, and gammon-possible
+    /// `exact_probs5` in one `view_state`/`bo_rank` pass).
+    ///
+    /// When `single_persp` is `Some(p)`, only `eqs[p as usize]` is guaranteed populated in
+    /// `BearoffJanEval::Exact` (avoiding `ts_wnd` when `p == Theirs` and `exact_fold == false`).
+    fn jan_leaf_eval(
+        &self,
+        board: &BoardState,
+        single_persp: Option<CubePerspective>,
+        exact_fold: bool,
+        hazard: bool,
+        scratch: &mut BearoffScratch,
+    ) -> Option<BearoffJanEval> {
+        let tier = self.exact_tier(board, hazard);
+        match tier {
+            BearoffTier::TwoSided => {
+                let mut eqs = [0.0; 3];
+                if let Some(p) = single_persp {
+                    eqs[p as usize] = self.race_equity(board, p, exact_fold, hazard, scratch)?;
+                } else {
+                    eqs = self.race_equities_all(board, exact_fold, hazard, scratch)?;
+                }
+                let win_prob = self.ts_win_prob(board)?;
+                Some(BearoffJanEval::Exact {
+                    tier,
+                    eqs,
+                    win_prob,
+                })
+            }
+            BearoffTier::Hazard => {
+                let mut eqs = [0.0; 3];
+                if let Some(p) = single_persp {
+                    eqs[p as usize] = self.race_equity(board, p, exact_fold, hazard, scratch)?;
+                } else {
+                    eqs = self.race_equities_all(board, exact_fold, hazard, scratch)?;
+                }
+                let win_prob = self.exact_probs5(board)?[0];
+                Some(BearoffJanEval::Exact {
+                    tier,
+                    eqs,
+                    win_prob,
+                })
+            }
+            BearoffTier::None => self.exact_probs5(board).map(BearoffJanEval::Probs5),
+        }
+    }
 
     /// Exact cubeful money race equity for `TIER_TS` (or `TIER_HAZ` when `hazard == true`).
     /// `fold == true` returns pre-cube `V` (with mover's cube window); `fold == false` returns

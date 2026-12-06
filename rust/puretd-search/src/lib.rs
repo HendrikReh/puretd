@@ -16,12 +16,17 @@ pub mod types;
 pub mod vr_match;
 
 pub use bearoff::{BearoffError, BearoffStore};
-pub use bearoff_api::{BearoffLookup, BearoffScratch, BearoffTier};
-pub use cache::{CacheKey, CacheStats, CacheValue, TranspositionCache, DEFAULT_CACHE_MB};
+pub use bearoff_api::{
+    BearoffLookup, BearoffPlayoutEval, BearoffScratch, BearoffTier,
+};
+pub use cache::{
+    CacheKey, CacheStats, CacheValue, LocalTranspositionCache, TranspositionCache, DEFAULT_CACHE_MB,
+};
 pub use engine::{Engine, SearchScratch, MAX_DEPTH};
 pub use expand::{
-    dice_index, expand21_dedup, expand21_with_dedup, expand_roll_root, pack_board, pack_hash,
-    ExpandScratch, ReplyRef, DD_SLOTS, DICE_MULTIPLICITIES, DICE_PAIRS, DICE_WEIGHTS,
+    dice_index, encode_board_196, expand21_dedup, expand21_with_dedup, expand_roll_root,
+    pack_board, pack_hash, push_encoded_board_196, ExpandScratch, ReplyRef, DD_SLOTS,
+    DICE_MULTIPLICITIES, DICE_PAIRS, DICE_WEIGHTS,
 };
 pub use leaves::{JanBranch, JanLeaf, LeafScratch};
 pub use match_engine::{MatchCubeDecision, MatchDepthUpdate, MatchScoredMove, MAX_MATCH_CTXS};
@@ -35,8 +40,9 @@ pub use parallel::{
     set_current_thread_qos_user_initiated, CancelToken,
 };
 pub use rollout::{
-    CubeRolloutProgress, CubeRolloutResult, RolloutCandidateResult, RolloutConfig, RolloutPreset,
-    RolloutProgress, RolloutResult, DEFAULT_ROLLOUT_SEED, MAX_SAFETY_PLIES,
+    CubeRolloutProgress, CubeRolloutResult, MoneyRolloutPlan, RolloutCandidateResult,
+    RolloutConfig, RolloutPreset, RolloutProgress, RolloutResult, RolloutWorkerScratch,
+    DEFAULT_ROLLOUT_SEED, MAX_SAFETY_PLIES,
 };
 pub use rollout_rng::{
     ordered_roll_to_dice, CandidateRolloutStats, RolloutAccumulator, TrialDiceStream, TrialOutcome,

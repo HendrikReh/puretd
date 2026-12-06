@@ -33,6 +33,11 @@ fn main() {
         c_shims.join("layout_check.c"),
     ];
 
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let portable = env::var("PORTABLE").map(|v| v == "1").unwrap_or(false);
+    println!("cargo:rerun-if-env-changed=PORTABLE");
+
     let mut build = cc::Build::new();
     build
         .include(&c_engine)
@@ -44,6 +49,12 @@ fn main() {
         // Upstream C sources have two benign -Wextra notices; keep -Wall active.
         .warnings(true)
         .extra_warnings(false);
+
+    // Apple Clang's `-march=native` targets generic `apple-m1`; use `-mcpu=native`
+    // on macOS arm64 (unless PORTABLE=1) to unlock host CPU scheduling & ISA features.
+    if target_os == "macos" && target_arch == "aarch64" && !portable {
+        build.flag("-mcpu=native");
+    }
 
     if oracle_enabled {
         headers.push(c_api.join("puretd_backend.h"));
@@ -71,7 +82,6 @@ fn main() {
     build.compile("puretd_sys_c");
 
     // Link libm on Unix targets other than macOS (libSystem already bundles libm on macOS).
-    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os != "windows" && target_os != "macos" {
         println!("cargo:rustc-link-lib=m");
     }

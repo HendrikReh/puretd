@@ -18,21 +18,25 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use puretd_nn::{
-    flip_prob5_f64, neon::chunk_rows_for_dim, prob5_postprocess, CubeContext, CubePerspective,
-    EvalScratch, Model, BASE_FEATURES_196,
+    flip_prob5_f64, neon::chunk_rows_for_dim, CubeContext, CubePerspective, EvalScratch, Model,
+    BASE_FEATURES_196,
 };
 use puretd_sys::{
-    bgc_jan_cubeless_equity, bgc_jan_equity, bgc_jan_equity_folded, encode_state,
-    encode_state_slice, get_legal_plays, BoardState, Play, NUM_FEATURES_196,
+    bgc_jan_cubeless_equity, bgc_jan_equity, bgc_jan_equity_folded, get_legal_plays, BoardState,
+    Play, NUM_FEATURES_196,
 };
 use rayon::prelude::*;
 
-use crate::bearoff_api::{BearoffLookup, BearoffScratch, BearoffTier};
+use crate::bearoff_api::{BearoffJanEval, BearoffLookup, BearoffScratch};
 use crate::engine::Engine;
-use crate::expand::{dice_index, expand21_dedup, ExpandScratch, ReplyRef, DICE_WEIGHTS};
+use crate::expand::{
+    dice_index, encode_board_196, encode_board_ptr, expand21_dedup, push_encoded_board_196,
+    ExpandScratch, ReplyRef, DICE_WEIGHTS,
+};
 use crate::leaves::{
-    clamp_cubeful_leaf, eval_prob5_net_single, flip_scalar, jan_pick_better_mover, leaf_jan_batch,
-    leaf_scalar_batch, terminal_mover_value, JanBranch, LeafScratch,
+    clamp_cubeful_leaf_board, eval_prob5_net_single, flip_scalar, jan_pick_better_mover,
+    leaf_jan_batch, leaf_scalar_batch, prob5_postprocess_board, terminal_mover_value, JanBranch,
+    JanLeaf, LeafScratch,
 };
 use crate::met::{
     fold_match_cube, match_cube_decision, match_janowski_mwc, match_janowski_mwc_folded,
@@ -215,6 +219,46 @@ pub struct CubeRolloutResult {
     pub take: bool,
 }
 
+/// Target maximum active lanes in a sequential lockstep rollout micro-batch.
+const MICRO_BATCH_MAX_LANES: usize = 16;
+
+/// Reusable scratch buffers for lockstep micro-batched trials (`threads == 1`, `playout_plies == 0`).
+#[derive(Default)]
+struct MicroBatchScratch {
+    /// All legal resulting boards across active lanes in the current non-VR ply.
+    all_boards: Vec<BoardState>,
+    /// Reply refs parallel to `all_boards` (`unique_idx` indexes into `non_term_boards`).
+    replies: Vec<ReplyRef>,
+    /// Non-terminal resulting boards across active lanes.
+    non_term_boards: Vec<BoardState>,
+    /// Contiguous feature rows (`196` or `200` stride) for coalesced NN forward.
+    feats: Vec<f32>,
+    /// Secondary contiguous feature buffer (used for 2nd perspective group in cubeful cube checks).
+    feats_b: Vec<f32>,
+    /// Raw NN output buffer for coalesced batches.
+    raw_out: Vec<f32>,
+    /// Evaluated scalar values parallel to `non_term_boards`.
+    vals: Vec<f64>,
+    /// Evaluated `Prob5Jan` leaves parallel to `non_term_boards`.
+    jan_leaves: Vec<JanLeaf>,
+    /// Evaluated `prob5` vectors parallel to `non_term_boards` (match play).
+    probs5: Vec<[f64; 5]>,
+    /// Per-NN-row original index into `non_term_boards` or lane index.
+    nn_indices: Vec<usize>,
+    /// Secondary lane index list (e.g. `Mine` perspective cube checks).
+    nn_indices_b: Vec<usize>,
+    /// Per-NN-row gammons-count flag for cubeful clamping.
+    nn_gc: Vec<bool>,
+    /// Per-NN-row Janowski branch metadata for `Prob5Jan` coalesced batches.
+    nn_jan_branch: Vec<JanBranch>,
+    /// Per-lane spans for non-VR move selection: `(lane_idx, rep_start, rep_end, route_bo)`.
+    lane_spans: Vec<(usize, usize, usize, bool)>,
+    /// Per-lane spans for non-VR match move selection: `(lane_idx, rep_start, rep_end)`.
+    match_lane_spans: Vec<(usize, usize, usize)>,
+    /// Per-non-terminal-board bearoff-handled flag.
+    handled_bo: Vec<bool>,
+}
+
 /// Reusable per-worker scratch memory for rollout trials (zero heap allocations after warm-up).
 struct RolloutScratch {
     eval: EvalScratch,
@@ -227,6 +271,7 @@ struct RolloutScratch {
     match_probs5: Vec<[f64; 5]>,
     match_handled_by_bo: Vec<bool>,
     match_opp_mwc: Vec<f64>,
+    mb: MicroBatchScratch,
     // Lazy secondary scratch used only when `playout_plies == 1`.
     ply1_expand: Option<ExpandScratch>,
     ply1_leaves: Option<LeafScratch>,
@@ -249,6 +294,7 @@ struct HeavyRolloutBuffers {
     match_probs5: Vec<[f64; 5]>,
     match_handled_by_bo: Vec<bool>,
     match_opp_mwc: Vec<f64>,
+    mb: MicroBatchScratch,
     ply1_expand: Option<ExpandScratch>,
     ply1_leaves: Option<LeafScratch>,
     ply1_match_raw: Vec<f32>,
@@ -269,6 +315,7 @@ impl HeavyRolloutBuffers {
             match_probs5: Vec::with_capacity(1024),
             match_handled_by_bo: Vec::with_capacity(1024),
             match_opp_mwc: Vec::with_capacity(1024),
+            mb: MicroBatchScratch::default(),
             ply1_expand: if need_ply1 {
                 Some(ExpandScratch::new())
             } else {
@@ -346,6 +393,7 @@ impl RolloutScratchGuard {
                 match_probs5: b.match_probs5,
                 match_handled_by_bo: b.match_handled_by_bo,
                 match_opp_mwc: b.match_opp_mwc,
+                mb: b.mb,
                 ply1_expand: b.ply1_expand,
                 ply1_leaves: b.ply1_leaves,
                 ply1_match_raw: b.ply1_match_raw,
@@ -372,6 +420,7 @@ impl Drop for RolloutScratchGuard {
                     match_probs5: s.match_probs5,
                     match_handled_by_bo: s.match_handled_by_bo,
                     match_opp_mwc: s.match_opp_mwc,
+                    mb: s.mb,
                     ply1_expand: s.ply1_expand,
                     ply1_leaves: s.ply1_leaves,
                     ply1_match_raw: s.ply1_match_raw,
@@ -379,6 +428,96 @@ impl Drop for RolloutScratchGuard {
                     ply1_match_bo: s.ply1_match_bo,
                 });
             }
+        }
+    }
+}
+
+/// Reusable RAII rollout worker scratch checked out from the process-wide pool.
+pub struct RolloutWorkerScratch {
+    guard: RolloutScratchGuard,
+}
+
+impl RolloutWorkerScratch {
+    #[inline]
+    fn as_mut(&mut self) -> &mut RolloutScratch {
+        &mut self.guard.scratches[0]
+    }
+}
+
+/// Precomputed rollout plan (opening caches + specs) enabling fine-grained trial-level
+/// scheduling (e.g. `label_bank.rs` tail trial splitting) with strict 0-ULP parity to
+/// `Engine::rollout_position` / `Engine::rollout_cube`.
+pub struct MoneyRolloutPlan {
+    root_player: i32,
+    specs: Vec<MoneyBranchSpec>,
+    caches: Vec<BranchOpeningCache>,
+    config: RolloutConfig,
+}
+
+impl MoneyRolloutPlan {
+    /// Number of branches (`1` for position rollout, `1` or `2` for cube rollout).
+    #[inline]
+    pub fn num_branches(&self) -> usize {
+        self.specs.len()
+    }
+
+    /// Evaluate trials `trial_start..trial_end` across all branches into `out`
+    /// (`out.len() == (trial_end - trial_start) as usize * self.num_branches()`, row-major
+    /// `[t_offset * n_branches + branch_idx]`), using lockstep micro-batching when `playout_plies == 0`.
+    pub fn eval_trial_range(
+        &self,
+        engine: &Engine,
+        trial_start: u32,
+        trial_end: u32,
+        cancel: &CancelToken,
+        scratch: &mut RolloutWorkerScratch,
+        out: &mut [TrialOutcome],
+    ) -> Result<(), SearchError> {
+        let n_trials = (trial_end - trial_start) as usize;
+        let n_cands = self.specs.len();
+        debug_assert_eq!(out.len(), n_trials * n_cands);
+        if n_trials == 0 || n_cands == 0 {
+            return Ok(());
+        }
+        let sc = scratch.as_mut();
+        if self.config.playout_plies == 0 && n_trials * n_cands >= 2 {
+            let trials_per_mb = (MICRO_BATCH_MAX_LANES / n_cands).clamp(1, MICRO_BATCH_MAX_LANES);
+            let mut off = 0usize;
+            while off < n_trials {
+                let take = trials_per_mb.min(n_trials - off);
+                let t0 = trial_start + off as u32;
+                let t1 = t0 + take as u32;
+                let dst = &mut out[off * n_cands..(off + take) * n_cands];
+                engine.play_money_microbatch(
+                    self.root_player,
+                    &self.specs,
+                    &self.caches,
+                    t0,
+                    t1,
+                    &self.config,
+                    cancel,
+                    sc,
+                    dst,
+                )?;
+                off += take;
+            }
+            Ok(())
+        } else {
+            for off in 0..n_trials {
+                let t_idx = trial_start + off as u32;
+                for c_idx in 0..n_cands {
+                    out[off * n_cands + c_idx] = engine.play_money_trial(
+                        self.root_player,
+                        &self.specs[c_idx],
+                        &self.caches[c_idx],
+                        t_idx,
+                        &self.config,
+                        cancel,
+                        sc,
+                    )?;
+                }
+            }
+            Ok(())
         }
     }
 }
@@ -492,9 +631,7 @@ fn expand_single_roll_fast(
         } else {
             let idx = expand.unique_boards.len() as u32;
             expand.unique_boards.push(rs);
-            let start = expand.feats196.len();
-            expand.feats196.resize(start + NUM_FEATURES_196, 0.0);
-            encode_state_slice(&rs, &mut expand.feats196[start..start + NUM_FEATURES_196]);
+            push_encoded_board_196(&rs, &mut expand.feats196);
             expand.replies.push(ReplyRef::non_terminal(idx));
         }
     }
@@ -512,10 +649,7 @@ fn eval_match_prob5_single_safe(
     eval_scratch: &mut EvalScratch,
 ) -> [f64; 5] {
     if let Some(bo) = bearoff {
-        if let Some(p0) = bo.ts_win_prob(board) {
-            return [p0, 0.0, 0.0, 0.0, 0.0];
-        }
-        if let Some(p) = bo.exact_probs5(board) {
+        if let Some((p, _)) = bo.exact_prob5_with_ts(board) {
             return p;
         }
     }
@@ -558,10 +692,7 @@ fn eval_match_prob5_batch_safe(
         handled_by_bo.resize(n, false);
         n_nn = 0;
         for (i, b) in boards.iter().enumerate() {
-            if let Some(p0) = bo.ts_win_prob(b) {
-                probs_out[i] = [p0, 0.0, 0.0, 0.0, 0.0];
-                handled_by_bo[i] = true;
-            } else if let Some(p) = bo.exact_probs5(b) {
+            if let Some((p, _)) = bo.exact_prob5_with_ts(b) {
                 probs_out[i] = p;
                 handled_by_bo[i] = true;
             } else {
@@ -587,12 +718,8 @@ fn eval_match_prob5_batch_safe(
                 raw_out[base + 3],
                 raw_out[base + 4],
             ];
-            let sanity = if board_sanity {
-                Some(&feats196[i * BASE_FEATURES_196..(i + 1) * BASE_FEATURES_196])
-            } else {
-                None
-            };
-            let (clamped, _) = prob5_postprocess(raw, sanity);
+            let sanity = board_sanity.then_some(&boards[i]);
+            let (clamped, _) = prob5_postprocess_board(raw, sanity);
             probs_out[i] = [
                 clamped[0] as f64,
                 clamped[1] as f64,
@@ -625,12 +752,8 @@ fn eval_match_prob5_batch_safe(
                 raw_out[base + 3],
                 raw_out[base + 4],
             ];
-            let sanity = if board_sanity {
-                Some(&compact_feats[ci * BASE_FEATURES_196..(ci + 1) * BASE_FEATURES_196])
-            } else {
-                None
-            };
-            let (clamped, _) = prob5_postprocess(raw, sanity);
+            let sanity = board_sanity.then_some(&boards[orig_i]);
+            let (clamped, _) = prob5_postprocess_board(raw, sanity);
             probs_out[orig_i] = [
                 clamped[0] as f64,
                 clamped[1] as f64,
@@ -651,7 +774,7 @@ enum PreCubeDecision {
 }
 
 /// Cached chosen outcome for one of the 21 unordered rolls at ply 0 or ply 1.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum PlyOutcome {
     Terminal { gr: u8 },
     NextBoard(BoardState),
@@ -1155,6 +1278,103 @@ impl Engine {
         }
     }
 
+    /// Check out a pooled reusable [`RolloutWorkerScratch`] for custom trial-level orchestration.
+    pub fn checkout_rollout_scratch(&self, need_ply1: bool) -> RolloutWorkerScratch {
+        RolloutWorkerScratch {
+            guard: RolloutScratchGuard::checkout(self.model(), 1, need_ply1),
+        }
+    }
+
+    /// Prepare a reusable [`MoneyRolloutPlan`] for a single money/DMP position (precomputing
+    /// opening caches once) so callers such as `label_bank.rs` can split trials across workers.
+    pub fn prepare_money_position_rollout(
+        &self,
+        board: &BoardState,
+        cube: Option<CubeState>,
+        pre_cube: bool,
+        config: &RolloutConfig,
+        cancel: &CancelToken,
+    ) -> Result<MoneyRolloutPlan, SearchError> {
+        config.validate()?;
+        if cancel.is_cancelled() {
+            return Err(SearchError::Cancelled);
+        }
+        if board.is_game_over() {
+            return Err(SearchError::TerminalPosition);
+        }
+        let cube = self.validate_money_cube(cube)?;
+        let specs = vec![MoneyBranchSpec {
+            board: *board,
+            cube,
+            cube_mult: 1.0,
+            pre_cube_at_start: pre_cube,
+        }];
+        let caches = self.build_money_opening_caches(&specs, config, cancel)?;
+        Ok(MoneyRolloutPlan {
+            root_player: board.turn,
+            specs,
+            caches,
+            config: *config,
+        })
+    }
+
+    /// Prepare a reusable [`MoneyRolloutPlan`] for a money-game cube rollout (`NoDouble` vs
+    /// `DoubleTake`) so callers such as `label_bank.rs` can split trials across workers.
+    pub fn prepare_money_cube_rollout(
+        &self,
+        board: &BoardState,
+        cube: CubeState,
+        config: &RolloutConfig,
+        cancel: &CancelToken,
+    ) -> Result<MoneyRolloutPlan, SearchError> {
+        config.validate()?;
+        if !self.mode().is_cubeful() {
+            return Err(SearchError::IncompatibleModel(format!(
+                "rollout_cube requires Cubeful or Prob5Jan mode, got {:?}",
+                self.mode()
+            )));
+        }
+        cube.validate()?;
+        if cancel.is_cancelled() {
+            return Err(SearchError::Cancelled);
+        }
+        if board.is_game_over() {
+            return Err(SearchError::TerminalPosition);
+        }
+        let root_player = board.turn;
+        let can_offer = cube.can_offer(root_player);
+        let specs = if can_offer {
+            vec![
+                MoneyBranchSpec {
+                    board: *board,
+                    cube: Some(cube),
+                    cube_mult: 1.0,
+                    pre_cube_at_start: false,
+                },
+                MoneyBranchSpec {
+                    board: *board,
+                    cube: Some(cube.after_take(root_player)),
+                    cube_mult: 2.0,
+                    pre_cube_at_start: false,
+                },
+            ]
+        } else {
+            vec![MoneyBranchSpec {
+                board: *board,
+                cube: Some(cube),
+                cube_mult: 1.0,
+                pre_cube_at_start: false,
+            }]
+        };
+        let caches = self.build_money_opening_caches(&specs, config, cancel)?;
+        Ok(MoneyRolloutPlan {
+            root_player,
+            specs,
+            caches,
+            config: *config,
+        })
+    }
+
     fn run_money_branches<F>(
         &self,
         root_player: i32,
@@ -1167,6 +1387,22 @@ impl Engine {
         F: FnMut(u32, &[CandidateRolloutStats]),
     {
         let caches = self.build_money_opening_caches(specs, config, cancel)?;
+        let use_parallel = config.threads.max(1) > 1 && rayon::current_thread_index().is_none();
+        if !use_parallel
+            && config.playout_plies == 0
+            && config.trials > 0
+            && !specs.is_empty()
+            && (config.trials as usize) * specs.len() >= 2
+        {
+            return self.run_money_branches_microbatched(
+                root_player,
+                specs,
+                &caches,
+                config,
+                cancel,
+                on_batch,
+            );
+        }
         self.run_branches_generic(
             specs.len(),
             config,
@@ -1198,6 +1434,22 @@ impl Engine {
         F: FnMut(u32, &[CandidateRolloutStats]),
     {
         let caches = self.build_match_opening_caches(specs, config, cancel)?;
+        let use_parallel = config.threads.max(1) > 1 && rayon::current_thread_index().is_none();
+        if !use_parallel
+            && config.playout_plies == 0
+            && config.trials > 0
+            && !specs.is_empty()
+            && (config.trials as usize) * specs.len() >= 2
+        {
+            return self.run_match_branches_microbatched(
+                root_player,
+                specs,
+                &caches,
+                config,
+                cancel,
+                on_batch,
+            );
+        }
         self.run_branches_generic(
             specs.len(),
             config,
@@ -1534,6 +1786,220 @@ impl Engine {
         Ok(())
     }
 
+    /// Share ply-1 `expand21_dedup` + 2-context eval across `NoDouble` (`e0`, `cube0`) and
+    /// `DoubleTake` (`e1`, `cube1`) in `rollout_cube` whenever `e0.chosen[r0] == e1.chosen[r0]`.
+    #[allow(clippy::too_many_arguments)]
+    fn populate_shared_money_cube_ply1_caches(
+        &self,
+        e0: &PlyVrEntry,
+        cube0: CubeState,
+        e1: &PlyVrEntry,
+        cube1: CubeState,
+        fold_enabled: bool,
+        config: &RolloutConfig,
+        cancel: &CancelToken,
+        scratch: &mut RolloutScratch,
+        cache0: &mut BranchOpeningCache,
+        cache1: &mut BranchOpeningCache,
+    ) -> Result<(), SearchError> {
+        if config.truncate_plies.is_some_and(|lim| lim <= 1) {
+            return Ok(());
+        }
+        let mut seen0: Vec<(
+            BoardState,
+            Option<PreCubeDecision>,
+            Option<Arc<PlyVrEntry>>,
+        )> = Vec::with_capacity(21);
+        let mut seen1: Vec<(
+            BoardState,
+            Option<PreCubeDecision>,
+            Option<Arc<PlyVrEntry>>,
+        )> = Vec::with_capacity(21);
+
+        let resolve_pre_cube =
+            |board1: &BoardState,
+             c: CubeState,
+             scratch: &mut RolloutScratch|
+             -> (Option<PreCubeDecision>, CubeState, bool) {
+                if fold_enabled && c.can_offer(board1.turn) && c.value < MAX_ROLLOUT_MONEY_CUBE {
+                    let persp = c.persp_for(board1.turn);
+                    let (v_nd, v_dt) =
+                        self.eval_money_cube_pair(board1, c, config.playout_plies, scratch);
+                    let (offer, take) = money_cube_decision(v_nd, v_dt, persp, c.jacoby);
+                    if offer {
+                        if !take {
+                            return (Some(PreCubeDecision::DoubleDrop), c, true);
+                        }
+                        return (
+                            Some(PreCubeDecision::DoubleTake),
+                            c.after_take(board1.turn),
+                            false,
+                        );
+                    }
+                    return (Some(PreCubeDecision::NoDouble), c, false);
+                }
+                (None, c, false)
+            };
+
+        for r0 in 0..21 {
+            if cancel.is_cancelled() {
+                return Err(SearchError::Cancelled);
+            }
+            // Fast shared path when both branches chose the exact same ply-0 board.
+            if let (PlyOutcome::NextBoard(b0), PlyOutcome::NextBoard(b1)) =
+                (e0.chosen[r0], e1.chosen[r0])
+            {
+                if b0 == b1 {
+                    let hit0 = seen0.iter().find(|(b, _, _)| *b == b0).cloned();
+                    let hit1 = seen1.iter().find(|(b, _, _)| *b == b1).cloned();
+                    if let (Some((_, d0, v0)), Some((_, d1, v1))) = (hit0, hit1) {
+                        cache0.ply1_cube[r0] = d0;
+                        cache0.ply1_vr[r0] = v0;
+                        cache1.ply1_cube[r0] = d1;
+                        cache1.ply1_vr[r0] = v1;
+                        continue;
+                    }
+                    if !config.disable_playout_bearoff {
+                        if let Some(bo) = self.bearoff_ref() {
+                            if self
+                                .try_money_playout_bearoff(
+                                    &b0,
+                                    Some(cube0),
+                                    fold_enabled,
+                                    bo,
+                                    &mut scratch.bearoff,
+                                )
+                                .is_some()
+                            {
+                                seen0.push((b0, None, None));
+                                seen1.push((b0, None, None));
+                                continue;
+                            }
+                        }
+                    }
+
+                    let (dec0, c0_after, drop0) = resolve_pre_cube(&b0, cube0, scratch);
+                    let (dec1, c1_after, drop1) = resolve_pre_cube(&b0, cube1, scratch);
+                    let (vr0, vr1) = match (drop0, drop1) {
+                        (false, false) => {
+                            let (v0, v1) = self.build_shared_money_cube_ply0_vr(
+                                &b0,
+                                c0_after,
+                                c1_after,
+                                config.playout_plies,
+                                scratch,
+                            );
+                            (Some(v0), Some(v1))
+                        }
+                        (false, true) => (
+                            Some(Arc::new(self.build_money_ply_vr_entry(
+                                &b0,
+                                Some(c0_after),
+                                config.playout_plies,
+                                scratch,
+                            ))),
+                            None,
+                        ),
+                        (true, false) => (
+                            None,
+                            Some(Arc::new(self.build_money_ply_vr_entry(
+                                &b0,
+                                Some(c1_after),
+                                config.playout_plies,
+                                scratch,
+                            ))),
+                        ),
+                        (true, true) => (None, None),
+                    };
+
+                    cache0.ply1_cube[r0] = dec0;
+                    cache0.ply1_vr[r0] = vr0.clone();
+                    cache1.ply1_cube[r0] = dec1;
+                    cache1.ply1_vr[r0] = vr1.clone();
+                    seen0.push((b0, dec0, vr0));
+                    seen1.push((b0, dec1, vr1));
+                    continue;
+                }
+            }
+
+            // Divergent ply-0 moves (or terminal): evaluate each branch independently.
+            if let PlyOutcome::NextBoard(board1) = e0.chosen[r0] {
+                if let Some((_, d, v)) = seen0.iter().find(|(b, _, _)| *b == board1) {
+                    cache0.ply1_cube[r0] = *d;
+                    cache0.ply1_vr[r0] = v.clone();
+                } else {
+                    let bo_hit = !config.disable_playout_bearoff
+                        && self.bearoff_ref().is_some_and(|bo| {
+                            self.try_money_playout_bearoff(
+                                &board1,
+                                Some(cube0),
+                                fold_enabled,
+                                bo,
+                                &mut scratch.bearoff,
+                            )
+                            .is_some()
+                        });
+                    if bo_hit {
+                        seen0.push((board1, None, None));
+                    } else {
+                        let (dec, c_after, dropped) = resolve_pre_cube(&board1, cube0, scratch);
+                        let vr = if dropped {
+                            None
+                        } else {
+                            Some(Arc::new(self.build_money_ply_vr_entry(
+                                &board1,
+                                Some(c_after),
+                                config.playout_plies,
+                                scratch,
+                            )))
+                        };
+                        cache0.ply1_cube[r0] = dec;
+                        cache0.ply1_vr[r0] = vr.clone();
+                        seen0.push((board1, dec, vr));
+                    }
+                }
+            }
+
+            if let PlyOutcome::NextBoard(board1) = e1.chosen[r0] {
+                if let Some((_, d, v)) = seen1.iter().find(|(b, _, _)| *b == board1) {
+                    cache1.ply1_cube[r0] = *d;
+                    cache1.ply1_vr[r0] = v.clone();
+                } else {
+                    let bo_hit = !config.disable_playout_bearoff
+                        && self.bearoff_ref().is_some_and(|bo| {
+                            self.try_money_playout_bearoff(
+                                &board1,
+                                Some(cube1),
+                                fold_enabled,
+                                bo,
+                                &mut scratch.bearoff,
+                            )
+                            .is_some()
+                        });
+                    if bo_hit {
+                        seen1.push((board1, None, None));
+                    } else {
+                        let (dec, c_after, dropped) = resolve_pre_cube(&board1, cube1, scratch);
+                        let vr = if dropped {
+                            None
+                        } else {
+                            Some(Arc::new(self.build_money_ply_vr_entry(
+                                &board1,
+                                Some(c_after),
+                                config.playout_plies,
+                                scratch,
+                            )))
+                        };
+                        cache1.ply1_cube[r0] = dec;
+                        cache1.ply1_vr[r0] = vr.clone();
+                        seen1.push((board1, dec, vr));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build_single_money_opening_cache(
         &self,
@@ -1678,22 +2144,16 @@ impl Engine {
                 let mut c0 = BranchOpeningCache::empty();
                 let mut c1 = BranchOpeningCache::empty();
                 if precompute_ply1_vr {
-                    self.populate_money_ply1_cache(
+                    self.populate_shared_money_cube_ply1_caches(
                         &e0,
-                        specs[0].cube,
+                        specs[0].cube.expect("cubeful cube0"),
+                        &e1,
+                        specs[1].cube.expect("cubeful cube1"),
                         fold_enabled,
                         config,
                         cancel,
                         scratch,
                         &mut c0,
-                    )?;
-                    self.populate_money_ply1_cache(
-                        &e1,
-                        specs[1].cube,
-                        fold_enabled,
-                        config,
-                        cancel,
-                        scratch,
                         &mut c1,
                     )?;
                 }
@@ -1986,6 +2446,248 @@ impl Engine {
         Ok(())
     }
 
+    /// Share ply-1 `expand21_dedup` + `eval_match_prob5_batch_safe` across `NoDouble` and
+    /// `DoubleTake` in `rollout_match_cube` whenever `e0.chosen[r0] == e1.chosen[r0]`.
+    #[allow(clippy::too_many_arguments)]
+    fn populate_shared_match_cube_ply1_caches(
+        &self,
+        e0: &PlyVrEntry,
+        ctx0: MatchContext,
+        e1: &PlyVrEntry,
+        ctx1: MatchContext,
+        fold_enabled: bool,
+        config: &RolloutConfig,
+        cancel: &CancelToken,
+        scratch: &mut RolloutScratch,
+        cache0: &mut BranchOpeningCache,
+        cache1: &mut BranchOpeningCache,
+    ) -> Result<(), SearchError> {
+        if config.truncate_plies.is_some_and(|lim| lim <= 1) {
+            return Ok(());
+        }
+        let met = self.met();
+        let x = self.config().janowski_x;
+        let board_sanity = self.config().board_sanity;
+        let ctx0_in = ctx0.flipped();
+        let ctx1_in = ctx1.flipped();
+
+        let mut seen0: Vec<(
+            BoardState,
+            Option<PreCubeDecision>,
+            Option<Arc<PlyVrEntry>>,
+        )> = Vec::with_capacity(21);
+        let mut seen1: Vec<(
+            BoardState,
+            Option<PreCubeDecision>,
+            Option<Arc<PlyVrEntry>>,
+        )> = Vec::with_capacity(21);
+
+        let resolve_match_cube =
+            |board1: &BoardState,
+             c_in: MatchContext,
+             p_cached: Option<[f64; 5]>,
+             scratch: &mut RolloutScratch|
+             -> (Option<PreCubeDecision>, MatchContext, bool) {
+                if fold_enabled && c_in.can_offer() {
+                    let (v_nd, v_dt) = if config.playout_plies == 1 {
+                        self.eval_match_w_1ply_pair_seq(board1, &c_in, scratch)
+                    } else {
+                        let p = p_cached.unwrap_or_else(|| {
+                            eval_match_prob5_single_safe(
+                                self.model(),
+                                board1,
+                                self.bearoff_ref(),
+                                board_sanity,
+                                &mut scratch.eval,
+                            )
+                        });
+                        (
+                            match_janowski_mwc(&p, &c_in, met, x),
+                            match_janowski_mwc(&p, &c_in.after_take(), met, x),
+                        )
+                    };
+                    let v_dp = c_in.drop_mwc(met);
+                    let (offer, take) = match_cube_decision(v_nd, v_dt, v_dp, true);
+                    if offer {
+                        if !take {
+                            return (Some(PreCubeDecision::DoubleDrop), c_in, true);
+                        }
+                        return (Some(PreCubeDecision::DoubleTake), c_in.after_take(), false);
+                    }
+                    return (Some(PreCubeDecision::NoDouble), c_in, false);
+                }
+                (None, c_in, false)
+            };
+
+        for r0 in 0..21 {
+            if cancel.is_cancelled() {
+                return Err(SearchError::Cancelled);
+            }
+            if let (PlyOutcome::NextBoard(b0), PlyOutcome::NextBoard(b1)) =
+                (e0.chosen[r0], e1.chosen[r0])
+            {
+                if b0 == b1 {
+                    let hit0 = seen0.iter().find(|(b, _, _)| *b == b0).cloned();
+                    let hit1 = seen1.iter().find(|(b, _, _)| *b == b1).cloned();
+                    if let (Some((_, d0, v0)), Some((_, d1, v1))) = (hit0, hit1) {
+                        cache0.ply1_cube[r0] = d0;
+                        cache0.ply1_vr[r0] = v0;
+                        cache1.ply1_cube[r0] = d1;
+                        cache1.ply1_vr[r0] = v1;
+                        continue;
+                    }
+                    if !config.disable_playout_bearoff
+                        && self
+                            .bearoff_ref()
+                            .is_some_and(|bo| bo.ts_win_prob(&b0).is_some())
+                    {
+                        seen0.push((b0, None, None));
+                        seen1.push((b0, None, None));
+                        continue;
+                    }
+                    let shared_p = if config.playout_plies == 0
+                        && fold_enabled
+                        && (ctx0_in.can_offer() || ctx1_in.can_offer())
+                    {
+                        Some(eval_match_prob5_single_safe(
+                            self.model(),
+                            &b0,
+                            self.bearoff_ref(),
+                            board_sanity,
+                            &mut scratch.eval,
+                        ))
+                    } else {
+                        None
+                    };
+                    let (dec0, c0_after, drop0) = resolve_match_cube(&b0, ctx0_in, shared_p, scratch);
+                    let (dec1, c1_after, drop1) = resolve_match_cube(&b0, ctx1_in, shared_p, scratch);
+                    let (vr0, vr1) = match (drop0, drop1) {
+                        (false, false) => {
+                            expand21_dedup(&b0, &mut scratch.expand);
+                            if !scratch.expand.unique_boards.is_empty() {
+                                eval_match_prob5_batch_safe(
+                                    self.model(),
+                                    &scratch.expand.unique_boards,
+                                    &scratch.expand.feats196,
+                                    self.bearoff_ref(),
+                                    board_sanity,
+                                    &mut scratch.eval,
+                                    &mut scratch.match_raw_out,
+                                    &mut scratch.match_compact_feats,
+                                    &mut scratch.match_compact_idx,
+                                    &mut scratch.match_probs5,
+                                    &mut scratch.match_handled_by_bo,
+                                );
+                            }
+                            let v0 = Arc::new(self.build_match_ply_vr_entry_from_probs(
+                                &c0_after,
+                                &c0_after.flipped(),
+                                fold_enabled,
+                                config.playout_plies,
+                                scratch,
+                            ));
+                            let v1 = Arc::new(self.build_match_ply_vr_entry_from_probs(
+                                &c1_after,
+                                &c1_after.flipped(),
+                                fold_enabled,
+                                config.playout_plies,
+                                scratch,
+                            ));
+                            (Some(v0), Some(v1))
+                        }
+                        (false, true) => (
+                            Some(Arc::new(self.build_match_ply_vr_entry(
+                                &b0,
+                                &c0_after,
+                                fold_enabled,
+                                config.playout_plies,
+                                scratch,
+                            ))),
+                            None,
+                        ),
+                        (true, false) => (
+                            None,
+                            Some(Arc::new(self.build_match_ply_vr_entry(
+                                &b0,
+                                &c1_after,
+                                fold_enabled,
+                                config.playout_plies,
+                                scratch,
+                            ))),
+                        ),
+                        (true, true) => (None, None),
+                    };
+                    cache0.ply1_cube[r0] = dec0;
+                    cache0.ply1_vr[r0] = vr0.clone();
+                    cache1.ply1_cube[r0] = dec1;
+                    cache1.ply1_vr[r0] = vr1.clone();
+                    seen0.push((b0, dec0, vr0));
+                    seen1.push((b0, dec1, vr1));
+                    continue;
+                }
+            }
+
+            if let PlyOutcome::NextBoard(board1) = e0.chosen[r0] {
+                if let Some((_, d, v)) = seen0.iter().find(|(b, _, _)| *b == board1) {
+                    cache0.ply1_cube[r0] = *d;
+                    cache0.ply1_vr[r0] = v.clone();
+                } else if !config.disable_playout_bearoff
+                    && self
+                        .bearoff_ref()
+                        .is_some_and(|bo| bo.ts_win_prob(&board1).is_some())
+                {
+                    seen0.push((board1, None, None));
+                } else {
+                    let (dec, c_after, dropped) = resolve_match_cube(&board1, ctx0_in, None, scratch);
+                    let vr = if dropped {
+                        None
+                    } else {
+                        Some(Arc::new(self.build_match_ply_vr_entry(
+                            &board1,
+                            &c_after,
+                            fold_enabled,
+                            config.playout_plies,
+                            scratch,
+                        )))
+                    };
+                    cache0.ply1_cube[r0] = dec;
+                    cache0.ply1_vr[r0] = vr.clone();
+                    seen0.push((board1, dec, vr));
+                }
+            }
+
+            if let PlyOutcome::NextBoard(board1) = e1.chosen[r0] {
+                if let Some((_, d, v)) = seen1.iter().find(|(b, _, _)| *b == board1) {
+                    cache1.ply1_cube[r0] = *d;
+                    cache1.ply1_vr[r0] = v.clone();
+                } else if !config.disable_playout_bearoff
+                    && self
+                        .bearoff_ref()
+                        .is_some_and(|bo| bo.ts_win_prob(&board1).is_some())
+                {
+                    seen1.push((board1, None, None));
+                } else {
+                    let (dec, c_after, dropped) = resolve_match_cube(&board1, ctx1_in, None, scratch);
+                    let vr = if dropped {
+                        None
+                    } else {
+                        Some(Arc::new(self.build_match_ply_vr_entry(
+                            &board1,
+                            &c_after,
+                            fold_enabled,
+                            config.playout_plies,
+                            scratch,
+                        )))
+                    };
+                    cache1.ply1_cube[r0] = dec;
+                    cache1.ply1_vr[r0] = vr.clone();
+                    seen1.push((board1, dec, vr));
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build_single_match_opening_cache(
         &self,
@@ -2147,22 +2849,16 @@ impl Engine {
                 let mut c0 = BranchOpeningCache::empty();
                 let mut c1 = BranchOpeningCache::empty();
                 if precompute_ply1_vr {
-                    self.populate_match_ply1_cache(
+                    self.populate_shared_match_cube_ply1_caches(
                         &e0,
                         specs[0].ctx,
-                        fold_enabled,
-                        config,
-                        cancel,
-                        scratch,
-                        &mut c0,
-                    )?;
-                    self.populate_match_ply1_cache(
                         &e1,
                         specs[1].ctx,
                         fold_enabled,
                         config,
                         cancel,
                         scratch,
+                        &mut c0,
                         &mut c1,
                     )?;
                 }
@@ -2497,6 +3193,1870 @@ impl Engine {
         Ok((acc.trials(), cancelled, final_snap))
     }
 
+    // ── Lockstep Micro-Batched Sequential Playout (`threads == 1`, `playout_plies == 0`) ──
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_money_branches_microbatched<F>(
+        &self,
+        root_player: i32,
+        specs: &[MoneyBranchSpec],
+        caches: &[BranchOpeningCache],
+        config: &RolloutConfig,
+        cancel: &CancelToken,
+        mut on_batch: F,
+    ) -> Result<(u32, bool, Vec<CandidateRolloutStats>), SearchError>
+    where
+        F: FnMut(u32, &[CandidateRolloutStats]),
+    {
+        let n_cands = specs.len();
+        let total_trials = config.trials as usize;
+        let mut acc = RolloutAccumulator::new(n_cands);
+        if total_trials == 0 || n_cands == 0 {
+            return Ok((0, false, acc.snapshot()));
+        }
+        if cancel.is_cancelled() {
+            return Err(SearchError::Cancelled);
+        }
+
+        let mut scratch_guard = RolloutScratchGuard::checkout(self.model(), 1, false);
+        let scratch = &mut scratch_guard.scratches[0];
+
+        let trials_per_mb = (MICRO_BATCH_MAX_LANES / n_cands).clamp(1, MICRO_BATCH_MAX_LANES);
+        let mut mb_out = vec![TrialOutcome::default(); trials_per_mb * n_cands];
+        let mut cancelled = false;
+        let mut t_idx = 0usize;
+        let mut next_report = (config.batch_size as usize).min(total_trials);
+
+        while t_idx < total_trials {
+            if cancel.is_cancelled() {
+                cancelled = true;
+                break;
+            }
+            let take = trials_per_mb.min(next_report - t_idx);
+            let dst = &mut mb_out[..take * n_cands];
+            let res = if take * n_cands >= 2 {
+                self.play_money_microbatch(
+                    root_player,
+                    specs,
+                    caches,
+                    t_idx as u32,
+                    (t_idx + take) as u32,
+                    config,
+                    cancel,
+                    scratch,
+                    dst,
+                )
+            } else {
+                self.play_money_trial(
+                    root_player,
+                    &specs[0],
+                    &caches[0],
+                    t_idx as u32,
+                    config,
+                    cancel,
+                    scratch,
+                )
+                .map(|o| dst[0] = o)
+            };
+
+            match res {
+                Ok(()) => {}
+                Err(SearchError::Cancelled) => {
+                    cancelled = true;
+                    break;
+                }
+                Err(other) => return Err(other),
+            }
+
+            for off in 0..take {
+                acc.push_trial(&dst[off * n_cands..(off + 1) * n_cands]);
+            }
+            t_idx += take;
+
+            if t_idx == next_report {
+                let snap = acc.snapshot();
+                on_batch(acc.trials(), &snap);
+                if cancel.is_cancelled() {
+                    cancelled = true;
+                    break;
+                }
+                next_report = (t_idx + config.batch_size as usize).min(total_trials);
+            }
+        }
+
+        if cancelled && acc.trials() == 0 {
+            return Err(SearchError::Cancelled);
+        }
+        let final_snap = acc.snapshot();
+        Ok((acc.trials(), cancelled, final_snap))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn play_money_microbatch(
+        &self,
+        root_player: i32,
+        specs: &[MoneyBranchSpec],
+        caches: &[BranchOpeningCache],
+        trial_start: u32,
+        trial_end: u32,
+        config: &RolloutConfig,
+        cancel: &CancelToken,
+        scratch: &mut RolloutScratch,
+        out: &mut [TrialOutcome],
+    ) -> Result<(), SearchError> {
+        struct MoneyLane {
+            board: BoardState,
+            cube: Option<CubeState>,
+            cube_mult: f64,
+            pre_cube_at_start: bool,
+            stream: TrialDiceStream,
+            luck_sum: f64,
+            ply0_r: Option<usize>,
+            cand_idx: usize,
+            done: bool,
+        }
+
+        let n_trials = (trial_end - trial_start) as usize;
+        let n_cands = specs.len();
+        let n_lanes = n_trials * n_cands;
+        debug_assert_eq!(out.len(), n_lanes);
+        debug_assert_eq!(config.playout_plies, 0);
+
+        let mut lanes: Vec<MoneyLane> = Vec::with_capacity(n_lanes);
+        for t_off in 0..n_trials {
+            let trial_idx = trial_start + t_off as u32;
+            for (cand_idx, spec) in specs.iter().enumerate() {
+                lanes.push(MoneyLane {
+                    board: spec.board,
+                    cube: spec.cube,
+                    cube_mult: spec.cube_mult,
+                    pre_cube_at_start: spec.pre_cube_at_start,
+                    stream: TrialDiceStream::new(config.seed, trial_idx, config.stratified),
+                    luck_sum: 0.0,
+                    ply0_r: None,
+                    cand_idx,
+                    done: false,
+                });
+            }
+        }
+
+        let mode = self.mode();
+        let cfg = self.config();
+        let is_cubeful = mode.is_cubeful();
+        let is_prob = mode == EngineMode::Prob;
+        let fold_enabled = is_cubeful
+            && cfg.cube_levels != CubeLevels::None
+            && (mode == EngineMode::Cubeful || cfg.cube_fold);
+        let bo_opt = self.bearoff_ref();
+
+        let mut remaining = n_lanes;
+        let mut t: u16 = 0;
+
+        while remaining > 0 {
+            // 1. Cancellation check every ply.
+            if cancel.is_cancelled() {
+                return Err(SearchError::Cancelled);
+            }
+
+            // 2. Terminal check FIRST + 3. Pre-cube bearoff short-circuit.
+            for (li, lane) in lanes.iter_mut().enumerate() {
+                if lane.done {
+                    continue;
+                }
+                if lane.board.is_game_over() {
+                    let winner = lane.board.winner().expect("terminal board has winner");
+                    let gr = lane.board.game_result();
+                    let gc = lane.cube.is_none_or(|c| c.gammons_count());
+                    let raw_val = if is_prob {
+                        if winner == root_player {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        let sign = if winner == root_player { 1.0 } else { -1.0 };
+                        sign * lane.cube_mult * terminal_mover_value(mode, gr, gc)
+                    };
+                    out[li] = TrialOutcome {
+                        value: raw_val - lane.luck_sum,
+                        raw_value: raw_val,
+                        probs5: terminal_probs5_for_root(winner, root_player, gr),
+                        plies_played: t,
+                    };
+                    lane.done = true;
+                    remaining -= 1;
+                    continue;
+                }
+
+                let pre_cube_now = t > 0 || lane.pre_cube_at_start;
+                if !config.disable_playout_bearoff {
+                    if let Some(bo) = bo_opt {
+                        if let Some((mover_val, p_mover)) = self.try_money_playout_bearoff(
+                            &lane.board,
+                            lane.cube,
+                            pre_cube_now && fold_enabled,
+                            bo,
+                            &mut scratch.bearoff,
+                        ) {
+                            let root_sign = if lane.board.turn == root_player {
+                                1.0
+                            } else {
+                                -1.0
+                            };
+                            let raw_val = if is_prob {
+                                if lane.board.turn == root_player {
+                                    mover_val
+                                } else {
+                                    1.0 - mover_val
+                                }
+                            } else {
+                                root_sign * lane.cube_mult * mover_val
+                            };
+                            out[li] = TrialOutcome {
+                                value: raw_val - lane.luck_sum,
+                                raw_value: raw_val,
+                                probs5: probs5_to_root(p_mover, lane.board.turn, root_player),
+                                plies_played: t,
+                            };
+                            lane.done = true;
+                            remaining -= 1;
+                        }
+                    }
+                }
+            }
+
+            if remaining == 0 {
+                break;
+            }
+
+            // 4. Truncation or safety-ply horizon check (coalesced across all active lanes).
+            if config.truncate_plies.is_some_and(|lim| t >= lim) || t >= MAX_SAFETY_PLIES {
+                let mb = &mut scratch.mb;
+                mb.nn_indices.clear();
+                mb.feats.clear();
+
+                let finalize_leaf = |lane: &mut MoneyLane,
+                                     dst: &mut TrialOutcome,
+                                     mover_val: f64,
+                                     p_mover: [f64; 5]| {
+                    let root_sign = if lane.board.turn == root_player {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    let raw_val = if is_prob {
+                        if lane.board.turn == root_player {
+                            mover_val
+                        } else {
+                            1.0 - mover_val
+                        }
+                    } else {
+                        root_sign * lane.cube_mult * mover_val
+                    };
+                    *dst = TrialOutcome {
+                        value: raw_val - lane.luck_sum,
+                        raw_value: raw_val,
+                        probs5: probs5_to_root(p_mover, lane.board.turn, root_player),
+                        plies_played: t,
+                    };
+                    lane.done = true;
+                };
+
+                match mode {
+                    EngineMode::Prob | EngineMode::Equity => {
+                        for (li, lane) in lanes.iter().enumerate() {
+                            if !lane.done {
+                                mb.nn_indices.push(li);
+                                push_encoded_board_196(&lane.board, &mut mb.feats);
+                            }
+                        }
+                        let m = mb.nn_indices.len();
+                        mb.raw_out.resize(m, 0.0);
+                        self.model().forward_batch(
+                            &mb.feats,
+                            BASE_FEATURES_196,
+                            m,
+                            &mut mb.raw_out,
+                            &mut scratch.eval,
+                        );
+                        for (j, &li) in mb.nn_indices.iter().enumerate() {
+                            let v = mb.raw_out[j] as f64;
+                            let p = if is_prob {
+                                [v.clamp(0.0, 1.0), 0.0, 0.0, 0.0, 0.0]
+                            } else {
+                                [((v + 1.0) * 0.5).clamp(0.0, 1.0), 0.0, 0.0, 0.0, 0.0]
+                            };
+                            finalize_leaf(&mut lanes[li], &mut out[li], v, p);
+                        }
+                    }
+                    EngineMode::Prob5 => {
+                        for (li, lane) in lanes.iter_mut().enumerate() {
+                            if lane.done {
+                                continue;
+                            }
+                            if cfg.prob5_bearoff {
+                                if let Some(bo) = bo_opt {
+                                    if let Some((p, is_ts)) = bo.exact_prob5_with_ts(&lane.board) {
+                                        let v = if is_ts {
+                                            2.0 * p[0] - 1.0
+                                        } else {
+                                            bgc_jan_cubeless_equity(&p)
+                                        };
+                                        finalize_leaf(lane, &mut out[li], v, p);
+                                        continue;
+                                    }
+                                }
+                            }
+                            mb.nn_indices.push(li);
+                            push_encoded_board_196(&lane.board, &mut mb.feats);
+                        }
+                        let m = mb.nn_indices.len();
+                        if m > 0 {
+                            mb.raw_out.resize(m * 5, 0.0);
+                            self.model().forward_batch(
+                                &mb.feats,
+                                BASE_FEATURES_196,
+                                m,
+                                &mut mb.raw_out,
+                                &mut scratch.eval,
+                            );
+                            for (j, &li) in mb.nn_indices.iter().enumerate() {
+                                let raw = [
+                                    mb.raw_out[j * 5],
+                                    mb.raw_out[j * 5 + 1],
+                                    mb.raw_out[j * 5 + 2],
+                                    mb.raw_out[j * 5 + 3],
+                                    mb.raw_out[j * 5 + 4],
+                                ];
+                                let sanity = cfg.board_sanity.then_some(&lanes[li].board);
+                                let (clamped, eq) = prob5_postprocess_board(raw, sanity);
+                                let p = [
+                                    clamped[0] as f64,
+                                    clamped[1] as f64,
+                                    clamped[2] as f64,
+                                    clamped[3] as f64,
+                                    clamped[4] as f64,
+                                ];
+                                finalize_leaf(&mut lanes[li], &mut out[li], eq as f64, p);
+                            }
+                        }
+                    }
+                    EngineMode::Cubeful => {
+                        const STRIDE: usize = BASE_FEATURES_196 + 4;
+                        for (li, lane) in lanes.iter_mut().enumerate() {
+                            if lane.done {
+                                continue;
+                            }
+                            let c = lane.cube.expect("Cubeful requires cube");
+                            let persp = c.persp_for(lane.board.turn);
+                            let pre_cube_now = t > 0 || lane.pre_cube_at_start;
+                            let allow_fold = pre_cube_now && cfg.cube_levels != CubeLevels::None;
+                            if let Some(bo) = bo_opt {
+                                if let Some(ev) = bo.playout_eval(
+                                    &lane.board,
+                                    persp,
+                                    allow_fold,
+                                    cfg.bearoff_hazard,
+                                    &mut scratch.bearoff,
+                                ) {
+                                    finalize_leaf(
+                                        lane,
+                                        &mut out[li],
+                                        ev.race_equity,
+                                        [ev.win_prob, 0.0, 0.0, 0.0, 0.0],
+                                    );
+                                    continue;
+                                }
+                            }
+                            mb.nn_indices.push(li);
+                            mb.feats.reserve(STRIDE);
+                            let old_len = mb.feats.len();
+                            unsafe {
+                                let ptr = mb.feats.as_mut_ptr().add(old_len);
+                                encode_board_ptr(&lane.board, ptr);
+                                let mut cols = [0.0f32; 4];
+                                cols[persp as usize] = 1.0;
+                                cols[3] = if allow_fold && c.can_offer(lane.board.turn) {
+                                    1.0
+                                } else {
+                                    0.0
+                                };
+                                std::ptr::write_unaligned(
+                                    ptr.add(BASE_FEATURES_196) as *mut [f32; 4],
+                                    cols,
+                                );
+                                mb.feats.set_len(old_len + STRIDE);
+                            }
+                        }
+                        let m = mb.nn_indices.len();
+                        if m > 0 {
+                            mb.raw_out.resize(m, 0.0);
+                            self.model().forward_batch(
+                                &mb.feats,
+                                STRIDE,
+                                m,
+                                &mut mb.raw_out,
+                                &mut scratch.eval,
+                            );
+                            for (j, &li) in mb.nn_indices.iter().enumerate() {
+                                let mut val = mb.raw_out[j] as f64;
+                                if cfg.clamp_cubeful_leaves {
+                                    let c = lanes[li].cube.expect("Cubeful requires cube");
+                                    val = clamp_cubeful_leaf_board(
+                                        val,
+                                        &lanes[li].board,
+                                        c.gammons_count(),
+                                    );
+                                }
+                                let p = [((val + 1.0) * 0.5).clamp(0.0, 1.0), 0.0, 0.0, 0.0, 0.0];
+                                finalize_leaf(&mut lanes[li], &mut out[li], val, p);
+                            }
+                        }
+                    }
+                    EngineMode::Prob5Jan => {
+                        for (li, lane) in lanes.iter_mut().enumerate() {
+                            if lane.done {
+                                continue;
+                            }
+                            let c = lane.cube.expect("Prob5Jan requires cube");
+                            let persp = c.persp_for(lane.board.turn);
+                            let pre_cube_now = t > 0 || lane.pre_cube_at_start;
+                            let fold = pre_cube_now
+                                && cfg.cube_fold
+                                && cfg.cube_levels != CubeLevels::None;
+                            if let Some(bo) = bo_opt {
+                                if let Some(ev) = bo.jan_leaf_eval(
+                                    &lane.board,
+                                    Some(persp),
+                                    fold,
+                                    cfg.bearoff_hazard,
+                                    &mut scratch.bearoff,
+                                ) {
+                                    let (v, p) = match ev {
+                                        BearoffJanEval::Exact { eqs, win_prob, .. } => {
+                                            (eqs[persp as usize], [win_prob, 0.0, 0.0, 0.0, 0.0])
+                                        }
+                                        BearoffJanEval::Probs5(p) => {
+                                            let v = if fold {
+                                                bgc_jan_equity_folded(
+                                                    &p,
+                                                    persp_to_c(persp),
+                                                    cfg.janowski_x,
+                                                    c.jacoby,
+                                                )
+                                            } else {
+                                                bgc_jan_equity(
+                                                    &p,
+                                                    persp_to_c(persp),
+                                                    cfg.janowski_x,
+                                                    c.jacoby,
+                                                )
+                                            };
+                                            (v, p)
+                                        }
+                                    };
+                                    finalize_leaf(lane, &mut out[li], v, p);
+                                    continue;
+                                }
+                            }
+                            mb.nn_indices.push(li);
+                            push_encoded_board_196(&lane.board, &mut mb.feats);
+                        }
+                        let m = mb.nn_indices.len();
+                        if m > 0 {
+                            mb.raw_out.resize(m * 5, 0.0);
+                            self.model().forward_batch(
+                                &mb.feats,
+                                BASE_FEATURES_196,
+                                m,
+                                &mut mb.raw_out,
+                                &mut scratch.eval,
+                            );
+                            for (j, &li) in mb.nn_indices.iter().enumerate() {
+                                let raw = [
+                                    mb.raw_out[j * 5],
+                                    mb.raw_out[j * 5 + 1],
+                                    mb.raw_out[j * 5 + 2],
+                                    mb.raw_out[j * 5 + 3],
+                                    mb.raw_out[j * 5 + 4],
+                                ];
+                                let sanity = cfg.board_sanity.then_some(&lanes[li].board);
+                                let (clamped, _) = prob5_postprocess_board(raw, sanity);
+                                let p = [
+                                    clamped[0] as f64,
+                                    clamped[1] as f64,
+                                    clamped[2] as f64,
+                                    clamped[3] as f64,
+                                    clamped[4] as f64,
+                                ];
+                                let c = lanes[li].cube.expect("Prob5Jan requires cube");
+                                let persp = c.persp_for(lanes[li].board.turn);
+                                let pre_cube_now = t > 0 || lanes[li].pre_cube_at_start;
+                                let fold = pre_cube_now
+                                    && cfg.cube_fold
+                                    && cfg.cube_levels != CubeLevels::None;
+                                let v = if fold {
+                                    bgc_jan_equity_folded(
+                                        &p,
+                                        persp_to_c(persp),
+                                        cfg.janowski_x,
+                                        c.jacoby,
+                                    )
+                                } else {
+                                    bgc_jan_equity(&p, persp_to_c(persp), cfg.janowski_x, c.jacoby)
+                                };
+                                finalize_leaf(&mut lanes[li], &mut out[li], v, p);
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+
+            // 5. Pre-roll cube decision (coalesced across active uncached lanes).
+            if fold_enabled {
+                let mb = &mut scratch.mb;
+                mb.nn_indices.clear();
+                mb.nn_indices_b.clear();
+                mb.feats.clear();
+                mb.feats_b.clear();
+
+                let apply_cube_dec = |lane: &mut MoneyLane,
+                                      dst: &mut TrialOutcome,
+                                      remaining: &mut usize,
+                                      c: CubeState,
+                                      offer: bool,
+                                      take: bool| {
+                    if offer {
+                        if !take {
+                            let root_sign = if lane.board.turn == root_player {
+                                1.0
+                            } else {
+                                -1.0
+                            };
+                            let raw_val = root_sign * lane.cube_mult;
+                            *dst = TrialOutcome {
+                                value: raw_val - lane.luck_sum,
+                                raw_value: raw_val,
+                                probs5: drop_probs5_for_root(lane.board.turn, root_player),
+                                plies_played: t,
+                            };
+                            lane.done = true;
+                            *remaining -= 1;
+                        } else {
+                            lane.cube = Some(c.after_take(lane.board.turn));
+                            lane.cube_mult *= 2.0;
+                        }
+                    }
+                };
+
+                for (li, lane) in lanes.iter_mut().enumerate() {
+                    if lane.done {
+                        continue;
+                    }
+                    let pre_cube_now = t > 0 || lane.pre_cube_at_start;
+                    if !pre_cube_now {
+                        continue;
+                    }
+                    let Some(c) = lane.cube else {
+                        continue;
+                    };
+                    if !c.can_offer(lane.board.turn) || c.value >= MAX_ROLLOUT_MONEY_CUBE {
+                        continue;
+                    }
+                    let opening_cache = &caches[lane.cand_idx];
+                    let cached_dec = if t == 0 {
+                        opening_cache.ply0_cube
+                    } else if t == 1 {
+                        lane.ply0_r.and_then(|r0| opening_cache.ply1_cube[r0])
+                    } else {
+                        None
+                    };
+                    if let Some(dec) = cached_dec {
+                        let (offer, take) = match dec {
+                            PreCubeDecision::NoDouble => (false, false),
+                            PreCubeDecision::DoubleDrop => (true, false),
+                            PreCubeDecision::DoubleTake => (true, true),
+                        };
+                        apply_cube_dec(lane, &mut out[li], &mut remaining, c, offer, take);
+                        continue;
+                    }
+
+                    let persp = c.persp_for(lane.board.turn);
+                    if let Some(bo) = bo_opt {
+                        if let Some((nd, dt)) = bo.race_cube_values(
+                            &lane.board,
+                            persp,
+                            cfg.bearoff_hazard,
+                            &mut scratch.bearoff,
+                        ) {
+                            let (offer, take) = money_cube_decision(nd, dt, persp, c.jacoby);
+                            apply_cube_dec(lane, &mut out[li], &mut remaining, c, offer, take);
+                            continue;
+                        }
+                        if mode == EngineMode::Prob5Jan {
+                            if let Some(p) = bo.exact_probs5(&lane.board) {
+                                let nd = bgc_jan_equity(
+                                    &p,
+                                    persp_to_c(persp),
+                                    cfg.janowski_x,
+                                    c.jacoby,
+                                );
+                                let at = bgc_jan_equity(
+                                    &p,
+                                    persp_to_c(CubePerspective::Theirs),
+                                    cfg.janowski_x,
+                                    c.jacoby,
+                                );
+                                let (offer, take) =
+                                    money_cube_decision(nd, 2.0 * at, persp, c.jacoby);
+                                apply_cube_dec(lane, &mut out[li], &mut remaining, c, offer, take);
+                                continue;
+                            }
+                        }
+                    }
+
+                    match mode {
+                        EngineMode::Cubeful => {
+                            if persp == CubePerspective::Centered {
+                                mb.nn_indices.push(li);
+                                push_encoded_board_196(&lane.board, &mut mb.feats);
+                            } else {
+                                mb.nn_indices_b.push(li);
+                                push_encoded_board_196(&lane.board, &mut mb.feats_b);
+                            }
+                        }
+                        EngineMode::Prob5Jan => {
+                            mb.nn_indices.push(li);
+                            push_encoded_board_196(&lane.board, &mut mb.feats);
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+
+                match mode {
+                    EngineMode::Cubeful => {
+                        if !mb.nn_indices.is_empty() {
+                            let m = mb.nn_indices.len();
+                            let ctxs = [
+                                CubeContext::new(CubePerspective::Centered, false),
+                                CubeContext::new(CubePerspective::Theirs, false),
+                            ];
+                            mb.raw_out.resize(m * 2, 0.0);
+                            self.model().forward_cubeful_contexts_batch(
+                                &mb.feats,
+                                BASE_FEATURES_196,
+                                m,
+                                &ctxs,
+                                &mut mb.raw_out,
+                                &mut scratch.eval,
+                            );
+                            for (j, &li) in mb.nn_indices.iter().enumerate() {
+                                let c = lanes[li].cube.expect("cube");
+                                let mut w_nd = mb.raw_out[j * 2] as f64;
+                                let mut w_at = mb.raw_out[j * 2 + 1] as f64;
+                                if cfg.clamp_cubeful_leaves {
+                                    w_nd = clamp_cubeful_leaf_board(
+                                        w_nd,
+                                        &lanes[li].board,
+                                        c.gammons_count(),
+                                    );
+                                    w_at = clamp_cubeful_leaf_board(w_at, &lanes[li].board, true);
+                                }
+                                let (offer, take) = money_cube_decision(
+                                    w_nd,
+                                    2.0 * w_at,
+                                    CubePerspective::Centered,
+                                    c.jacoby,
+                                );
+                                apply_cube_dec(
+                                    &mut lanes[li],
+                                    &mut out[li],
+                                    &mut remaining,
+                                    c,
+                                    offer,
+                                    take,
+                                );
+                            }
+                        }
+                        if !mb.nn_indices_b.is_empty() {
+                            let m = mb.nn_indices_b.len();
+                            let ctxs = [
+                                CubeContext::new(CubePerspective::Mine, false),
+                                CubeContext::new(CubePerspective::Theirs, false),
+                            ];
+                            mb.raw_out.resize(m * 2, 0.0);
+                            self.model().forward_cubeful_contexts_batch(
+                                &mb.feats_b,
+                                BASE_FEATURES_196,
+                                m,
+                                &ctxs,
+                                &mut mb.raw_out,
+                                &mut scratch.eval,
+                            );
+                            for (j, &li) in mb.nn_indices_b.iter().enumerate() {
+                                let c = lanes[li].cube.expect("cube");
+                                let mut w_nd = mb.raw_out[j * 2] as f64;
+                                let mut w_at = mb.raw_out[j * 2 + 1] as f64;
+                                if cfg.clamp_cubeful_leaves {
+                                    w_nd = clamp_cubeful_leaf_board(
+                                        w_nd,
+                                        &lanes[li].board,
+                                        c.gammons_count(),
+                                    );
+                                    w_at = clamp_cubeful_leaf_board(w_at, &lanes[li].board, true);
+                                }
+                                let (offer, take) = money_cube_decision(
+                                    w_nd,
+                                    2.0 * w_at,
+                                    CubePerspective::Mine,
+                                    c.jacoby,
+                                );
+                                apply_cube_dec(
+                                    &mut lanes[li],
+                                    &mut out[li],
+                                    &mut remaining,
+                                    c,
+                                    offer,
+                                    take,
+                                );
+                            }
+                        }
+                    }
+                    EngineMode::Prob5Jan => {
+                        let m = mb.nn_indices.len();
+                        if m > 0 {
+                            mb.raw_out.resize(m * 5, 0.0);
+                            self.model().forward_batch(
+                                &mb.feats,
+                                BASE_FEATURES_196,
+                                m,
+                                &mut mb.raw_out,
+                                &mut scratch.eval,
+                            );
+                            for (j, &li) in mb.nn_indices.iter().enumerate() {
+                                let raw = [
+                                    mb.raw_out[j * 5],
+                                    mb.raw_out[j * 5 + 1],
+                                    mb.raw_out[j * 5 + 2],
+                                    mb.raw_out[j * 5 + 3],
+                                    mb.raw_out[j * 5 + 4],
+                                ];
+                                let sanity = cfg.board_sanity.then_some(&lanes[li].board);
+                                let (clamped, _) = prob5_postprocess_board(raw, sanity);
+                                let p = [
+                                    clamped[0] as f64,
+                                    clamped[1] as f64,
+                                    clamped[2] as f64,
+                                    clamped[3] as f64,
+                                    clamped[4] as f64,
+                                ];
+                                let c = lanes[li].cube.expect("cube");
+                                let persp = c.persp_for(lanes[li].board.turn);
+                                let nd = bgc_jan_equity(
+                                    &p,
+                                    persp_to_c(persp),
+                                    cfg.janowski_x,
+                                    c.jacoby,
+                                );
+                                let at = bgc_jan_equity(
+                                    &p,
+                                    persp_to_c(CubePerspective::Theirs),
+                                    cfg.janowski_x,
+                                    c.jacoby,
+                                );
+                                let (offer, take) =
+                                    money_cube_decision(nd, 2.0 * at, persp, c.jacoby);
+                                apply_cube_dec(
+                                    &mut lanes[li],
+                                    &mut out[li],
+                                    &mut remaining,
+                                    c,
+                                    offer,
+                                    take,
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            if remaining == 0 {
+                break;
+            }
+
+            // 6. Dice roll + VR (opening cache / full 21-roll batch) or coalesced non-VR playout.
+            if t < config.vr_plies {
+                for (li, lane) in lanes.iter_mut().enumerate() {
+                    if lane.done {
+                        continue;
+                    }
+                    let root_sign = if lane.board.turn == root_player {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    let (d1, d2) = lane.stream.next_dice();
+                    let gc = lane.cube.is_none_or(|c| c.gammons_count());
+                    let rolled_r = dice_index(d1, d2);
+                    let opening_cache = &caches[lane.cand_idx];
+                    let cached_vr = if t == 0 {
+                        opening_cache.ply0_vr.as_deref()
+                    } else if t == 1 {
+                        lane.ply0_r
+                            .and_then(|r0| opening_cache.ply1_vr[r0].as_deref())
+                    } else {
+                        None
+                    };
+                    if t == 0 {
+                        lane.ply0_r = Some(rolled_r);
+                    }
+
+                    if let Some(entry) = cached_vr {
+                        let v_actual = entry.v_roll[rolled_r];
+                        let v_expected = entry.v_expected;
+                        if is_prob {
+                            lane.luck_sum += root_sign * (v_actual - v_expected);
+                        } else {
+                            lane.luck_sum += root_sign * lane.cube_mult * (v_actual - v_expected);
+                        }
+                        match entry.chosen[rolled_r] {
+                            PlyOutcome::Terminal { gr } => {
+                                let gr = gr as i32;
+                                let winner = lane.board.turn;
+                                let raw_val = if is_prob {
+                                    if winner == root_player {
+                                        1.0
+                                    } else {
+                                        0.0
+                                    }
+                                } else {
+                                    let sign = if winner == root_player { 1.0 } else { -1.0 };
+                                    sign * lane.cube_mult * terminal_mover_value(mode, gr, gc)
+                                };
+                                out[li] = TrialOutcome {
+                                    value: raw_val - lane.luck_sum,
+                                    raw_value: raw_val,
+                                    probs5: terminal_probs5_for_root(winner, root_player, gr),
+                                    plies_played: t + 1,
+                                };
+                                lane.done = true;
+                                remaining -= 1;
+                            }
+                            PlyOutcome::NextBoard(next_board) => {
+                                lane.board = next_board;
+                            }
+                        }
+                    } else {
+                        expand21_dedup(&lane.board, &mut scratch.expand);
+                        self.eval_money_expand_batch(&lane.board, lane.cube, scratch);
+
+                        let mut v_roll = [0.0_f64; 21];
+                        let mut rolled_best_rep = ReplyRef::default();
+                        for (r, slot) in v_roll.iter_mut().enumerate() {
+                            if scratch.expand.roll_is_pass[r] {
+                                let pass_u = scratch
+                                    .expand
+                                    .forced_pass_unique_idx
+                                    .expect("forced pass must record unique_idx");
+                                let mover_v = self.money_reply_value(pass_u as usize, scratch);
+                                *slot = mover_v;
+                                if r == rolled_r {
+                                    rolled_best_rep = ReplyRef::non_terminal(pass_u);
+                                }
+                            } else {
+                                let replies = scratch.expand.roll_replies(r);
+                                let (best_v, best_rep) =
+                                    self.pick_best_money_reply(replies, gc, scratch);
+                                *slot = best_v;
+                                if r == rolled_r {
+                                    rolled_best_rep = best_rep;
+                                }
+                            }
+                        }
+                        let mut v_expected = 0.0_f64;
+                        for r in 0..21 {
+                            v_expected += DICE_WEIGHTS[r] * v_roll[r];
+                        }
+                        let v_actual = v_roll[rolled_r];
+                        if is_prob {
+                            lane.luck_sum += root_sign * (v_actual - v_expected);
+                        } else {
+                            lane.luck_sum += root_sign * lane.cube_mult * (v_actual - v_expected);
+                        }
+                        if rolled_best_rep.is_terminal() {
+                            let gr = rolled_best_rep.terminal_gr as i32;
+                            let winner = lane.board.turn;
+                            let raw_val = if is_prob {
+                                if winner == root_player {
+                                    1.0
+                                } else {
+                                    0.0
+                                }
+                            } else {
+                                let sign = if winner == root_player { 1.0 } else { -1.0 };
+                                sign * lane.cube_mult * terminal_mover_value(mode, gr, gc)
+                            };
+                            out[li] = TrialOutcome {
+                                value: raw_val - lane.luck_sum,
+                                raw_value: raw_val,
+                                probs5: terminal_probs5_for_root(winner, root_player, gr),
+                                plies_played: t + 1,
+                            };
+                            lane.done = true;
+                            remaining -= 1;
+                        } else {
+                            lane.board =
+                                scratch.expand.unique_boards[rolled_best_rep.unique_idx as usize];
+                        }
+                    }
+                }
+            } else {
+                // Non-VR fast playout: coalesce all active multi-move lanes into ONE NN batch!
+                let mb = &mut scratch.mb;
+                mb.all_boards.clear();
+                mb.replies.clear();
+                mb.non_term_boards.clear();
+                mb.lane_spans.clear();
+
+                for (li, lane) in lanes.iter_mut().enumerate() {
+                    if lane.done {
+                        continue;
+                    }
+                    let (d1, d2) = lane.stream.next_dice();
+                    let n = get_legal_plays(&lane.board, d1, d2, &mut scratch.expand.plays);
+                    if n == 0 {
+                        lane.board = lane.board.switched_turn();
+                        continue;
+                    }
+                    if n == 1 {
+                        lane.board = scratch.expand.plays[0].resulting_state;
+                        continue;
+                    }
+                    let rep_start = mb.replies.len();
+                    let route_bo = match mode {
+                        EngineMode::Cubeful => {
+                            bo_opt.is_some_and(|bo| bo.may_reach(&lane.board, 1, cfg.bearoff_hazard))
+                        }
+                        EngineMode::Prob5 => cfg.prob5_bearoff && bo_opt.is_some(),
+                        EngineMode::Prob5Jan => bo_opt.is_some(),
+                        _ => false,
+                    };
+                    mb.all_boards.reserve(n);
+                    mb.replies.reserve(n);
+                    for i in 0..n {
+                        let rs = scratch.expand.plays[i].resulting_state;
+                        mb.all_boards.push(rs);
+                        if rs.is_game_over() {
+                            mb.replies.push(ReplyRef::terminal(rs.game_result()));
+                        } else {
+                            let u_idx = mb.non_term_boards.len() as u32;
+                            mb.non_term_boards.push(rs);
+                            mb.replies.push(ReplyRef::non_terminal(u_idx));
+                        }
+                    }
+                    mb.lane_spans.push((li, rep_start, mb.replies.len(), route_bo));
+                }
+
+                let n_nt = mb.non_term_boards.len();
+                if n_nt > 0 {
+                    mb.feats.clear();
+                    mb.nn_indices.clear();
+                    match mode {
+                        EngineMode::Prob | EngineMode::Equity => {
+                            mb.feats.reserve(n_nt * BASE_FEATURES_196);
+                            for b in &mb.non_term_boards {
+                                push_encoded_board_196(b, &mut mb.feats);
+                            }
+                            mb.raw_out.resize(n_nt, 0.0);
+                            self.model().forward_batch(
+                                &mb.feats,
+                                BASE_FEATURES_196,
+                                n_nt,
+                                &mut mb.raw_out,
+                                &mut scratch.eval,
+                            );
+                            mb.vals.clear();
+                            mb.vals.reserve(n_nt);
+                            for &y in &mb.raw_out[..n_nt] {
+                                mb.vals.push(y as f64);
+                            }
+                        }
+                        EngineMode::Prob5 => {
+                            mb.vals.clear();
+                            mb.vals.resize(n_nt, 0.0);
+                            let bo = if cfg.prob5_bearoff { bo_opt } else { None };
+                            for (u_idx, b) in mb.non_term_boards.iter().enumerate() {
+                                if let Some(bo) = bo {
+                                    if let Some((p, is_ts)) = bo.exact_prob5_with_ts(b) {
+                                        mb.vals[u_idx] = if is_ts {
+                                            2.0 * p[0] - 1.0
+                                        } else {
+                                            bgc_jan_cubeless_equity(&p)
+                                        };
+                                        continue;
+                                    }
+                                }
+                                mb.nn_indices.push(u_idx);
+                                push_encoded_board_196(b, &mut mb.feats);
+                            }
+                            let m = mb.nn_indices.len();
+                            if m > 0 {
+                                mb.raw_out.resize(m * 5, 0.0);
+                                self.model().forward_batch(
+                                    &mb.feats,
+                                    BASE_FEATURES_196,
+                                    m,
+                                    &mut mb.raw_out,
+                                    &mut scratch.eval,
+                                );
+                                for (j, &u_idx) in mb.nn_indices.iter().enumerate() {
+                                    let raw = [
+                                        mb.raw_out[j * 5],
+                                        mb.raw_out[j * 5 + 1],
+                                        mb.raw_out[j * 5 + 2],
+                                        mb.raw_out[j * 5 + 3],
+                                        mb.raw_out[j * 5 + 4],
+                                    ];
+                                    let sanity =
+                                        cfg.board_sanity.then_some(&mb.non_term_boards[u_idx]);
+                                    mb.vals[u_idx] = prob5_postprocess_board(raw, sanity).1 as f64;
+                                }
+                            }
+                        }
+                        EngineMode::Cubeful => {
+                            const STRIDE: usize = BASE_FEATURES_196 + 4;
+                            let effective_pre_cube = cfg.cube_levels != CubeLevels::None;
+                            mb.vals.clear();
+                            mb.vals.resize(n_nt, 0.0);
+                            mb.nn_gc.clear();
+                            for &(li, rep_start, rep_end, route_bo) in &mb.lane_spans {
+                                let c = lanes[li].cube.expect("Cubeful requires cube");
+                                let gc = c.gammons_count();
+                                for &rep in &mb.replies[rep_start..rep_end] {
+                                    if rep.is_terminal() {
+                                        continue;
+                                    }
+                                    let u_idx = rep.unique_idx as usize;
+                                    let rs = &mb.non_term_boards[u_idx];
+                                    let persp = c.persp_for(rs.turn);
+                                    if route_bo {
+                                        if let Some(bo) = bo_opt {
+                                            if let Some(v) = bo.race_equity(
+                                                rs,
+                                                persp,
+                                                effective_pre_cube,
+                                                cfg.bearoff_hazard,
+                                                &mut scratch.bearoff,
+                                            ) {
+                                                mb.vals[u_idx] = v;
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    mb.nn_indices.push(u_idx);
+                                    mb.nn_gc.push(gc);
+                                    mb.feats.reserve(STRIDE);
+                                    let old_len = mb.feats.len();
+                                    unsafe {
+                                        let ptr = mb.feats.as_mut_ptr().add(old_len);
+                                        encode_board_ptr(rs, ptr);
+                                        let mut cols = [0.0f32; 4];
+                                        cols[persp as usize] = 1.0;
+                                        cols[3] = if effective_pre_cube && c.can_offer(rs.turn) {
+                                            1.0
+                                        } else {
+                                            0.0
+                                        };
+                                        std::ptr::write_unaligned(
+                                            ptr.add(BASE_FEATURES_196) as *mut [f32; 4],
+                                            cols,
+                                        );
+                                        mb.feats.set_len(old_len + STRIDE);
+                                    }
+                                }
+                            }
+                            let m = mb.nn_indices.len();
+                            if m > 0 {
+                                mb.raw_out.resize(m, 0.0);
+                                self.model().forward_batch(
+                                    &mb.feats,
+                                    STRIDE,
+                                    m,
+                                    &mut mb.raw_out,
+                                    &mut scratch.eval,
+                                );
+                                for (j, &u_idx) in mb.nn_indices.iter().enumerate() {
+                                    let mut val = mb.raw_out[j] as f64;
+                                    if cfg.clamp_cubeful_leaves {
+                                        val = clamp_cubeful_leaf_board(
+                                            val,
+                                            &mb.non_term_boards[u_idx],
+                                            mb.nn_gc[j],
+                                        );
+                                    }
+                                    mb.vals[u_idx] = val;
+                                }
+                            }
+                        }
+                        EngineMode::Prob5Jan => {
+                            let fold = cfg.cube_fold && cfg.cube_levels != CubeLevels::None;
+                            mb.jan_leaves.clear();
+                            mb.jan_leaves.resize(n_nt, JanLeaf::default());
+                            mb.nn_jan_branch.clear();
+                            for &(li, rep_start, rep_end, _) in &mb.lane_spans {
+                                let c = lanes[li].cube.expect("Prob5Jan requires cube");
+                                for &rep in &mb.replies[rep_start..rep_end] {
+                                    if rep.is_terminal() {
+                                        continue;
+                                    }
+                                    let u_idx = rep.unique_idx as usize;
+                                    let rs = &mb.non_term_boards[u_idx];
+                                    let br = JanBranch::from_cube(c, rs.turn);
+                                    if let Some(bo) = bo_opt {
+                                        if let Some(ev) = bo.jan_leaf_eval(
+                                            rs,
+                                            Some(br.persp),
+                                            fold,
+                                            cfg.bearoff_hazard,
+                                            &mut scratch.bearoff,
+                                        ) {
+                                            match ev {
+                                                BearoffJanEval::Exact { eqs, win_prob, .. } => {
+                                                    let p = [win_prob, 0.0, 0.0, 0.0, 0.0];
+                                                    let mut v = [0.0; 3];
+                                                    v[0] = eqs[br.persp as usize];
+                                                    mb.jan_leaves[u_idx] = JanLeaf {
+                                                        v,
+                                                        sec: bgc_jan_cubeless_equity(&p),
+                                                        p,
+                                                        exact_tier: true,
+                                                    };
+                                                }
+                                                BearoffJanEval::Probs5(p) => {
+                                                    let mut v = [0.0; 3];
+                                                    v[0] = if fold {
+                                                        bgc_jan_equity_folded(
+                                                            &p,
+                                                            persp_to_c(br.persp),
+                                                            cfg.janowski_x,
+                                                            br.jacoby,
+                                                        )
+                                                    } else {
+                                                        bgc_jan_equity(
+                                                            &p,
+                                                            persp_to_c(br.persp),
+                                                            cfg.janowski_x,
+                                                            br.jacoby,
+                                                        )
+                                                    };
+                                                    mb.jan_leaves[u_idx] = JanLeaf {
+                                                        v,
+                                                        sec: bgc_jan_cubeless_equity(&p),
+                                                        p,
+                                                        exact_tier: false,
+                                                    };
+                                                }
+                                            }
+                                            continue;
+                                        }
+                                    }
+                                    mb.nn_indices.push(u_idx);
+                                    mb.nn_jan_branch.push(br);
+                                    push_encoded_board_196(rs, &mut mb.feats);
+                                }
+                            }
+                            let m = mb.nn_indices.len();
+                            if m > 0 {
+                                mb.raw_out.resize(m * 5, 0.0);
+                                self.model().forward_batch(
+                                    &mb.feats,
+                                    BASE_FEATURES_196,
+                                    m,
+                                    &mut mb.raw_out,
+                                    &mut scratch.eval,
+                                );
+                                for (j, &u_idx) in mb.nn_indices.iter().enumerate() {
+                                    let raw = [
+                                        mb.raw_out[j * 5],
+                                        mb.raw_out[j * 5 + 1],
+                                        mb.raw_out[j * 5 + 2],
+                                        mb.raw_out[j * 5 + 3],
+                                        mb.raw_out[j * 5 + 4],
+                                    ];
+                                    let sanity =
+                                        cfg.board_sanity.then_some(&mb.non_term_boards[u_idx]);
+                                    let (clamped, _) = prob5_postprocess_board(raw, sanity);
+                                    let p = [
+                                        clamped[0] as f64,
+                                        clamped[1] as f64,
+                                        clamped[2] as f64,
+                                        clamped[3] as f64,
+                                        clamped[4] as f64,
+                                    ];
+                                    let br = mb.nn_jan_branch[j];
+                                    let mut v = [0.0; 3];
+                                    v[0] = if fold {
+                                        bgc_jan_equity_folded(
+                                            &p,
+                                            persp_to_c(br.persp),
+                                            cfg.janowski_x,
+                                            br.jacoby,
+                                        )
+                                    } else {
+                                        bgc_jan_equity(
+                                            &p,
+                                            persp_to_c(br.persp),
+                                            cfg.janowski_x,
+                                            br.jacoby,
+                                        )
+                                    };
+                                    mb.jan_leaves[u_idx] = JanLeaf {
+                                        v,
+                                        sec: bgc_jan_cubeless_equity(&p),
+                                        p,
+                                        exact_tier: false,
+                                    };
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Select best reply per lane in exact reply order.
+                for &(li, rep_start, rep_end, _) in &mb.lane_spans {
+                    let lane = &mut lanes[li];
+                    let gc = lane.cube.is_none_or(|c| c.gammons_count());
+                    let replies = &mb.replies[rep_start..rep_end];
+                    let best_i = if mode == EngineMode::Prob5Jan {
+                        let mut best_i = 0usize;
+                        let mut bv = 0.0_f32;
+                        let mut bs = 0.0_f32;
+                        let mut have = false;
+                        for (i, &rep) in replies.iter().enumerate() {
+                            let (v, sec) = if rep.is_terminal() {
+                                let gr = rep.terminal_gr as i32;
+                                (terminal_mover_value(mode, gr, gc), gr as f64)
+                            } else {
+                                let lf = mb.jan_leaves[rep.unique_idx as usize];
+                                (-lf.v[0], -lf.sec)
+                            };
+                            if jan_pick_better_mover(v, sec, have, &mut bv, &mut bs) {
+                                best_i = i;
+                                have = true;
+                            }
+                        }
+                        best_i
+                    } else {
+                        let mut best_v = f64::NEG_INFINITY;
+                        let mut best_i = 0usize;
+                        for (i, &rep) in replies.iter().enumerate() {
+                            let v = if rep.is_terminal() {
+                                terminal_mover_value(mode, rep.terminal_gr as i32, gc)
+                            } else {
+                                flip_scalar(mode, mb.vals[rep.unique_idx as usize])
+                            };
+                            if v > best_v {
+                                best_v = v;
+                                best_i = i;
+                            }
+                        }
+                        best_i
+                    };
+                    lane.board = mb.all_boards[rep_start + best_i];
+                }
+            }
+
+            t = t.saturating_add(1);
+        }
+
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_match_branches_microbatched<F>(
+        &self,
+        root_player: i32,
+        specs: &[MatchBranchSpec],
+        caches: &[BranchOpeningCache],
+        config: &RolloutConfig,
+        cancel: &CancelToken,
+        mut on_batch: F,
+    ) -> Result<(u32, bool, Vec<CandidateRolloutStats>), SearchError>
+    where
+        F: FnMut(u32, &[CandidateRolloutStats]),
+    {
+        let n_cands = specs.len();
+        let total_trials = config.trials as usize;
+        let mut acc = RolloutAccumulator::new(n_cands);
+        if total_trials == 0 || n_cands == 0 {
+            return Ok((0, false, acc.snapshot()));
+        }
+        if cancel.is_cancelled() {
+            return Err(SearchError::Cancelled);
+        }
+
+        let mut scratch_guard = RolloutScratchGuard::checkout(self.model(), 1, false);
+        let scratch = &mut scratch_guard.scratches[0];
+
+        let trials_per_mb = (MICRO_BATCH_MAX_LANES / n_cands).clamp(1, MICRO_BATCH_MAX_LANES);
+        let mut mb_out = vec![TrialOutcome::default(); trials_per_mb * n_cands];
+        let mut cancelled = false;
+        let mut t_idx = 0usize;
+        let mut next_report = (config.batch_size as usize).min(total_trials);
+
+        while t_idx < total_trials {
+            if cancel.is_cancelled() {
+                cancelled = true;
+                break;
+            }
+            let take = trials_per_mb.min(next_report - t_idx);
+            let dst = &mut mb_out[..take * n_cands];
+            let res = if take * n_cands >= 2 {
+                self.play_match_microbatch(
+                    root_player,
+                    specs,
+                    caches,
+                    t_idx as u32,
+                    (t_idx + take) as u32,
+                    config,
+                    cancel,
+                    scratch,
+                    dst,
+                )
+            } else {
+                self.play_match_trial(
+                    root_player,
+                    &specs[0],
+                    &caches[0],
+                    t_idx as u32,
+                    config,
+                    cancel,
+                    scratch,
+                )
+                .map(|o| dst[0] = o)
+            };
+
+            match res {
+                Ok(()) => {}
+                Err(SearchError::Cancelled) => {
+                    cancelled = true;
+                    break;
+                }
+                Err(other) => return Err(other),
+            }
+
+            for off in 0..take {
+                acc.push_trial(&dst[off * n_cands..(off + 1) * n_cands]);
+            }
+            t_idx += take;
+
+            if t_idx == next_report {
+                let snap = acc.snapshot();
+                on_batch(acc.trials(), &snap);
+                if cancel.is_cancelled() {
+                    cancelled = true;
+                    break;
+                }
+                next_report = (t_idx + config.batch_size as usize).min(total_trials);
+            }
+        }
+
+        if cancelled && acc.trials() == 0 {
+            return Err(SearchError::Cancelled);
+        }
+        let final_snap = acc.snapshot();
+        Ok((acc.trials(), cancelled, final_snap))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn play_match_microbatch(
+        &self,
+        root_player: i32,
+        specs: &[MatchBranchSpec],
+        caches: &[BranchOpeningCache],
+        trial_start: u32,
+        trial_end: u32,
+        config: &RolloutConfig,
+        cancel: &CancelToken,
+        scratch: &mut RolloutScratch,
+        out: &mut [TrialOutcome],
+    ) -> Result<(), SearchError> {
+        struct MatchLane {
+            board: BoardState,
+            ctx: MatchContext,
+            pre_cube_at_start: bool,
+            stream: TrialDiceStream,
+            luck_sum: f64,
+            ply0_r: Option<usize>,
+            cand_idx: usize,
+            done: bool,
+        }
+
+        let n_trials = (trial_end - trial_start) as usize;
+        let n_cands = specs.len();
+        let n_lanes = n_trials * n_cands;
+        debug_assert_eq!(out.len(), n_lanes);
+        debug_assert_eq!(config.playout_plies, 0);
+
+        let mut lanes: Vec<MatchLane> = Vec::with_capacity(n_lanes);
+        for t_off in 0..n_trials {
+            let trial_idx = trial_start + t_off as u32;
+            for (cand_idx, spec) in specs.iter().enumerate() {
+                lanes.push(MatchLane {
+                    board: spec.board,
+                    ctx: spec.ctx,
+                    pre_cube_at_start: spec.pre_cube_at_start,
+                    stream: TrialDiceStream::new(config.seed, trial_idx, config.stratified),
+                    luck_sum: 0.0,
+                    ply0_r: None,
+                    cand_idx,
+                    done: false,
+                });
+            }
+        }
+
+        let met = self.met();
+        let x = self.config().janowski_x;
+        let board_sanity = self.config().board_sanity;
+        let fold_enabled =
+            self.config().cube_levels != CubeLevels::None && self.config().cube_fold;
+        let bo_opt = self.bearoff_ref();
+
+        let mut remaining = n_lanes;
+        let mut t: u16 = 0;
+
+        while remaining > 0 {
+            if cancel.is_cancelled() {
+                return Err(SearchError::Cancelled);
+            }
+
+            // 2. Terminal check FIRST + 3. Match-safe TIER_TS bearoff short-circuit.
+            for (li, lane) in lanes.iter_mut().enumerate() {
+                if lane.done {
+                    continue;
+                }
+                if lane.board.is_game_over() {
+                    let winner = lane.board.winner().expect("terminal board has winner");
+                    let gr = lane.board.game_result();
+                    let mover_mwc = if winner == lane.board.turn {
+                        lane.ctx.terminal_win_mwc(gr, met)
+                    } else {
+                        lane.ctx.terminal_loss_mwc(gr, met)
+                    };
+                    let raw_val = if lane.board.turn == root_player {
+                        mover_mwc
+                    } else {
+                        1.0 - mover_mwc
+                    };
+                    out[li] = TrialOutcome {
+                        value: raw_val - lane.luck_sum,
+                        raw_value: raw_val,
+                        probs5: terminal_probs5_for_root(winner, root_player, gr),
+                        plies_played: t,
+                    };
+                    lane.done = true;
+                    remaining -= 1;
+                    continue;
+                }
+
+                let pre_cube_now = t > 0 || lane.pre_cube_at_start;
+                if !config.disable_playout_bearoff {
+                    if let Some(bo) = bo_opt {
+                        if let Some(p0) = bo.ts_win_prob(&lane.board) {
+                            let p = [p0, 0.0, 0.0, 0.0, 0.0];
+                            let mover_mwc = if pre_cube_now && fold_enabled {
+                                match_janowski_mwc_folded(&p, &lane.ctx, met, x)
+                            } else {
+                                match_janowski_mwc(&p, &lane.ctx, met, x)
+                            };
+                            let raw_val = if lane.board.turn == root_player {
+                                mover_mwc
+                            } else {
+                                1.0 - mover_mwc
+                            };
+                            out[li] = TrialOutcome {
+                                value: raw_val - lane.luck_sum,
+                                raw_value: raw_val,
+                                probs5: probs5_to_root(p, lane.board.turn, root_player),
+                                plies_played: t,
+                            };
+                            lane.done = true;
+                            remaining -= 1;
+                        }
+                    }
+                }
+            }
+
+            if remaining == 0 {
+                break;
+            }
+
+            // 4. Truncation or safety-ply horizon check (coalesced).
+            if config.truncate_plies.is_some_and(|lim| t >= lim) || t >= MAX_SAFETY_PLIES {
+                let mb = &mut scratch.mb;
+                mb.nn_indices.clear();
+                mb.non_term_boards.clear();
+                mb.feats.clear();
+                for (li, lane) in lanes.iter().enumerate() {
+                    if !lane.done {
+                        mb.nn_indices.push(li);
+                        mb.non_term_boards.push(lane.board);
+                        push_encoded_board_196(&lane.board, &mut mb.feats);
+                    }
+                }
+                eval_match_prob5_batch_safe(
+                    self.model(),
+                    &mb.non_term_boards,
+                    &mb.feats,
+                    bo_opt,
+                    board_sanity,
+                    &mut scratch.eval,
+                    &mut mb.raw_out,
+                    &mut scratch.match_compact_feats,
+                    &mut scratch.match_compact_idx,
+                    &mut mb.probs5,
+                    &mut mb.handled_bo,
+                );
+                for (j, &li) in mb.nn_indices.iter().enumerate() {
+                    let lane = &mut lanes[li];
+                    let p = mb.probs5[j];
+                    let pre_cube_now = t > 0 || lane.pre_cube_at_start;
+                    let mover_mwc = if pre_cube_now && fold_enabled {
+                        match_janowski_mwc_folded(&p, &lane.ctx, met, x)
+                    } else {
+                        match_janowski_mwc(&p, &lane.ctx, met, x)
+                    };
+                    let raw_val = if lane.board.turn == root_player {
+                        mover_mwc
+                    } else {
+                        1.0 - mover_mwc
+                    };
+                    out[li] = TrialOutcome {
+                        value: raw_val - lane.luck_sum,
+                        raw_value: raw_val,
+                        probs5: probs5_to_root(p, lane.board.turn, root_player),
+                        plies_played: t,
+                    };
+                    lane.done = true;
+                }
+                break;
+            }
+
+            // 5. Pre-roll match cube decision (coalesced).
+            if fold_enabled {
+                let mb = &mut scratch.mb;
+                mb.nn_indices.clear();
+                mb.non_term_boards.clear();
+                mb.feats.clear();
+
+                let apply_match_dec = |lane: &mut MatchLane,
+                                       dst: &mut TrialOutcome,
+                                       remaining: &mut usize,
+                                       v_dp: f64,
+                                       offer: bool,
+                                       take: bool| {
+                    if offer {
+                        if !take {
+                            let raw_val = if lane.board.turn == root_player {
+                                v_dp
+                            } else {
+                                1.0 - v_dp
+                            };
+                            *dst = TrialOutcome {
+                                value: raw_val - lane.luck_sum,
+                                raw_value: raw_val,
+                                probs5: drop_probs5_for_root(lane.board.turn, root_player),
+                                plies_played: t,
+                            };
+                            lane.done = true;
+                            *remaining -= 1;
+                        } else {
+                            lane.ctx = lane.ctx.after_take();
+                        }
+                    }
+                };
+
+                for (li, lane) in lanes.iter_mut().enumerate() {
+                    if lane.done {
+                        continue;
+                    }
+                    let pre_cube_now = t > 0 || lane.pre_cube_at_start;
+                    if !pre_cube_now || !lane.ctx.can_offer() {
+                        continue;
+                    }
+                    let opening_cache = &caches[lane.cand_idx];
+                    let cached_dec = if t == 0 {
+                        opening_cache.ply0_cube
+                    } else if t == 1 {
+                        lane.ply0_r.and_then(|r0| opening_cache.ply1_cube[r0])
+                    } else {
+                        None
+                    };
+                    if let Some(dec) = cached_dec {
+                        let v_dp = lane.ctx.drop_mwc(met);
+                        let (offer, take) = match dec {
+                            PreCubeDecision::NoDouble => (false, false),
+                            PreCubeDecision::DoubleDrop => (true, false),
+                            PreCubeDecision::DoubleTake => (true, true),
+                        };
+                        apply_match_dec(lane, &mut out[li], &mut remaining, v_dp, offer, take);
+                        continue;
+                    }
+                    mb.nn_indices.push(li);
+                    mb.non_term_boards.push(lane.board);
+                    push_encoded_board_196(&lane.board, &mut mb.feats);
+                }
+
+                if !mb.nn_indices.is_empty() {
+                    eval_match_prob5_batch_safe(
+                        self.model(),
+                        &mb.non_term_boards,
+                        &mb.feats,
+                        bo_opt,
+                        board_sanity,
+                        &mut scratch.eval,
+                        &mut mb.raw_out,
+                        &mut scratch.match_compact_feats,
+                        &mut scratch.match_compact_idx,
+                        &mut mb.probs5,
+                        &mut mb.handled_bo,
+                    );
+                    for (j, &li) in mb.nn_indices.iter().enumerate() {
+                        let lane = &mut lanes[li];
+                        let p = &mb.probs5[j];
+                        let v_nd = match_janowski_mwc(p, &lane.ctx, met, x);
+                        let v_dt = match_janowski_mwc(p, &lane.ctx.after_take(), met, x);
+                        let v_dp = lane.ctx.drop_mwc(met);
+                        let (offer, take) = match_cube_decision(v_nd, v_dt, v_dp, true);
+                        apply_match_dec(lane, &mut out[li], &mut remaining, v_dp, offer, take);
+                    }
+                }
+            }
+
+            if remaining == 0 {
+                break;
+            }
+
+            // 6. Dice roll + VR or coalesced non-VR match playout.
+            if t < config.vr_plies {
+                for (li, lane) in lanes.iter_mut().enumerate() {
+                    if lane.done {
+                        continue;
+                    }
+                    let root_sign = if lane.board.turn == root_player {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    let (d1, d2) = lane.stream.next_dice();
+                    let opp_ctx = lane.ctx.flipped();
+                    let rolled_r = dice_index(d1, d2);
+                    let opening_cache = &caches[lane.cand_idx];
+                    let cached_vr = if t == 0 {
+                        opening_cache.ply0_vr.as_deref()
+                    } else if t == 1 {
+                        lane.ply0_r
+                            .and_then(|r0| opening_cache.ply1_vr[r0].as_deref())
+                    } else {
+                        None
+                    };
+                    if t == 0 {
+                        lane.ply0_r = Some(rolled_r);
+                    }
+
+                    if let Some(entry) = cached_vr {
+                        let v_actual = entry.v_roll[rolled_r];
+                        let v_expected = entry.v_expected;
+                        lane.luck_sum += root_sign * (v_actual - v_expected);
+                        match entry.chosen[rolled_r] {
+                            PlyOutcome::Terminal { gr } => {
+                                let gr = gr as i32;
+                                let winner = lane.board.turn;
+                                let mover_mwc = lane.ctx.terminal_win_mwc(gr, met);
+                                let raw_val = if winner == root_player {
+                                    mover_mwc
+                                } else {
+                                    1.0 - mover_mwc
+                                };
+                                out[li] = TrialOutcome {
+                                    value: raw_val - lane.luck_sum,
+                                    raw_value: raw_val,
+                                    probs5: terminal_probs5_for_root(winner, root_player, gr),
+                                    plies_played: t + 1,
+                                };
+                                lane.done = true;
+                                remaining -= 1;
+                            }
+                            PlyOutcome::NextBoard(next_board) => {
+                                lane.board = next_board;
+                                lane.ctx = opp_ctx;
+                            }
+                        }
+                    } else {
+                        expand21_dedup(&lane.board, &mut scratch.expand);
+                        self.eval_match_expand_batch(&opp_ctx, fold_enabled, scratch);
+
+                        let mut v_roll = [0.0_f64; 21];
+                        let mut rolled_best_rep = ReplyRef::default();
+                        for (r, slot) in v_roll.iter_mut().enumerate() {
+                            if scratch.expand.roll_is_pass[r] {
+                                let pass_u = scratch
+                                    .expand
+                                    .forced_pass_unique_idx
+                                    .expect("forced pass must record unique_idx");
+                                let mover_mwc = 1.0 - scratch.match_opp_mwc[pass_u as usize];
+                                *slot = mover_mwc;
+                                if r == rolled_r {
+                                    rolled_best_rep = ReplyRef::non_terminal(pass_u);
+                                }
+                            } else {
+                                let replies = scratch.expand.roll_replies(r);
+                                let mut best_v = f64::NEG_INFINITY;
+                                let mut best_rep = replies[0];
+                                for &rep in replies {
+                                    let v = if rep.is_terminal() {
+                                        lane.ctx.terminal_win_mwc(rep.terminal_gr as i32, met)
+                                    } else {
+                                        1.0 - scratch.match_opp_mwc[rep.unique_idx as usize]
+                                    };
+                                    if v > best_v {
+                                        best_v = v;
+                                        best_rep = rep;
+                                    }
+                                }
+                                *slot = best_v;
+                                if r == rolled_r {
+                                    rolled_best_rep = best_rep;
+                                }
+                            }
+                        }
+
+                        let mut v_expected = 0.0_f64;
+                        for r in 0..21 {
+                            v_expected += DICE_WEIGHTS[r] * v_roll[r];
+                        }
+                        let v_actual = v_roll[rolled_r];
+                        lane.luck_sum += root_sign * (v_actual - v_expected);
+
+                        if rolled_best_rep.is_terminal() {
+                            let gr = rolled_best_rep.terminal_gr as i32;
+                            let winner = lane.board.turn;
+                            let mover_mwc = lane.ctx.terminal_win_mwc(gr, met);
+                            let raw_val = if winner == root_player {
+                                mover_mwc
+                            } else {
+                                1.0 - mover_mwc
+                            };
+                            out[li] = TrialOutcome {
+                                value: raw_val - lane.luck_sum,
+                                raw_value: raw_val,
+                                probs5: terminal_probs5_for_root(winner, root_player, gr),
+                                plies_played: t + 1,
+                            };
+                            lane.done = true;
+                            remaining -= 1;
+                        } else {
+                            lane.board =
+                                scratch.expand.unique_boards[rolled_best_rep.unique_idx as usize];
+                            lane.ctx = opp_ctx;
+                        }
+                    }
+                }
+            } else {
+                // Non-VR fast match playout: coalesce all active lanes into ONE prob5 batch!
+                let mb = &mut scratch.mb;
+                mb.all_boards.clear();
+                mb.replies.clear();
+                mb.non_term_boards.clear();
+                mb.feats.clear();
+                mb.match_lane_spans.clear();
+
+                for (li, lane) in lanes.iter_mut().enumerate() {
+                    if lane.done {
+                        continue;
+                    }
+                    let (d1, d2) = lane.stream.next_dice();
+                    let opp_ctx = lane.ctx.flipped();
+                    let n = get_legal_plays(&lane.board, d1, d2, &mut scratch.expand.plays);
+                    if n == 0 {
+                        lane.board = lane.board.switched_turn();
+                        lane.ctx = opp_ctx;
+                        continue;
+                    }
+                    if n == 1 {
+                        lane.board = scratch.expand.plays[0].resulting_state;
+                        lane.ctx = opp_ctx;
+                        continue;
+                    }
+                    let rep_start = mb.replies.len();
+                    mb.all_boards.reserve(n);
+                    mb.replies.reserve(n);
+                    for i in 0..n {
+                        let rs = scratch.expand.plays[i].resulting_state;
+                        mb.all_boards.push(rs);
+                        if rs.is_game_over() {
+                            mb.replies.push(ReplyRef::terminal(rs.game_result()));
+                        } else {
+                            let u_idx = mb.non_term_boards.len() as u32;
+                            mb.non_term_boards.push(rs);
+                            push_encoded_board_196(&rs, &mut mb.feats);
+                            mb.replies.push(ReplyRef::non_terminal(u_idx));
+                        }
+                    }
+                    mb.match_lane_spans.push((li, rep_start, mb.replies.len()));
+                }
+
+                if !mb.non_term_boards.is_empty() {
+                    eval_match_prob5_batch_safe(
+                        self.model(),
+                        &mb.non_term_boards,
+                        &mb.feats,
+                        bo_opt,
+                        board_sanity,
+                        &mut scratch.eval,
+                        &mut mb.raw_out,
+                        &mut scratch.match_compact_feats,
+                        &mut scratch.match_compact_idx,
+                        &mut mb.probs5,
+                        &mut mb.handled_bo,
+                    );
+                }
+
+                for &(li, rep_start, rep_end) in &mb.match_lane_spans {
+                    let lane = &mut lanes[li];
+                    let opp_ctx = lane.ctx.flipped();
+                    let mut best_v = f64::NEG_INFINITY;
+                    let mut best_i = 0usize;
+                    for (i, &rep) in mb.replies[rep_start..rep_end].iter().enumerate() {
+                        let v = if rep.is_terminal() {
+                            lane.ctx.terminal_win_mwc(rep.terminal_gr as i32, met)
+                        } else {
+                            let p = &mb.probs5[rep.unique_idx as usize];
+                            let opp_mwc = if fold_enabled {
+                                match_janowski_mwc_folded(p, &opp_ctx, met, x)
+                            } else {
+                                match_janowski_mwc(p, &opp_ctx, met, x)
+                            };
+                            1.0 - opp_mwc
+                        };
+                        if v > best_v {
+                            best_v = v;
+                            best_i = i;
+                        }
+                    }
+                    lane.board = mb.all_boards[rep_start + best_i];
+                    lane.ctx = opp_ctx;
+                }
+            }
+
+            t = t.saturating_add(1);
+        }
+
+        Ok(())
+    }
+
     // ── Money & DMP Single-Trial Playout Engine ──────────────────────
 
     #[allow(clippy::too_many_arguments)]
@@ -2818,7 +5378,8 @@ impl Engine {
         }
     }
 
-    /// Check bearoff short-circuit during money/DMP playout (`TIER_TS` / `TIER_HAZ`).
+    /// Check bearoff short-circuit during money/DMP playout (`TIER_TS` / `TIER_HAZ`),
+    /// using single-call `BearoffLookup::playout_eval` to avoid redundant `view_state`/`bo_rank`.
     #[inline]
     fn try_money_playout_bearoff(
         &self,
@@ -2831,43 +5392,27 @@ impl Engine {
         match self.mode() {
             EngineMode::Cubeful | EngineMode::Prob5Jan => {
                 let c = cube.expect("cubeful mode requires cube");
-                let tier = bo.exact_tier(board, self.config().bearoff_hazard);
-                if tier == BearoffTier::None {
-                    return None;
-                }
                 let persp = c.persp_for(board.turn);
-                let v =
-                    bo.race_equity(board, persp, fold, self.config().bearoff_hazard, bo_scratch)?;
-                let p0 = match tier {
-                    BearoffTier::TwoSided => bo.ts_win_prob(board).unwrap_or(0.5),
-                    BearoffTier::Hazard => bo.exact_probs5(board).map_or(0.5, |p| p[0]),
-                    BearoffTier::None => unreachable!(),
-                };
-                Some((v, [p0, 0.0, 0.0, 0.0, 0.0]))
+                let ev = bo.playout_eval(
+                    board,
+                    persp,
+                    fold,
+                    self.config().bearoff_hazard,
+                    bo_scratch,
+                )?;
+                Some((ev.race_equity, [ev.win_prob, 0.0, 0.0, 0.0, 0.0]))
             }
             EngineMode::Prob5 if self.config().prob5_bearoff => {
-                if bo.exact_tier(board, false) == BearoffTier::TwoSided {
-                    let p0 = bo.ts_win_prob(board)?;
-                    Some((2.0 * p0 - 1.0, [p0, 0.0, 0.0, 0.0, 0.0]))
-                } else {
-                    None
-                }
+                let p0 = bo.ts_win_prob(board)?;
+                Some((2.0 * p0 - 1.0, [p0, 0.0, 0.0, 0.0, 0.0]))
             }
             EngineMode::Prob => {
-                if bo.exact_tier(board, false) == BearoffTier::TwoSided {
-                    let p0 = bo.ts_win_prob(board)?;
-                    Some((p0, [p0, 0.0, 0.0, 0.0, 0.0]))
-                } else {
-                    None
-                }
+                let p0 = bo.ts_win_prob(board)?;
+                Some((p0, [p0, 0.0, 0.0, 0.0, 0.0]))
             }
             EngineMode::Equity => {
-                if bo.exact_tier(board, false) == BearoffTier::TwoSided {
-                    let p0 = bo.ts_win_prob(board)?;
-                    Some((2.0 * p0 - 1.0, [p0, 0.0, 0.0, 0.0, 0.0]))
-                } else {
-                    None
-                }
+                let p0 = bo.ts_win_prob(board)?;
+                Some((2.0 * p0 - 1.0, [p0, 0.0, 0.0, 0.0, 0.0]))
             }
             _ => None,
         }
@@ -2901,7 +5446,7 @@ impl Engine {
         match self.mode() {
             EngineMode::Prob => {
                 let mut feat = [0.0f32; NUM_FEATURES_196];
-                encode_state(board, &mut feat);
+                encode_board_196(board, &mut feat);
                 let mut out = [0.0f32; 1];
                 self.model()
                     .forward_single(&feat, &mut out, &mut scratch.eval);
@@ -2910,7 +5455,7 @@ impl Engine {
             }
             EngineMode::Equity => {
                 let mut feat = [0.0f32; NUM_FEATURES_196];
-                encode_state(board, &mut feat);
+                encode_board_196(board, &mut feat);
                 let mut out = [0.0f32; 1];
                 self.model()
                     .forward_single(&feat, &mut out, &mut scratch.eval);
@@ -2920,12 +5465,12 @@ impl Engine {
             EngineMode::Prob5 => {
                 if cfg.prob5_bearoff {
                     if let Some(bo) = bo {
-                        if bo.exact_tier(board, false) == BearoffTier::TwoSided {
-                            if let Some(p0) = bo.ts_win_prob(board) {
-                                return (2.0 * p0 - 1.0, [p0, 0.0, 0.0, 0.0, 0.0]);
-                            }
-                        } else if let Some(p) = bo.exact_probs5(board) {
-                            return (bgc_jan_cubeless_equity(&p), p);
+                        if let Some((p, is_ts)) = bo.exact_prob5_with_ts(board) {
+                            return if is_ts {
+                                (2.0 * p[0] - 1.0, p)
+                            } else {
+                                (bgc_jan_cubeless_equity(&p), p)
+                            };
                         }
                     }
                 }
@@ -2945,26 +5490,18 @@ impl Engine {
                 let persp = c.persp_for(board.turn);
                 let allow_fold = pre_cube && cfg.cube_levels != CubeLevels::None;
                 if let Some(bo) = bo {
-                    let tier = bo.exact_tier(board, cfg.bearoff_hazard);
-                    if tier != BearoffTier::None {
-                        if let Some(v) = bo.race_equity(
-                            board,
-                            persp,
-                            allow_fold,
-                            cfg.bearoff_hazard,
-                            &mut scratch.bearoff,
-                        ) {
-                            let p0 = match tier {
-                                BearoffTier::TwoSided => bo.ts_win_prob(board).unwrap_or(0.5),
-                                BearoffTier::Hazard => bo.exact_probs5(board).map_or(0.5, |p| p[0]),
-                                BearoffTier::None => unreachable!(),
-                            };
-                            return (v, [p0, 0.0, 0.0, 0.0, 0.0]);
-                        }
+                    if let Some(ev) = bo.playout_eval(
+                        board,
+                        persp,
+                        allow_fold,
+                        cfg.bearoff_hazard,
+                        &mut scratch.bearoff,
+                    ) {
+                        return (ev.race_equity, [ev.win_prob, 0.0, 0.0, 0.0, 0.0]);
                     }
                 }
                 let mut feat = [0.0f32; NUM_FEATURES_196];
-                encode_state(board, &mut feat);
+                encode_board_196(board, &mut feat);
                 let ctx = [CubeContext::new(
                     persp,
                     allow_fold && c.can_offer(board.turn),
@@ -2974,7 +5511,7 @@ impl Engine {
                     .forward_cubeful_contexts(&feat, &ctx, &mut out, &mut scratch.eval);
                 let mut val = out[0] as f64;
                 if cfg.clamp_cubeful_leaves {
-                    val = clamp_cubeful_leaf(val, &feat, c.gammons_count());
+                    val = clamp_cubeful_leaf_board(val, board, c.gammons_count());
                 }
                 (
                     val,
@@ -2986,29 +5523,31 @@ impl Engine {
                 let persp = c.persp_for(board.turn);
                 let fold = pre_cube && cfg.cube_fold && cfg.cube_levels != CubeLevels::None;
                 if let Some(bo) = bo {
-                    let tier = bo.exact_tier(board, cfg.bearoff_hazard);
-                    if tier != BearoffTier::None {
-                        if let Some(v) = bo.race_equity(
-                            board,
-                            persp,
-                            fold,
-                            cfg.bearoff_hazard,
-                            &mut scratch.bearoff,
-                        ) {
-                            let p0 = match tier {
-                                BearoffTier::TwoSided => bo.ts_win_prob(board).unwrap_or(0.5),
-                                BearoffTier::Hazard => bo.exact_probs5(board).map_or(0.5, |p| p[0]),
-                                BearoffTier::None => unreachable!(),
-                            };
-                            return (v, [p0, 0.0, 0.0, 0.0, 0.0]);
-                        }
-                    } else if let Some(p) = bo.exact_probs5(board) {
-                        let v = if fold {
-                            bgc_jan_equity_folded(&p, persp_to_c(persp), cfg.janowski_x, c.jacoby)
-                        } else {
-                            bgc_jan_equity(&p, persp_to_c(persp), cfg.janowski_x, c.jacoby)
+                    if let Some(ev) = bo.jan_leaf_eval(
+                        board,
+                        Some(persp),
+                        fold,
+                        cfg.bearoff_hazard,
+                        &mut scratch.bearoff,
+                    ) {
+                        return match ev {
+                            BearoffJanEval::Exact { eqs, win_prob, .. } => {
+                                (eqs[persp as usize], [win_prob, 0.0, 0.0, 0.0, 0.0])
+                            }
+                            BearoffJanEval::Probs5(p) => {
+                                let v = if fold {
+                                    bgc_jan_equity_folded(
+                                        &p,
+                                        persp_to_c(persp),
+                                        cfg.janowski_x,
+                                        c.jacoby,
+                                    )
+                                } else {
+                                    bgc_jan_equity(&p, persp_to_c(persp), cfg.janowski_x, c.jacoby)
+                                };
+                                (v, p)
+                            }
                         };
-                        return (v, p);
                     }
                 }
                 let (clamped, _) =
@@ -3055,7 +5594,7 @@ impl Engine {
                     }
                 }
                 let mut feat = [0.0f32; NUM_FEATURES_196];
-                encode_state(board, &mut feat);
+                encode_board_196(board, &mut feat);
                 let ctxs = [
                     CubeContext::new(persp, false),
                     CubeContext::new(CubePerspective::Theirs, false),
@@ -3066,8 +5605,8 @@ impl Engine {
                 let mut w_nd = out[0] as f64;
                 let mut w_at = out[1] as f64;
                 if cfg.clamp_cubeful_leaves {
-                    w_nd = clamp_cubeful_leaf(w_nd, &feat, cube.gammons_count());
-                    w_at = clamp_cubeful_leaf(w_at, &feat, true);
+                    w_nd = clamp_cubeful_leaf_board(w_nd, board, cube.gammons_count());
+                    w_at = clamp_cubeful_leaf_board(w_at, board, true);
                 }
                 (w_nd, 2.0 * w_at)
             }
@@ -4299,6 +6838,184 @@ mod tests {
                     .play_match_trial(board.turn, spec, &empty, trial, &cfg, &cancel, mscratch)
                     .unwrap();
                 assert_eq!(got.value.to_bits(), exp.value.to_bits());
+                assert_eq!(got.raw_value.to_bits(), exp.raw_value.to_bits());
+                assert_eq!(got.plies_played, exp.plies_played);
+                for j in 0..5 {
+                    assert_eq!(got.probs5[j].to_bits(), exp.probs5[j].to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lockstep_microbatch_is_zero_ulp_bit_identical_all_modes_and_match() {
+        let board = board_initial();
+        let cancel = CancelToken::new();
+        let cfg = RolloutConfig {
+            trials: 36,
+            batch_size: 18,
+            truncate_plies: Some(10),
+            vr_plies: 4,
+            playout_plies: 0,
+            stratified: true,
+            seed: DEFAULT_ROLLOUT_SEED ^ 0x55AA,
+            threads: 1,
+            disable_playout_bearoff: false,
+        };
+
+        // 1. All 5 money/DMP modes (including Cubeful & Prob5Jan cube rollouts with 2 branches).
+        let money_cases = [
+            (
+                EngineMode::Prob,
+                make_test_model("perspective196", 196, &[32, 32], OutputMode::Probability, 11),
+                None,
+                false,
+            ),
+            (
+                EngineMode::Equity,
+                make_test_model("perspective196", 196, &[32, 32], OutputMode::Equity, 22),
+                None,
+                false,
+            ),
+            (
+                EngineMode::Prob5,
+                make_test_model("perspective196", 196, &[32, 32], OutputMode::Prob5, 33),
+                None,
+                false,
+            ),
+            (
+                EngineMode::Cubeful,
+                make_test_model("cubeful_perspective196", 200, &[32, 32], OutputMode::Equity, 44),
+                Some(CubeState::centered(true)),
+                true,
+            ),
+            (
+                EngineMode::Prob5Jan,
+                make_test_model("perspective196", 196, &[32, 32], OutputMode::Prob5, 55),
+                Some(CubeState::centered(true)),
+                true,
+            ),
+        ];
+
+        for (mode, model, cube, test_cube_pair) in money_cases {
+            let eng = Engine::from_model(model, mode).unwrap();
+            let specs = if test_cube_pair {
+                let c = cube.unwrap();
+                vec![
+                    MoneyBranchSpec {
+                        board,
+                        cube: Some(c),
+                        cube_mult: 1.0,
+                        pre_cube_at_start: false,
+                    },
+                    MoneyBranchSpec {
+                        board,
+                        cube: Some(c.after_take(board.turn)),
+                        cube_mult: 2.0,
+                        pre_cube_at_start: false,
+                    },
+                ]
+            } else {
+                vec![MoneyBranchSpec {
+                    board,
+                    cube,
+                    cube_mult: 1.0,
+                    pre_cube_at_start: true,
+                }]
+            };
+            let caches = eng.build_money_opening_caches(&specs, &cfg, &cancel).unwrap();
+            let mut guard = RolloutScratchGuard::checkout(eng.model(), 1, false);
+            let scratch = &mut guard.scratches[0];
+
+            let n_cands = specs.len();
+            let mut mb_out = vec![TrialOutcome::default(); 8 * n_cands];
+            eng.play_money_microbatch(
+                board.turn,
+                &specs,
+                &caches,
+                0,
+                8,
+                &cfg,
+                &cancel,
+                scratch,
+                &mut mb_out,
+            )
+            .unwrap();
+
+            for t in 0..8usize {
+                for c_idx in 0..n_cands {
+                    let exp = eng
+                        .play_money_trial(
+                            board.turn,
+                            &specs[c_idx],
+                            &caches[c_idx],
+                            t as u32,
+                            &cfg,
+                            &cancel,
+                            scratch,
+                        )
+                        .unwrap();
+                    let got = mb_out[t * n_cands + c_idx];
+                    assert_eq!(got.value.to_bits(), exp.value.to_bits(), "{mode:?} t={t} c={c_idx}");
+                    assert_eq!(got.raw_value.to_bits(), exp.raw_value.to_bits());
+                    assert_eq!(got.plies_played, exp.plies_played);
+                    for j in 0..5 {
+                        assert_eq!(got.probs5[j].to_bits(), exp.probs5[j].to_bits());
+                    }
+                }
+            }
+        }
+
+        // 2. Match play (2-branch cube rollout).
+        let p5_model = make_test_model("perspective196", 196, &[32, 32], OutputMode::Prob5, 77);
+        let p5_eng = Engine::from_model(p5_model, EngineMode::Prob5Jan).unwrap();
+        let ctx = MatchContext::new(5, 3, 1, MatchCubeOwner::Centered, false);
+        let mspecs = [
+            MatchBranchSpec {
+                board,
+                ctx,
+                pre_cube_at_start: false,
+            },
+            MatchBranchSpec {
+                board,
+                ctx: ctx.after_take(),
+                pre_cube_at_start: false,
+            },
+        ];
+        let mcaches = p5_eng
+            .build_match_opening_caches(&mspecs, &cfg, &cancel)
+            .unwrap();
+        let mut mguard = RolloutScratchGuard::checkout(p5_eng.model(), 1, false);
+        let mscratch = &mut mguard.scratches[0];
+        let mut mmb_out = vec![TrialOutcome::default(); 8 * 2];
+        p5_eng
+            .play_match_microbatch(
+                board.turn,
+                &mspecs,
+                &mcaches,
+                0,
+                8,
+                &cfg,
+                &cancel,
+                mscratch,
+                &mut mmb_out,
+            )
+            .unwrap();
+        for t in 0..8usize {
+            for c_idx in 0..2 {
+                let exp = p5_eng
+                    .play_match_trial(
+                        board.turn,
+                        &mspecs[c_idx],
+                        &mcaches[c_idx],
+                        t as u32,
+                        &cfg,
+                        &cancel,
+                        mscratch,
+                    )
+                    .unwrap();
+                let got = mmb_out[t * 2 + c_idx];
+                assert_eq!(got.value.to_bits(), exp.value.to_bits(), "match t={t} c={c_idx}");
                 assert_eq!(got.raw_value.to_bits(), exp.raw_value.to_bits());
                 assert_eq!(got.plies_played, exp.plies_played);
                 for j in 0..5 {

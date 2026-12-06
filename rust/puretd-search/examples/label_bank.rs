@@ -16,6 +16,8 @@
 //! zero extra crates) containing `x.npy`, `tgt.npy`, `w.npy`, `tag.npy`, and `meta.npy`, plus
 //! optional structured JSONL telemetry (`--metrics-log` or `BG_METRICS_LOG`).
 
+use std::cell::UnsafeCell;
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::{self, File, OpenOptions};
@@ -26,15 +28,21 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use puretd_nn::{EngineKind, Model, BASE_FEATURES_196};
-use puretd_search::leaves::clamp_cubeful_leaf;
+use puretd_search::leaves::clamp_cubeful_leaf_board;
 use puretd_search::{
-    build_all_core_pool, fold_money_cube, AnalysisPreset, BearoffLookup, BearoffStore, CacheKey,
-    CancelToken, CubeState, Engine, EngineMode, MoveFilter, RolloutConfig, SearchConfig,
-    SearchScratch,
+    build_all_core_pool, encode_board_196, fold_money_cube, AnalysisPreset, BearoffLookup,
+    BearoffStore, CacheKey, CancelToken, CubeState, Engine, EngineMode, LocalTranspositionCache,
+    MoneyRolloutPlan, MoveFilter, RolloutAccumulator, RolloutConfig, SearchConfig, SearchScratch,
+    TrialOutcome,
 };
-use puretd_sys::{encode_state, BoardState, NUM_FEATURES_196, WHITE};
+use puretd_sys::{BoardState, NUM_FEATURES_196, WHITE};
 use rayon::prelude::*;
 use serde_json::{json, Value};
+
+const MAX_FEAT_DIM: usize = BASE_FEATURES_196 + 4;
+const SHARD_MAGIC: &[u8; 8] = b"PTLBSHD1";
+const SHARD_VERSION: u32 = 1;
+const TAIL_TRIAL_CHUNK: u32 = 4;
 
 const TAG_BROAD_CHECKER: u8 = 0;
 const TAG_BROAD_CUBE: u8 = 1;
@@ -146,6 +154,26 @@ fn partial_npz_path(out: &Path) -> PathBuf {
     let mut os = out.as_os_str().to_os_string();
     os.push(".partial.npz");
     PathBuf::from(os)
+}
+
+fn partial_shards_path(out: &Path) -> PathBuf {
+    let mut os = out.as_os_str().to_os_string();
+    os.push(".partial.shards");
+    PathBuf::from(os)
+}
+
+/// Combined pip count for both players (higher pip count = longer contact / rollout / search).
+#[inline]
+fn estimated_pip_count(board: &BoardState) -> u32 {
+    let mut pips = (board.bar[0].max(0) as u32 + board.bar[1].max(0) as u32) * 25;
+    for (idx, &c) in board.points.iter().enumerate() {
+        if c > 0 {
+            pips += (c as u32) * (idx as u32 + 1);
+        } else if c < 0 {
+            pips += ((-c) as u32) * (24 - idx as u32);
+        }
+    }
+    pips
 }
 
 fn print_usage() {
@@ -604,26 +632,23 @@ fn classify_board_difficulty(board: &BoardState) -> (bool, bool, bool) {
     (true, is_backgame, is_hard)
 }
 
+#[inline]
 fn encode_item_features(
     board: &BoardState,
     cube: Option<CubeState>,
     is_cube_action: bool,
     mode: BankMode,
-) -> Vec<f32> {
-    let mut feat196 = [0.0f32; NUM_FEATURES_196];
-    encode_state(board, &mut feat196);
-    match mode {
-        BankMode::Prob5 => feat196.to_vec(),
-        BankMode::Cubeful => {
-            let c = cube.expect("cubeful item must carry cube state");
-            let mut out = vec![0.0f32; BASE_FEATURES_196 + 4];
-            out[..BASE_FEATURES_196].copy_from_slice(&feat196);
-            let persp = c.persp_for(board.turn) as usize;
-            out[BASE_FEATURES_196 + persp] = 1.0;
-            out[BASE_FEATURES_196 + 3] = if is_cube_action { 1.0 } else { 0.0 };
-            out
-        }
+) -> [f32; MAX_FEAT_DIM] {
+    let mut out = [0.0f32; MAX_FEAT_DIM];
+    let base: &mut [f32; NUM_FEATURES_196] = (&mut out[..NUM_FEATURES_196]).try_into().unwrap();
+    encode_board_196(board, base);
+    if mode == BankMode::Cubeful {
+        let c = cube.expect("cubeful item must carry cube state");
+        let persp = c.persp_for(board.turn) as usize;
+        out[BASE_FEATURES_196 + persp] = 1.0;
+        out[BASE_FEATURES_196 + 3] = if is_cube_action { 1.0 } else { 0.0 };
     }
+    out
 }
 
 #[inline]
@@ -1138,14 +1163,22 @@ fn mine_positions(
 // Labeling (Broad 2-Ply / 3-Ply-Cube + Hard/Rival Truncated VR Rollouts)
 // ============================================================================
 
+/// Compact inline labeled row (zero inner heap allocation; `x_slice(dim)` borrows directly).
 #[derive(Clone)]
 struct LabeledRow {
-    x: Vec<f32>,
+    x: [f32; MAX_FEAT_DIM],
     tgt_scalar: f32,
     tgt_prob5: [f32; 5],
     w: f32,
     tag: u8,
     upgraded_3ply_cube: bool,
+}
+
+impl LabeledRow {
+    #[inline]
+    fn x_slice(&self, feat_dim: usize) -> &[f32] {
+        &self.x[..feat_dim]
+    }
 }
 
 fn label_broad_item(
@@ -1154,6 +1187,7 @@ fn label_broad_item(
     item: &MinedItem,
     scratch: &mut SearchScratch,
 ) -> Result<LabeledRow, String> {
+    scratch.clear_local_cache();
     let x = encode_item_features(&item.board, item.cube, item.is_cube_action, mode);
     match (mode, item.kind) {
         (BankMode::Cubeful, LabelKind::BroadChecker) => {
@@ -1161,7 +1195,7 @@ fn label_broad_item(
             let raw = engine
                 .eval_post_cube(&item.board, Some(c), 2, scratch)
                 .map_err(|e| format!("broad 2-ply eval_post_cube failed: {e}"))?;
-            let val = clamp_cubeful_leaf(raw, &x[..NUM_FEATURES_196], c.gammons_count());
+            let val = clamp_cubeful_leaf_board(raw, &item.board, c.gammons_count());
             Ok(LabeledRow {
                 x,
                 tgt_scalar: val as f32,
@@ -1189,7 +1223,7 @@ fn label_broad_item(
             };
             let persp = c.persp_for(item.board.turn);
             let folded = fold_money_cube(ev.v_no_double, ev.v_double_take, persp, c.jacoby, true);
-            let val = clamp_cubeful_leaf(folded, &x[..NUM_FEATURES_196], c.gammons_count());
+            let val = clamp_cubeful_leaf_board(folded, &item.board, c.gammons_count());
             Ok(LabeledRow {
                 x,
                 tgt_scalar: val as f32,
@@ -1217,6 +1251,61 @@ fn label_broad_item(
     }
 }
 
+fn finalize_rollout_row(
+    mode: BankMode,
+    item: &MinedItem,
+    hard_weight: f32,
+    stats: &[puretd_search::CandidateRolloutStats],
+) -> Result<LabeledRow, String> {
+    let x = encode_item_features(&item.board, item.cube, item.is_cube_action, mode);
+    match (mode, item.kind) {
+        (BankMode::Cubeful, LabelKind::HardCube) => {
+            let c = item.cube.expect("hard cube needs cube");
+            let persp = c.persp_for(item.board.turn);
+            let nd_mean = stats[0].mean;
+            let dt_mean = if stats.len() > 1 { stats[1].mean } else { 0.0 };
+            let folded = if c.can_offer(item.board.turn) {
+                fold_money_cube(nd_mean, dt_mean, persp, c.jacoby, true)
+            } else {
+                nd_mean
+            };
+            let val = clamp_cubeful_leaf_board(folded, &item.board, c.gammons_count());
+            Ok(LabeledRow {
+                x,
+                tgt_scalar: val as f32,
+                tgt_prob5: [0.0; 5],
+                w: hard_weight,
+                tag: item.kind.tag(),
+                upgraded_3ply_cube: false,
+            })
+        }
+        (BankMode::Cubeful, LabelKind::HardContact | LabelKind::RivalCandidate) => {
+            let c = item.cube.expect("cubeful rollout position needs cube");
+            let val = clamp_cubeful_leaf_board(stats[0].mean, &item.board, c.gammons_count());
+            Ok(LabeledRow {
+                x,
+                tgt_scalar: val as f32,
+                tgt_prob5: [0.0; 5],
+                w: hard_weight,
+                tag: item.kind.tag(),
+                upgraded_3ply_cube: false,
+            })
+        }
+        (BankMode::Prob5, LabelKind::HardContact | LabelKind::RivalCandidate) => {
+            let c = clamp_prob5_f64(stats[0].probs5_mean);
+            Ok(LabeledRow {
+                x,
+                tgt_scalar: 0.0,
+                tgt_prob5: [c[0] as f32, c[1] as f32, c[2] as f32, c[3] as f32, c[4] as f32],
+                w: hard_weight,
+                tag: item.kind.tag(),
+                upgraded_3ply_cube: false,
+            })
+        }
+        other => Err(format!("unexpected rollout item kind {other:?}")),
+    }
+}
+
 fn label_rollout_item(
     engine: &Engine,
     mode: BankMode,
@@ -1226,7 +1315,6 @@ fn label_rollout_item(
     item_seed: u64,
     cancel: &CancelToken,
 ) -> Result<LabeledRow, String> {
-    let x = encode_item_features(&item.board, item.cube, item.is_cube_action, mode);
     let mut ro_cfg = *base_ro_cfg;
     ro_cfg.seed = item_seed;
 
@@ -1236,23 +1324,8 @@ fn label_rollout_item(
             let res = engine
                 .rollout_cube(&item.board, c, &ro_cfg, cancel, |_| {})
                 .map_err(|e| format!("rollout_cube failed: {e}"))?;
-            let persp = c.persp_for(item.board.turn);
-            let folded = fold_money_cube(
-                res.no_double.mean,
-                res.double_take.mean,
-                persp,
-                c.jacoby,
-                true,
-            );
-            let val = clamp_cubeful_leaf(folded, &x[..NUM_FEATURES_196], c.gammons_count());
-            Ok(LabeledRow {
-                x,
-                tgt_scalar: val as f32,
-                tgt_prob5: [0.0; 5],
-                w: hard_weight,
-                tag: item.kind.tag(),
-                upgraded_3ply_cube: false,
-            })
+            let stats = [res.no_double, res.double_take];
+            finalize_rollout_row(mode, item, hard_weight, &stats)
         }
         (BankMode::Cubeful, LabelKind::HardContact | LabelKind::RivalCandidate) => {
             let c = item.cube.expect("cubeful rollout position needs cube");
@@ -1266,32 +1339,196 @@ fn label_rollout_item(
                     |_, _| {},
                 )
                 .map_err(|e| format!("cubeful rollout_position failed: {e}"))?;
-            let val = clamp_cubeful_leaf(stats.mean, &x[..NUM_FEATURES_196], c.gammons_count());
-            Ok(LabeledRow {
-                x,
-                tgt_scalar: val as f32,
-                tgt_prob5: [0.0; 5],
-                w: hard_weight,
-                tag: item.kind.tag(),
-                upgraded_3ply_cube: false,
-            })
+            finalize_rollout_row(mode, item, hard_weight, &[stats])
         }
         (BankMode::Prob5, LabelKind::HardContact | LabelKind::RivalCandidate) => {
             let (_, _, stats) = engine
                 .rollout_position(&item.board, None, false, &ro_cfg, cancel, |_, _| {})
                 .map_err(|e| format!("prob5 rollout_position failed: {e}"))?;
-            let c = clamp_prob5_f64(stats.probs5_mean);
-            Ok(LabeledRow {
-                x,
-                tgt_scalar: 0.0,
-                tgt_prob5: [c[0] as f32, c[1] as f32, c[2] as f32, c[3] as f32, c[4] as f32],
-                w: hard_weight,
-                tag: item.kind.tag(),
-                upgraded_3ply_cube: false,
-            })
+            finalize_rollout_row(mode, item, hard_weight, &[stats])
         }
         other => Err(format!("unexpected rollout item kind {other:?}")),
     }
+}
+
+/// Label a tail set of hard/rival items (`~2 * threads`) by splitting every item into
+/// fine-grained trial-chunk tasks across `pool`, then reducing each item's outcomes in
+/// strict ascending `trial_idx` order into `RolloutAccumulator` (0-ULP bit-identical to
+/// single-threaded `label_rollout_item`, eliminating E-core tail stalls).
+#[allow(clippy::too_many_arguments)]
+fn label_rollout_tail_trial_split(
+    pool: &rayon::ThreadPool,
+    engine: &Engine,
+    mode: BankMode,
+    rollout_items: &[MinedItem],
+    tail_abs_indices: &[usize],
+    base_ro_cfg: &RolloutConfig,
+    hard_weight: f32,
+    seed: u64,
+    cancel: &CancelToken,
+    n_workers: usize,
+) -> Result<Vec<(usize, LabeledRow)>, String> {
+    struct TailOutcomeSlots {
+        buf: Vec<UnsafeCell<TrialOutcome>>,
+    }
+    // SAFETY: Each chunk `t0..t1` for a tail item is claimed exclusively via `AtomicUsize`
+    // and written only to its disjoint index range; read only after `pool.install` joins.
+    unsafe impl Sync for TailOutcomeSlots {}
+    impl TailOutcomeSlots {
+        fn new(len: usize) -> Self {
+            let mut buf = Vec::with_capacity(len);
+            buf.resize_with(len, || UnsafeCell::new(TrialOutcome::default()));
+            Self { buf }
+        }
+        #[inline]
+        unsafe fn write(&self, idx: usize, val: TrialOutcome) {
+            *self.buf[idx].get() = val;
+        }
+        #[inline]
+        unsafe fn read(&self, idx: usize) -> TrialOutcome {
+            *self.buf[idx].get()
+        }
+    }
+
+    if tail_abs_indices.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let n_tail = tail_abs_indices.len();
+    let total_trials = base_ro_cfg.trials;
+    let total_trials_usize = total_trials as usize;
+
+    // 1. Prepare opening caches for all tail items in parallel across `pool`.
+    let plans_res: Result<Vec<MoneyRolloutPlan>, String> = pool.install(|| {
+        tail_abs_indices
+            .par_iter()
+            .map(|&abs_idx| {
+                let item = &rollout_items[abs_idx];
+                let mut ro_cfg = *base_ro_cfg;
+                ro_cfg.threads = 1;
+                ro_cfg.seed = seed ^ SplitMix64::mix(abs_idx as u64 + 1);
+                match (mode, item.kind) {
+                    (BankMode::Cubeful, LabelKind::HardCube) => {
+                        let c = item.cube.expect("hard cube needs cube");
+                        engine
+                            .prepare_money_cube_rollout(&item.board, c, &ro_cfg, cancel)
+                            .map_err(|e| format!("prepare tail cube rollout failed: {e}"))
+                    }
+                    (BankMode::Cubeful, LabelKind::HardContact | LabelKind::RivalCandidate) => {
+                        let c = item.cube.expect("cubeful rollout needs cube");
+                        engine
+                            .prepare_money_position_rollout(
+                                &item.board,
+                                Some(c),
+                                item.is_cube_action,
+                                &ro_cfg,
+                                cancel,
+                            )
+                            .map_err(|e| format!("prepare tail position rollout failed: {e}"))
+                    }
+                    (BankMode::Prob5, LabelKind::HardContact | LabelKind::RivalCandidate) => {
+                        engine
+                            .prepare_money_position_rollout(
+                                &item.board,
+                                None,
+                                false,
+                                &ro_cfg,
+                                cancel,
+                            )
+                            .map_err(|e| format!("prepare tail prob5 rollout failed: {e}"))
+                    }
+                    other => Err(format!("unexpected tail rollout item kind {other:?}")),
+                }
+            })
+            .collect()
+    });
+    let plans = plans_res?;
+
+    // 2. Flatten trial-chunk worklist across all tail items (4 trials/chunk for 1-branch,
+    //    2 trials/chunk for 2-branch cube rollouts -> micro-batched AND fine-grained).
+    let mut item_offsets: Vec<usize> = Vec::with_capacity(n_tail);
+    let mut total_slots = 0usize;
+    let mut tasks: Vec<(usize, u32, u32)> = Vec::new();
+    for (ti, plan) in plans.iter().enumerate() {
+        item_offsets.push(total_slots);
+        let nb = plan.num_branches();
+        total_slots += total_trials_usize * nb;
+        let step = if nb >= 2 {
+            (TAIL_TRIAL_CHUNK / 2).max(1)
+        } else {
+            TAIL_TRIAL_CHUNK
+        };
+        let mut t0 = 0u32;
+        while t0 < total_trials {
+            let t1 = (t0 + step).min(total_trials);
+            tasks.push((ti, t0, t1));
+            t0 = t1;
+        }
+    }
+
+    let slots = TailOutcomeSlots::new(total_slots);
+    let next_task = AtomicUsize::new(0);
+    let workers = n_workers.min(tasks.len()).max(1);
+
+    // 3. Execute all trial chunks dynamically across all cores without inter-item barriers.
+    let exec_res: Result<(), String> = pool.install(|| {
+        (0..workers)
+            .into_par_iter()
+            .try_for_each(|_| -> Result<(), String> {
+                let mut ro_scratch = engine.checkout_rollout_scratch(false);
+                let mut local_out: Vec<TrialOutcome> = Vec::with_capacity(8);
+                loop {
+                    if stop_requested() || cancel.is_cancelled() {
+                        break;
+                    }
+                    let idx = next_task.fetch_add(1, Ordering::Relaxed);
+                    if idx >= tasks.len() {
+                        break;
+                    }
+                    let (ti, t0, t1) = tasks[idx];
+                    let plan = &plans[ti];
+                    let nb = plan.num_branches();
+                    let n_out = (t1 - t0) as usize * nb;
+                    local_out.resize(n_out, TrialOutcome::default());
+                    plan.eval_trial_range(engine, t0, t1, cancel, &mut ro_scratch, &mut local_out)
+                        .map_err(|e| format!("tail trial chunk failed: {e}"))?;
+                    let base = item_offsets[ti] + (t0 as usize) * nb;
+                    for (k, &val) in local_out[..n_out].iter().enumerate() {
+                        // SAFETY: `(ti, t0..t1)` is exclusively owned by this task.
+                        unsafe {
+                            slots.write(base + k, val);
+                        }
+                    }
+                }
+                Ok(())
+            })
+    });
+    exec_res?;
+
+    if stop_requested() || cancel.is_cancelled() {
+        return Ok(Vec::new());
+    }
+
+    // 4. Reduce each tail item in strict ascending `trial_idx` order (0-ULP bit-exact!).
+    let mut rows = Vec::with_capacity(n_tail);
+    for (ti, &abs_idx) in tail_abs_indices.iter().enumerate() {
+        let nb = plans[ti].num_branches();
+        let mut acc = RolloutAccumulator::new(nb);
+        let mut trial_buf = vec![TrialOutcome::default(); nb];
+        let item_base = item_offsets[ti];
+        for t in 0..total_trials_usize {
+            let off = item_base + t * nb;
+            for (c, dst) in trial_buf.iter_mut().enumerate().take(nb) {
+                // SAFETY: all tasks completed before `pool.install` returned.
+                *dst = unsafe { slots.read(off + c) };
+            }
+            acc.push_trial(&trial_buf);
+        }
+        let snap = acc.snapshot();
+        let row = finalize_rollout_row(mode, &rollout_items[abs_idx], hard_weight, &snap)?;
+        rows.push((abs_idx, row));
+    }
+    Ok(rows)
 }
 
 // ============================================================================
@@ -1329,8 +1566,7 @@ const CRC32_TABLES: [[u32; 256]; 8] = {
 };
 
 #[inline]
-fn crc32_slice_by_8(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
+fn crc32_update_slice_by_8(mut crc: u32, data: &[u8]) -> u32 {
     let (chunks, remainder) = data.as_chunks::<8>();
     for chunk in chunks {
         let lo = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ crc;
@@ -1348,15 +1584,20 @@ fn crc32_slice_by_8(data: &[u8]) -> u32 {
         let idx = ((crc ^ (b as u32)) & 0xFF) as usize;
         crc = CRC32_TABLES[0][idx] ^ (crc >> 8);
     }
-    !crc
+    crc
+}
+
+#[cfg(test)]
+#[inline]
+fn crc32_slice_by_8(data: &[u8]) -> u32 {
+    !crc32_update_slice_by_8(0xFFFF_FFFFu32, data)
 }
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "crc")]
-unsafe fn crc32_aarch64_hw(data: &[u8]) -> u32 {
+unsafe fn crc32_update_aarch64_hw(mut crc: u32, data: &[u8]) -> u32 {
     use std::arch::aarch64::{__crc32b, __crc32d, __crc32h, __crc32w};
 
-    let mut crc = 0xFFFF_FFFFu32;
     let mut ptr = data.as_ptr();
     let mut rem = data.len();
 
@@ -1381,18 +1622,32 @@ unsafe fn crc32_aarch64_hw(data: &[u8]) -> u32 {
     if rem == 1 {
         crc = __crc32b(crc, *ptr);
     }
-    !crc
+    crc
 }
 
-fn crc32(data: &[u8]) -> u32 {
+#[inline]
+fn crc32_update(crc: u32, data: &[u8]) -> u32 {
     #[cfg(target_arch = "aarch64")]
     {
         if std::arch::is_aarch64_feature_detected!("crc") {
             // SAFETY: Runtime feature check confirmed ARMv8 CRC32 support.
-            return unsafe { crc32_aarch64_hw(data) };
+            return unsafe { crc32_update_aarch64_hw(crc, data) };
         }
     }
-    crc32_slice_by_8(data)
+    crc32_update_slice_by_8(crc, data)
+}
+
+#[inline]
+fn crc32(data: &[u8]) -> u32 {
+    !crc32_update(0xFFFF_FFFFu32, data)
+}
+
+#[cfg(target_endian = "little")]
+#[inline]
+fn f32_slice_as_le_bytes(data: &[f32]) -> &[u8] {
+    // SAFETY: `f32` bytes are always initialized and valid `u8`, and on little-endian
+    // platforms native `f32` matches NumPy `<f4` wire format bit-for-bit.
+    unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, std::mem::size_of_val(data)) }
 }
 
 fn build_npy_header(descr: &str, shape: &[usize]) -> Vec<u8> {
@@ -1427,6 +1682,7 @@ fn build_npy_header(descr: &str, shape: &[usize]) -> Vec<u8> {
     out
 }
 
+#[cfg(test)]
 fn make_npy_f32(shape: &[usize], data: &[f32]) -> Vec<u8> {
     let expected: usize = shape.iter().product();
     assert_eq!(data.len(), expected);
@@ -1435,10 +1691,7 @@ fn make_npy_f32(shape: &[usize], data: &[f32]) -> Vec<u8> {
     buf.reserve(byte_len);
     #[cfg(target_endian = "little")]
     {
-        // SAFETY: `f32` bytes are always initialized and valid `u8` values, and
-        // little-endian `f32` matches NumPy `<f4` wire format bit-for-bit.
-        let raw = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, byte_len) };
-        buf.extend_from_slice(raw);
+        buf.extend_from_slice(f32_slice_as_le_bytes(data));
     }
     #[cfg(not(target_endian = "little"))]
     {
@@ -1446,14 +1699,6 @@ fn make_npy_f32(shape: &[usize], data: &[f32]) -> Vec<u8> {
             buf.extend_from_slice(&v.to_le_bytes());
         }
     }
-    buf
-}
-
-fn make_npy_u8(shape: &[usize], data: &[u8]) -> Vec<u8> {
-    let expected: usize = shape.iter().product();
-    assert_eq!(data.len(), expected);
-    let mut buf = build_npy_header("|u1", shape);
-    buf.extend_from_slice(data);
     buf
 }
 
@@ -1469,80 +1714,70 @@ fn make_npy_utf8_bytes(json_str: &str) -> Vec<u8> {
     buf
 }
 
-fn write_uncompressed_npz(path: &Path, entries: &[(&str, &[u8])]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("create output dir '{}': {e}", parent.display()))?;
-        }
-    }
+struct ZipCdEntry {
+    name: &'static str,
+    crc: u32,
+    size: u32,
+    local_off: u32,
+}
 
-    let mut tmp_os = path.as_os_str().to_os_string();
-    tmp_os.push(format!(".tmp.{}", std::process::id()));
-    let tmp_path = PathBuf::from(tmp_os);
+fn write_zip_local_header<W: Write>(
+    w: &mut W,
+    name: &'static str,
+    crc: u32,
+    size: u64,
+    offset: &mut u64,
+    cd_entries: &mut Vec<ZipCdEntry>,
+) -> Result<(), String> {
+    let size_u32 = u32::try_from(size)
+        .map_err(|_| format!("entry '{name}' exceeds 4 GiB standard ZIP limit"))?;
+    let local_off = u32::try_from(*offset)
+        .map_err(|_| "archive offset exceeds 4 GiB standard ZIP limit".to_string())?;
+    let name_bytes = name.as_bytes();
+    let name_len = u16::try_from(name_bytes.len())
+        .map_err(|_| format!("entry name '{name}' too long"))?;
 
-    let file = File::create(&tmp_path)
-        .map_err(|e| format!("create temp npz '{}': {e}", tmp_path.display()))?;
-    let mut w = BufWriter::new(file);
+    w.write_all(&0x0403_4B50u32.to_le_bytes())
+        .and_then(|_| w.write_all(&20u16.to_le_bytes()))
+        .and_then(|_| w.write_all(&0u16.to_le_bytes()))
+        .and_then(|_| w.write_all(&0u16.to_le_bytes())) // method 0 = STORE
+        .and_then(|_| w.write_all(&0u16.to_le_bytes()))
+        .and_then(|_| w.write_all(&0u16.to_le_bytes()))
+        .and_then(|_| w.write_all(&crc.to_le_bytes()))
+        .and_then(|_| w.write_all(&size_u32.to_le_bytes()))
+        .and_then(|_| w.write_all(&size_u32.to_le_bytes()))
+        .and_then(|_| w.write_all(&name_len.to_le_bytes()))
+        .and_then(|_| w.write_all(&0u16.to_le_bytes()))
+        .and_then(|_| w.write_all(name_bytes))
+        .map_err(|e| format!("write zip local header '{name}': {e}"))?;
 
-    struct CdEntry<'a> {
-        name: &'a str,
-        crc: u32,
-        size: u32,
-        local_off: u32,
-    }
+    *offset += 30 + (name_bytes.len() as u64) + size;
+    cd_entries.push(ZipCdEntry {
+        name,
+        crc,
+        size: size_u32,
+        local_off,
+    });
+    Ok(())
+}
 
-    let mut cd_entries: Vec<CdEntry<'_>> = Vec::with_capacity(entries.len());
-    let mut offset: u64 = 0;
-
-    for &(name, data) in entries {
-        let size = u32::try_from(data.len())
-            .map_err(|_| format!("entry '{name}' exceeds 4 GiB standard ZIP limit"))?;
-        let local_off = u32::try_from(offset)
-            .map_err(|_| "archive offset exceeds 4 GiB standard ZIP limit".to_string())?;
-        let name_bytes = name.as_bytes();
-        let name_len = u16::try_from(name_bytes.len())
-            .map_err(|_| format!("entry name '{name}' too long"))?;
-        let crc = crc32(data);
-
-        // Local file header (30 bytes + name)
-        w.write_all(&0x0403_4B50u32.to_le_bytes())
-            .and_then(|_| w.write_all(&20u16.to_le_bytes()))
-            .and_then(|_| w.write_all(&0u16.to_le_bytes()))
-            .and_then(|_| w.write_all(&0u16.to_le_bytes())) // method 0 = STORE
-            .and_then(|_| w.write_all(&0u16.to_le_bytes()))
-            .and_then(|_| w.write_all(&0u16.to_le_bytes()))
-            .and_then(|_| w.write_all(&crc.to_le_bytes()))
-            .and_then(|_| w.write_all(&size.to_le_bytes()))
-            .and_then(|_| w.write_all(&size.to_le_bytes()))
-            .and_then(|_| w.write_all(&name_len.to_le_bytes()))
-            .and_then(|_| w.write_all(&0u16.to_le_bytes()))
-            .and_then(|_| w.write_all(name_bytes))
-            .and_then(|_| w.write_all(data))
-            .map_err(|e| format!("write zip entry '{name}': {e}"))?;
-
-        offset += 30 + (name_bytes.len() as u64) + (data.len() as u64);
-        cd_entries.push(CdEntry {
-            name,
-            crc,
-            size,
-            local_off,
-        });
-    }
-
+fn finish_zip_stream<W: Write>(
+    w: &mut W,
+    offset: u64,
+    cd_entries: &[ZipCdEntry],
+) -> Result<(), String> {
     let cd_offset = u32::try_from(offset)
         .map_err(|_| "central directory offset exceeds 4 GiB standard ZIP limit".to_string())?;
     let mut cd_size: u64 = 0;
 
-    for e in &cd_entries {
+    for e in cd_entries {
         let name_bytes = e.name.as_bytes();
         let name_len = name_bytes.len() as u16;
-        // Central directory header (46 bytes + name)
         w.write_all(&0x0201_4B50u32.to_le_bytes())
             .and_then(|_| w.write_all(&20u16.to_le_bytes()))
             .and_then(|_| w.write_all(&20u16.to_le_bytes()))
             .and_then(|_| w.write_all(&0u16.to_le_bytes()))
-            .and_then(|_| w.write_all(&0u16.to_le_bytes())) // method STORE
+            .and_then(|_| w.write_all(&0u16.to_le_bytes()))
             .and_then(|_| w.write_all(&0u16.to_le_bytes()))
             .and_then(|_| w.write_all(&0u16.to_le_bytes()))
             .and_then(|_| w.write_all(&e.crc.to_le_bytes()))
@@ -1565,7 +1800,6 @@ fn write_uncompressed_npz(path: &Path, entries: &[(&str, &[u8])]) -> Result<(), 
     let n_entries = u16::try_from(cd_entries.len())
         .map_err(|_| "too many zip entries".to_string())?;
 
-    // End of Central Directory (22 bytes)
     w.write_all(&0x0605_4B50u32.to_le_bytes())
         .and_then(|_| w.write_all(&0u16.to_le_bytes()))
         .and_then(|_| w.write_all(&0u16.to_le_bytes()))
@@ -1576,10 +1810,6 @@ fn write_uncompressed_npz(path: &Path, entries: &[(&str, &[u8])]) -> Result<(), 
         .and_then(|_| w.write_all(&0u16.to_le_bytes()))
         .and_then(|_| w.flush())
         .map_err(|e| format!("write zip EOCD: {e}"))?;
-    drop(w);
-
-    fs::rename(&tmp_path, path)
-        .map_err(|e| format!("rename '{}' -> '{}': {e}", tmp_path.display(), path.display()))?;
     Ok(())
 }
 
@@ -1970,7 +2200,8 @@ fn load_partial_resume(
 
     let mut all_rows: Vec<Arc<LabeledRow>> = Vec::with_capacity(n_rows);
     for i in 0..n_rows {
-        let x = x_vals[i * feat_dim..(i + 1) * feat_dim].to_vec();
+        let mut x = [0.0f32; MAX_FEAT_DIM];
+        x[..feat_dim].copy_from_slice(&x_vals[i * feat_dim..(i + 1) * feat_dim]);
         let (tgt_scalar, tgt_prob5) = match mode {
             BankMode::Cubeful => (tgt_vals[i], [0.0; 5]),
             BankMode::Prob5 => {
@@ -2053,6 +2284,263 @@ fn collect_completed_slots(
     }
 }
 
+// ============================================================================
+// Append-Only O(delta) Checkpoint Shard Journal (Eliminates O(N^2) NPZ Rewrites)
+// ============================================================================
+
+struct ShardRecord {
+    is_rollout: bool,
+    abs_idx: usize,
+    row: Arc<LabeledRow>,
+}
+
+fn append_checkpoint_shard(
+    path: &Path,
+    mode: BankMode,
+    seed: u64,
+    records: &[ShardRecord],
+) -> Result<(), String> {
+    if records.is_empty() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("create shard dir '{}': {e}", parent.display()))?;
+        }
+    }
+    let need_header = !path.exists()
+        || fs::metadata(path)
+            .map(|m| m.len() == 0)
+            .unwrap_or(true);
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| format!("open shard journal '{}': {e}", path.display()))?;
+    let mut w = BufWriter::with_capacity(256 * 1024, file);
+
+    let feat_dim = mode.feature_dim();
+    let mode_byte: u8 = match mode {
+        BankMode::Cubeful => 0,
+        BankMode::Prob5 => 1,
+    };
+
+    if need_header {
+        w.write_all(SHARD_MAGIC)
+            .and_then(|_| w.write_all(&SHARD_VERSION.to_le_bytes()))
+            .and_then(|_| w.write_all(&[mode_byte, 0, 0, 0]))
+            .and_then(|_| w.write_all(&seed.to_le_bytes()))
+            .and_then(|_| w.write_all(&(feat_dim as u32).to_le_bytes()))
+            .map_err(|e| format!("write shard header: {e}"))?;
+    }
+
+    // Build chunk payload into a compact buffer (only `records.len()` delta rows), compute CRC32,
+    // and write `[n_records: u32][payload_len: u32][crc32: u32][payload]`.
+    let tgt_floats = match mode {
+        BankMode::Cubeful => 1usize,
+        BankMode::Prob5 => 5usize,
+    };
+    let rec_bytes = 1 + 4 + 1 + 1 + 4 + (tgt_floats + feat_dim) * 4;
+    let mut payload = Vec::with_capacity(records.len() * rec_bytes);
+    for rec in records {
+        payload.push(u8::from(rec.is_rollout));
+        payload.extend_from_slice(&(rec.abs_idx as u32).to_le_bytes());
+        payload.push(u8::from(rec.row.upgraded_3ply_cube));
+        payload.push(rec.row.tag);
+        payload.extend_from_slice(&rec.row.w.to_le_bytes());
+        match mode {
+            BankMode::Cubeful => payload.extend_from_slice(&rec.row.tgt_scalar.to_le_bytes()),
+            BankMode::Prob5 => {
+                #[cfg(target_endian = "little")]
+                payload.extend_from_slice(f32_slice_as_le_bytes(&rec.row.tgt_prob5));
+                #[cfg(not(target_endian = "little"))]
+                for &v in &rec.row.tgt_prob5 {
+                    payload.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+        let xs = rec.row.x_slice(feat_dim);
+        #[cfg(target_endian = "little")]
+        payload.extend_from_slice(f32_slice_as_le_bytes(xs));
+        #[cfg(not(target_endian = "little"))]
+        for &v in xs {
+            payload.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    let n_rec = u32::try_from(records.len()).map_err(|_| "shard chunk too large".to_string())?;
+    let plen = u32::try_from(payload.len()).map_err(|_| "shard payload too large".to_string())?;
+    let crc = crc32(&payload);
+    w.write_all(&n_rec.to_le_bytes())
+        .and_then(|_| w.write_all(&plen.to_le_bytes()))
+        .and_then(|_| w.write_all(&crc.to_le_bytes()))
+        .and_then(|_| w.write_all(&payload))
+        .and_then(|_| w.flush())
+        .map_err(|e| format!("write shard chunk: {e}"))?;
+    Ok(())
+}
+
+/// Replay valid complete chunks from `<out>.partial.shards` on top of `broad_slots`/`rollout_slots`.
+/// Tolerates a truncated/corrupt trailing chunk (e.g. abrupt SIGKILL/power loss) cleanly.
+#[allow(clippy::too_many_arguments)]
+fn replay_checkpoint_shards(
+    path: &Path,
+    mode: BankMode,
+    expected_seed: u64,
+    broad_slots: &mut [Option<Arc<LabeledRow>>],
+    rollout_slots: &mut [Option<Arc<LabeledRow>>],
+    broad_completed: &mut usize,
+    rollout_completed: &mut usize,
+    upgraded_3ply_cubes: &mut usize,
+) -> Result<usize, String> {
+    let bytes = fs::read(path).map_err(|e| format!("read shard journal '{}': {e}", path.display()))?;
+    if bytes.len() < 28 {
+        return Ok(0);
+    }
+    if &bytes[0..8] != SHARD_MAGIC {
+        return Err(format!("invalid shard journal magic in '{}'", path.display()));
+    }
+    let version = read_u32_le(&bytes, 8)?;
+    if version != SHARD_VERSION {
+        return Err(format!("unsupported shard journal version {version}"));
+    }
+    let expected_mode_byte: u8 = match mode {
+        BankMode::Cubeful => 0,
+        BankMode::Prob5 => 1,
+    };
+    if bytes[12] != expected_mode_byte {
+        return Err("shard journal mode does not match --mode".to_string());
+    }
+    let saved_seed = u64::from_le_bytes([
+        bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
+    ]);
+    if saved_seed != expected_seed {
+        return Err(format!(
+            "shard journal seed {saved_seed} does not match --seed {expected_seed}"
+        ));
+    }
+    let feat_dim = read_u32_le(&bytes, 24)? as usize;
+    if feat_dim != mode.feature_dim() {
+        return Err(format!(
+            "shard journal feat_dim {feat_dim} != expected {}",
+            mode.feature_dim()
+        ));
+    }
+
+    let tgt_floats = match mode {
+        BankMode::Cubeful => 1usize,
+        BankMode::Prob5 => 5usize,
+    };
+    let rec_bytes = 1 + 4 + 1 + 1 + 4 + (tgt_floats + feat_dim) * 4;
+    let mut pos = 28usize;
+    let mut replayed = 0usize;
+
+    while pos + 12 <= bytes.len() {
+        let n_rec = read_u32_le(&bytes, pos)? as usize;
+        let plen = read_u32_le(&bytes, pos + 4)? as usize;
+        let expected_crc = read_u32_le(&bytes, pos + 8)?;
+        let data_start = pos + 12;
+        let Some(data_end) = data_start.checked_add(plen) else {
+            break;
+        };
+        if data_end > bytes.len() || plen != n_rec * rec_bytes {
+            break; // Truncated tail chunk after crash -> stop safely.
+        }
+        let payload = &bytes[data_start..data_end];
+        if crc32(payload) != expected_crc {
+            break; // Corrupt tail chunk -> stop safely.
+        }
+
+        let mut rpos = 0usize;
+        for _ in 0..n_rec {
+            let is_rollout = payload[rpos] != 0;
+            let abs_idx = read_u32_le(payload, rpos + 1)? as usize;
+            let upgraded = payload[rpos + 5] != 0;
+            let tag = payload[rpos + 6];
+            let w = f32::from_le_bytes([
+                payload[rpos + 7],
+                payload[rpos + 8],
+                payload[rpos + 9],
+                payload[rpos + 10],
+            ]);
+            let mut foff = rpos + 11;
+            let (tgt_scalar, tgt_prob5) = match mode {
+                BankMode::Cubeful => {
+                    let v = f32::from_le_bytes([
+                        payload[foff],
+                        payload[foff + 1],
+                        payload[foff + 2],
+                        payload[foff + 3],
+                    ]);
+                    foff += 4;
+                    (v, [0.0; 5])
+                }
+                BankMode::Prob5 => {
+                    let mut p = [0.0f32; 5];
+                    for slot in &mut p {
+                        *slot = f32::from_le_bytes([
+                            payload[foff],
+                            payload[foff + 1],
+                            payload[foff + 2],
+                            payload[foff + 3],
+                        ]);
+                        foff += 4;
+                    }
+                    (0.0, p)
+                }
+            };
+            let mut x = [0.0f32; MAX_FEAT_DIM];
+            #[cfg(target_endian = "little")]
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    payload.as_ptr().add(foff),
+                    x.as_mut_ptr() as *mut u8,
+                    feat_dim * 4,
+                );
+            }
+            #[cfg(not(target_endian = "little"))]
+            for slot in x.iter_mut().take(feat_dim) {
+                *slot = f32::from_le_bytes([
+                    payload[foff],
+                    payload[foff + 1],
+                    payload[foff + 2],
+                    payload[foff + 3],
+                ]);
+                foff += 4;
+            }
+            let row = Arc::new(LabeledRow {
+                x,
+                tgt_scalar,
+                tgt_prob5,
+                w,
+                tag,
+                upgraded_3ply_cube: upgraded,
+            });
+            if is_rollout {
+                if abs_idx < rollout_slots.len() && rollout_slots[abs_idx].is_none() {
+                    rollout_slots[abs_idx] = Some(row);
+                    *rollout_completed += 1;
+                    replayed += 1;
+                }
+            } else if abs_idx < broad_slots.len() && broad_slots[abs_idx].is_none() {
+                broad_slots[abs_idx] = Some(row);
+                *broad_completed += 1;
+                if upgraded {
+                    *upgraded_3ply_cubes += 1;
+                }
+                replayed += 1;
+            }
+            rpos += rec_bytes;
+        }
+        pos = data_end;
+    }
+
+    Ok(replayed)
+}
+
+/// Stream-write an uncompressed `.npz` archive directly from `LabeledRow` slices through a
+/// 1 MiB `BufWriter` using incremental CRC32 — ZERO `x_flat` / `x_npy` RAM copies!
 #[allow(clippy::too_many_arguments)]
 fn save_bank_npz(
     path: &Path,
@@ -2075,24 +2563,9 @@ fn save_bank_npz(
 ) -> Result<[usize; 5], String> {
     let feat_dim = args.mode.feature_dim();
     let total_rows = broad_rows.len() + rollout_rows.len();
-    let mut x_flat: Vec<f32> = Vec::with_capacity(total_rows * feat_dim);
-    let mut tgt_flat: Vec<f32> = Vec::with_capacity(match args.mode {
-        BankMode::Cubeful => total_rows,
-        BankMode::Prob5 => total_rows * 5,
-    });
-    let mut w_flat: Vec<f32> = Vec::with_capacity(total_rows);
-    let mut tag_flat: Vec<u8> = Vec::with_capacity(total_rows);
 
     let mut tag_counts = [0usize; 5];
     for row in broad_rows.iter().chain(rollout_rows.iter()) {
-        debug_assert_eq!(row.x.len(), feat_dim);
-        x_flat.extend_from_slice(&row.x);
-        match args.mode {
-            BankMode::Cubeful => tgt_flat.push(row.tgt_scalar),
-            BankMode::Prob5 => tgt_flat.extend_from_slice(&row.tgt_prob5),
-        }
-        w_flat.push(row.w);
-        tag_flat.push(row.tag);
         if (row.tag as usize) < tag_counts.len() {
             tag_counts[row.tag as usize] += 1;
         }
@@ -2160,58 +2633,183 @@ fn save_bank_npz(
     }
     let meta_json = meta_val.to_string();
 
-    let x_npy = make_npy_f32(&[total_rows, feat_dim], &x_flat);
-    let tgt_npy = match args.mode {
-        BankMode::Cubeful => make_npy_f32(&[total_rows], &tgt_flat),
-        BankMode::Prob5 => make_npy_f32(&[total_rows, 5], &tgt_flat),
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("create output dir '{}': {e}", parent.display()))?;
+        }
+    }
+
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(format!(".tmp.{}", std::process::id()));
+    let tmp_path = PathBuf::from(tmp_os);
+
+    let file = File::create(&tmp_path)
+        .map_err(|e| format!("create temp npz '{}': {e}", tmp_path.display()))?;
+    let mut w = BufWriter::with_capacity(1024 * 1024, file);
+    let mut cd_entries: Vec<ZipCdEntry> = Vec::with_capacity(5);
+    let mut offset: u64 = 0;
+
+    // 1. x.npy — incremental CRC32 + direct row-slice streaming (0 extra RAM copy!).
+    let x_hdr = build_npy_header("<f4", &[total_rows, feat_dim]);
+    let mut x_crc = crc32_update(0xFFFF_FFFFu32, &x_hdr);
+    for row in broad_rows.iter().chain(rollout_rows.iter()) {
+        #[cfg(target_endian = "little")]
+        {
+            x_crc = crc32_update(x_crc, f32_slice_as_le_bytes(row.x_slice(feat_dim)));
+        }
+        #[cfg(not(target_endian = "little"))]
+        for &v in row.x_slice(feat_dim) {
+            x_crc = crc32_update(x_crc, &v.to_le_bytes());
+        }
+    }
+    let x_size = (x_hdr.len() as u64) + (total_rows as u64) * (feat_dim as u64) * 4;
+    write_zip_local_header(&mut w, "x.npy", !x_crc, x_size, &mut offset, &mut cd_entries)?;
+    w.write_all(&x_hdr)
+        .map_err(|e| format!("write x.npy header: {e}"))?;
+    for row in broad_rows.iter().chain(rollout_rows.iter()) {
+        #[cfg(target_endian = "little")]
+        w.write_all(f32_slice_as_le_bytes(row.x_slice(feat_dim)))
+            .map_err(|e| format!("write x.npy row: {e}"))?;
+        #[cfg(not(target_endian = "little"))]
+        for &v in row.x_slice(feat_dim) {
+            w.write_all(&v.to_le_bytes())
+                .map_err(|e| format!("write x.npy row: {e}"))?;
+        }
+    }
+
+    // 2. tgt.npy — incremental CRC32 + direct streaming.
+    let (tgt_hdr, tgt_cols) = match args.mode {
+        BankMode::Cubeful => (build_npy_header("<f4", &[total_rows]), 1usize),
+        BankMode::Prob5 => (build_npy_header("<f4", &[total_rows, 5]), 5usize),
     };
-    let w_npy = make_npy_f32(&[total_rows], &w_flat);
-    let tag_npy = make_npy_u8(&[total_rows], &tag_flat);
-    let meta_npy = make_npy_utf8_bytes(&meta_json);
-
-    write_uncompressed_npz(
-        path,
-        &[
-            ("x.npy", &x_npy),
-            ("tgt.npy", &tgt_npy),
-            ("w.npy", &w_npy),
-            ("tag.npy", &tag_npy),
-            ("meta.npy", &meta_npy),
-        ],
+    let mut tgt_crc = crc32_update(0xFFFF_FFFFu32, &tgt_hdr);
+    for row in broad_rows.iter().chain(rollout_rows.iter()) {
+        match args.mode {
+            BankMode::Cubeful => {
+                tgt_crc = crc32_update(tgt_crc, &row.tgt_scalar.to_le_bytes());
+            }
+            BankMode::Prob5 => {
+                #[cfg(target_endian = "little")]
+                {
+                    tgt_crc = crc32_update(tgt_crc, f32_slice_as_le_bytes(&row.tgt_prob5));
+                }
+                #[cfg(not(target_endian = "little"))]
+                for &v in &row.tgt_prob5 {
+                    tgt_crc = crc32_update(tgt_crc, &v.to_le_bytes());
+                }
+            }
+        }
+    }
+    let tgt_size = (tgt_hdr.len() as u64) + (total_rows as u64) * (tgt_cols as u64) * 4;
+    write_zip_local_header(
+        &mut w,
+        "tgt.npy",
+        !tgt_crc,
+        tgt_size,
+        &mut offset,
+        &mut cd_entries,
     )?;
+    w.write_all(&tgt_hdr)
+        .map_err(|e| format!("write tgt.npy header: {e}"))?;
+    for row in broad_rows.iter().chain(rollout_rows.iter()) {
+        match args.mode {
+            BankMode::Cubeful => w
+                .write_all(&row.tgt_scalar.to_le_bytes())
+                .map_err(|e| format!("write tgt.npy: {e}"))?,
+            BankMode::Prob5 => {
+                #[cfg(target_endian = "little")]
+                w.write_all(f32_slice_as_le_bytes(&row.tgt_prob5))
+                    .map_err(|e| format!("write tgt.npy: {e}"))?;
+                #[cfg(not(target_endian = "little"))]
+                for &v in &row.tgt_prob5 {
+                    w.write_all(&v.to_le_bytes())
+                        .map_err(|e| format!("write tgt.npy: {e}"))?;
+                }
+            }
+        }
+    }
 
+    // 3. w.npy — incremental CRC32 + direct streaming.
+    let w_hdr = build_npy_header("<f4", &[total_rows]);
+    let mut w_crc = crc32_update(0xFFFF_FFFFu32, &w_hdr);
+    for row in broad_rows.iter().chain(rollout_rows.iter()) {
+        w_crc = crc32_update(w_crc, &row.w.to_le_bytes());
+    }
+    let w_size = (w_hdr.len() as u64) + (total_rows as u64) * 4;
+    write_zip_local_header(&mut w, "w.npy", !w_crc, w_size, &mut offset, &mut cd_entries)?;
+    w.write_all(&w_hdr)
+        .map_err(|e| format!("write w.npy header: {e}"))?;
+    for row in broad_rows.iter().chain(rollout_rows.iter()) {
+        w.write_all(&row.w.to_le_bytes())
+            .map_err(|e| format!("write w.npy: {e}"))?;
+    }
+
+    // 4. tag.npy — incremental CRC32 + direct streaming.
+    let tag_hdr = build_npy_header("|u1", &[total_rows]);
+    let mut tag_crc = crc32_update(0xFFFF_FFFFu32, &tag_hdr);
+    for row in broad_rows.iter().chain(rollout_rows.iter()) {
+        tag_crc = crc32_update(tag_crc, &[row.tag]);
+    }
+    let tag_size = (tag_hdr.len() as u64) + (total_rows as u64);
+    write_zip_local_header(
+        &mut w,
+        "tag.npy",
+        !tag_crc,
+        tag_size,
+        &mut offset,
+        &mut cd_entries,
+    )?;
+    w.write_all(&tag_hdr)
+        .map_err(|e| format!("write tag.npy header: {e}"))?;
+    for row in broad_rows.iter().chain(rollout_rows.iter()) {
+        w.write_all(&[row.tag])
+            .map_err(|e| format!("write tag.npy: {e}"))?;
+    }
+
+    // 5. meta.npy — small JSON scalar.
+    let meta_npy = make_npy_utf8_bytes(&meta_json);
+    let meta_crc = crc32(&meta_npy);
+    write_zip_local_header(
+        &mut w,
+        "meta.npy",
+        meta_crc,
+        meta_npy.len() as u64,
+        &mut offset,
+        &mut cd_entries,
+    )?;
+    w.write_all(&meta_npy)
+        .map_err(|e| format!("write meta.npy: {e}"))?;
+
+    finish_zip_stream(&mut w, offset, &cd_entries)?;
+    drop(w);
+
+    fs::rename(&tmp_path, path)
+        .map_err(|e| format!("rename '{}' -> '{}': {e}", tmp_path.display(), path.display()))?;
     Ok(tag_counts)
 }
 
 // ============================================================================
-// Non-Blocking Background Async Checkpointer (Zero Compute-Thread I/O Stalls)
+// Non-Blocking Background Append-Only Shard Checkpointer (O(N) Total I/O)
 // ============================================================================
 
-struct CheckpointJob {
-    path: PathBuf,
-    args: Arc<CliArgs>,
-    model: Arc<Model>,
-    broad_rows: Arc<Vec<Arc<LabeledRow>>>,
-    broad_indices: Option<Vec<usize>>,
-    rollout_rows: Vec<Arc<LabeledRow>>,
-    rollout_indices: Option<Vec<usize>>,
+struct ShardFlushJob {
+    shards_path: PathBuf,
+    mode: BankMode,
+    seed: u64,
+    records: Vec<ShardRecord>,
+    completed_broad: usize,
+    completed_hard: usize,
     total_broad_planned: usize,
-    total_hard_planned: usize,
-    total_rivals_planned: usize,
     total_rollout_planned: usize,
     total_items: usize,
-    upgraded_3ply_cubes: usize,
-    games_played: usize,
-    mine_s: f64,
-    broad_s: f64,
-    hard_s: f64,
     elapsed_s: f64,
     phase: &'static str,
     logger: Arc<MetricsLogger>,
 }
 
 struct CheckpointerState {
-    pending: Option<CheckpointJob>,
+    queue: Vec<ShardFlushJob>,
     in_flight: bool,
     shutdown: bool,
     last_error: Option<String>,
@@ -2226,7 +2824,7 @@ impl AsyncCheckpointer {
     fn spawn() -> Result<Self, String> {
         let shared = Arc::new((
             Mutex::new(CheckpointerState {
-                pending: None,
+                queue: Vec::new(),
                 in_flight: false,
                 shutdown: false,
                 last_error: None,
@@ -2239,68 +2837,57 @@ impl AsyncCheckpointer {
             .spawn(move || {
                 let (mtx, cvar) = &*worker_shared;
                 loop {
-                    let job = {
+                    let jobs = {
                         let mut st = mtx.lock().unwrap();
-                        while st.pending.is_none() && !st.shutdown {
+                        while st.queue.is_empty() && !st.shutdown {
                             st = cvar.wait(st).unwrap();
                         }
-                        if let Some(j) = st.pending.take() {
+                        if !st.queue.is_empty() {
                             st.in_flight = true;
-                            j
+                            std::mem::take(&mut st.queue)
                         } else {
                             break;
                         }
                     };
 
-                    let res = save_bank_npz(
-                        &job.path,
-                        &job.args,
-                        &job.model,
-                        &job.broad_rows,
-                        job.broad_indices.as_deref(),
-                        &job.rollout_rows,
-                        job.rollout_indices.as_deref(),
-                        job.total_broad_planned,
-                        job.total_hard_planned,
-                        job.total_rivals_planned,
-                        job.upgraded_3ply_cubes,
-                        job.games_played,
-                        job.mine_s,
-                        job.broad_s,
-                        job.hard_s,
-                        job.elapsed_s,
-                        true,
-                    );
-
-                    match res {
-                        Ok(_) => {
-                            let done_broad = job.broad_rows.len();
-                            let done_hard = job.rollout_rows.len();
-                            job.logger.emit(
-                                "checkpoint",
-                                json!({
-                                    "kind": "partial",
-                                    "phase": job.phase,
-                                    "path": job.path.display().to_string(),
-                                    "resume_state_path": job.path.display().to_string(),
-                                    "completed_broad": done_broad,
-                                    "completed_hard": done_hard,
-                                    "items": done_broad + done_hard,
-                                    "total_items": job.total_items,
-                                    "elapsed_s": job.elapsed_s,
-                                }),
-                            );
-                            eprintln!(
-                                "checkpoint saved: {} (broad={done_broad}/{}, hard+rival={done_hard}/{})",
-                                job.path.display(),
-                                job.total_broad_planned,
-                                job.total_rollout_planned,
-                            );
-                        }
-                        Err(e) => {
-                            let mut st = mtx.lock().unwrap();
-                            if st.last_error.is_none() {
-                                st.last_error = Some(e);
+                    for job in jobs {
+                        let res = append_checkpoint_shard(
+                            &job.shards_path,
+                            job.mode,
+                            job.seed,
+                            &job.records,
+                        );
+                        match res {
+                            Ok(()) => {
+                                let done_broad = job.completed_broad;
+                                let done_hard = job.completed_hard;
+                                job.logger.emit(
+                                    "checkpoint",
+                                    json!({
+                                        "kind": "shard",
+                                        "phase": job.phase,
+                                        "path": job.shards_path.display().to_string(),
+                                        "resume_state_path": job.shards_path.display().to_string(),
+                                        "completed_broad": done_broad,
+                                        "completed_hard": done_hard,
+                                        "items": done_broad + done_hard,
+                                        "total_items": job.total_items,
+                                        "elapsed_s": job.elapsed_s,
+                                    }),
+                                );
+                                eprintln!(
+                                    "checkpoint shard appended: {} (+{} rows; broad={done_broad}/{}, hard+rival={done_hard}/{})",
+                                    job.shards_path.display(),
+                                    job.records.len(),
+                                    job.total_broad_planned,
+                                    job.total_rollout_planned,
+                                );
+                            }
+                            Err(e) => {
+                                let mut st = mtx.lock().unwrap();
+                                if st.last_error.is_none() {
+                                    st.last_error = Some(e);
+                                }
                             }
                         }
                     }
@@ -2317,20 +2904,19 @@ impl AsyncCheckpointer {
         })
     }
 
-    /// Enqueue a checkpoint snapshot without blocking compute threads (coalesces if a prior
-    /// unstarted snapshot is still queued).
-    fn submit(&self, job: CheckpointJob) {
+    /// Enqueue an O(delta) append-only shard flush without blocking compute threads.
+    fn submit(&self, job: ShardFlushJob) {
         let (mtx, cvar) = &*self.shared;
         let mut st = mtx.lock().unwrap();
-        st.pending = Some(job);
+        st.queue.push(job);
         cvar.notify_one();
     }
 
-    /// Wait for any in-flight or queued checkpoint write to complete.
+    /// Wait for any in-flight or queued shard writes to complete.
     fn flush(&self) -> Result<(), String> {
         let (mtx, cvar) = &*self.shared;
         let mut st = mtx.lock().unwrap();
-        while st.pending.is_some() || st.in_flight {
+        while !st.queue.is_empty() || st.in_flight {
             st = cvar.wait(st).unwrap();
         }
         if let Some(err) = st.last_error.take() {
@@ -2379,6 +2965,7 @@ fn run() -> Result<(), String> {
     let t_start = Instant::now();
     let logger = Arc::new(MetricsLogger::new(args.metrics_log.as_deref())?);
     let partial_path = partial_npz_path(&args.out);
+    let shards_path = partial_shards_path(&args.out);
 
     // 1. Load teacher model & validate compatibility with --mode.
     let model = Arc::new(
@@ -2418,7 +3005,8 @@ fn run() -> Result<(), String> {
         None => None,
     };
 
-    // 3. Configure search engine (1 internal thread per outer rayon worker; shared 32 MB cache).
+    // 3. Configure search engine (1 internal thread per outer rayon worker; shared cache
+    //    disabled because broad workers each own a compact 512 KiB L2-resident local cache).
     let engine_mode = match args.mode {
         BankMode::Cubeful => EngineMode::Cubeful,
         BankMode::Prob5 => EngineMode::Prob5,
@@ -2430,7 +3018,8 @@ fn run() -> Result<(), String> {
     cfg.board_sanity = true;
     cfg.prob5_bearoff = true;
     cfg.threads = 1;
-    cfg.cache_mb = 32;
+    cfg.cache_mb = 0;
+    cfg.cache_stats = false;
 
     let mut engine = Engine::from_model_with_config(Arc::clone(&model), engine_mode, cfg)
         .map_err(|e| format!("build engine: {e}"))?;
@@ -2545,7 +3134,7 @@ fn run() -> Result<(), String> {
         mined.games_played
     );
 
-    // 6. Optional resume from <out>.partial.npz.
+    // 6. Optional resume from <out>.partial.npz and/or <out>.partial.shards.
     let mut broad_slots: Vec<Option<Arc<LabeledRow>>> = vec![None; n_broad];
     let mut rollout_slots: Vec<Option<Arc<LabeledRow>>> = vec![None; n_rollout];
     let mut broad_completed = 0usize;
@@ -2554,6 +3143,7 @@ fn run() -> Result<(), String> {
     let mut upgraded_3ply_cubes = 0usize;
 
     if args.resume {
+        let mut resumed_any = false;
         if partial_path.exists() {
             let state =
                 load_partial_resume(&partial_path, args.mode, args.seed, n_broad, n_rollout)?;
@@ -2563,16 +3153,38 @@ fn run() -> Result<(), String> {
             rollout_completed = state.completed_hard;
             prior_elapsed_s = state.prior_elapsed_s;
             upgraded_3ply_cubes = state.prior_upgraded_3ply_cubes;
+            resumed_any = true;
             eprintln!(
                 "resumed from {}: broad={broad_completed}/{n_broad}, hard+rival={rollout_completed}/{n_rollout} (prior_elapsed={prior_elapsed_s:.2}s)",
                 partial_path.display(),
             );
-        } else {
+        }
+        if shards_path.exists() {
+            let replayed = replay_checkpoint_shards(
+                &shards_path,
+                args.mode,
+                args.seed,
+                &mut broad_slots,
+                &mut rollout_slots,
+                &mut broad_completed,
+                &mut rollout_completed,
+                &mut upgraded_3ply_cubes,
+            )?;
+            resumed_any = true;
             eprintln!(
-                "resume requested but '{}' not found; starting fresh",
-                partial_path.display()
+                "replayed {replayed} rows from {}: broad={broad_completed}/{n_broad}, hard+rival={rollout_completed}/{n_rollout}",
+                shards_path.display(),
             );
         }
+        if !resumed_any {
+            eprintln!(
+                "resume requested but '{}' / '{}' not found; starting fresh",
+                partial_path.display(),
+                shards_path.display(),
+            );
+        }
+    } else if shards_path.exists() {
+        let _ = fs::remove_file(&shards_path);
     }
 
     let resumed_initial = broad_completed + rollout_completed;
@@ -2624,39 +3236,45 @@ fn run() -> Result<(), String> {
     let checkpointer = AsyncCheckpointer::spawn()?;
     let mut interrupted = stop_requested();
 
-    // 7. Label broad positions continuously with LPT scheduling (`BroadCube` first),
-    //    persistent per-worker `SearchScratch`, dynamic work-stealing, and async checkpoints.
+    // 7. Label broad positions continuously with LPT scheduling (`BroadCube` first, sub-sorted
+    //    by estimated pip count descending), per-worker 512 KiB L2-resident local caches,
+    //    dynamic work-stealing, and O(delta) append-only shard checkpoints.
     let t_broad = Instant::now();
     if !interrupted && broad_completed < n_broad {
         let mut broad_schedule: Vec<usize> = (0..n_broad)
             .filter(|&i| broad_slots[i].is_none())
             .collect();
-        // LPT order: BroadCube (2-ply + potential 3-ply upgrade) before BroadChecker;
-        // stable sort preserves ascending `abs_idx` within each priority tier.
-        broad_schedule.sort_by_key(|&abs_idx| match mined.broad[abs_idx].kind {
-            LabelKind::BroadCube => 0u8,
-            _ => 1u8,
+        // LPT order: BroadCube (2-ply + potential 3-ply upgrade) before BroadChecker,
+        // sub-sorted by pip count descending so longest contact searches start first.
+        broad_schedule.sort_by_key(|&abs_idx| {
+            let tier = match mined.broad[abs_idx].kind {
+                LabelKind::BroadCube => 0u8,
+                _ => 1u8,
+            };
+            (tier, Reverse(estimated_pip_count(&mined.broad[abs_idx].board)), abs_idx)
         });
 
         struct BroadState {
             slots: Vec<Option<Arc<LabeledRow>>>,
             completed: usize,
             upgraded_3ply_cubes: usize,
-            last_ckpt: usize,
+            pending_shards: Vec<ShardRecord>,
         }
 
-        let (initial_rollout_rows, initial_rollout_indices) =
-            collect_completed_slots(&rollout_slots);
         let broad_state = Mutex::new(BroadState {
             slots: broad_slots,
             completed: broad_completed,
             upgraded_3ply_cubes,
-            last_ckpt: broad_completed,
+            pending_shards: Vec::with_capacity(args.checkpoint_every_broad.max(1)),
         });
 
         let n_broad_workers = args.threads.min(broad_schedule.len()).max(1);
         let mut worker_scratches: Vec<SearchScratch> = (0..n_broad_workers)
-            .map(|_| engine.new_scratch())
+            .map(|_| {
+                engine
+                    .new_scratch()
+                    .with_local_cache_kb(LocalTranspositionCache::DEFAULT_KB)
+            })
             .collect();
         let next_sched = AtomicUsize::new(0);
         let broad_res: Result<(), String> = pool.install(|| {
@@ -2672,44 +3290,43 @@ fn run() -> Result<(), String> {
                             break;
                         }
                         let abs_idx = broad_schedule[s_idx];
-                        let row = label_broad_item(&engine, args.mode, &mined.broad[abs_idx], scratch)?;
+                        let row =
+                            label_broad_item(&engine, args.mode, &mined.broad[abs_idx], scratch)?;
                         let upgraded = row.upgraded_3ply_cube;
                         let row_arc = Arc::new(row);
 
                         let ckpt_job = {
                             let mut st = broad_state.lock().unwrap();
-                            st.slots[abs_idx] = Some(row_arc);
+                            st.slots[abs_idx] = Some(Arc::clone(&row_arc));
                             st.completed += 1;
                             if upgraded {
                                 st.upgraded_3ply_cubes += 1;
                             }
+                            if args.checkpoint_every_broad > 0 {
+                                st.pending_shards.push(ShardRecord {
+                                    is_rollout: false,
+                                    abs_idx,
+                                    row: row_arc,
+                                });
+                            }
                             if args.checkpoint_every_broad > 0
-                                && st.completed - st.last_ckpt >= args.checkpoint_every_broad
+                                && st.pending_shards.len() >= args.checkpoint_every_broad
                                 && (st.completed < n_broad || n_rollout > 0)
                                 && !stop_requested()
                             {
-                                st.last_ckpt = st.completed;
-                                let (b_rows, b_idxs) = collect_completed_slots(&st.slots);
+                                let records = std::mem::take(&mut st.pending_shards);
                                 let elapsed_now =
                                     prior_elapsed_s + t_start.elapsed().as_secs_f64();
-                                Some(CheckpointJob {
-                                    path: partial_path.clone(),
-                                    args: Arc::clone(&args),
-                                    model: Arc::clone(&model),
-                                    broad_rows: Arc::new(b_rows),
-                                    broad_indices: b_idxs,
-                                    rollout_rows: initial_rollout_rows.clone(),
-                                    rollout_indices: initial_rollout_indices.clone(),
+                                Some(ShardFlushJob {
+                                    shards_path: shards_path.clone(),
+                                    mode: args.mode,
+                                    seed: args.seed,
+                                    records,
+                                    completed_broad: st.completed,
+                                    completed_hard: rollout_completed,
                                     total_broad_planned: n_broad,
-                                    total_hard_planned: n_hard,
-                                    total_rivals_planned: n_rivals,
                                     total_rollout_planned: n_rollout,
                                     total_items,
-                                    upgraded_3ply_cubes: st.upgraded_3ply_cubes,
-                                    games_played: mined.games_played,
-                                    mine_s,
-                                    broad_s: t_broad.elapsed().as_secs_f64(),
-                                    hard_s: 0.0,
                                     elapsed_s: elapsed_now,
                                     phase: "broad",
                                     logger: Arc::clone(&logger),
@@ -2729,7 +3346,25 @@ fn run() -> Result<(), String> {
                 })
         });
 
-        let st = broad_state.into_inner().unwrap();
+        let mut st = broad_state.into_inner().unwrap();
+        if !st.pending_shards.is_empty() && n_rollout > 0 && !stop_requested() {
+            let records = std::mem::take(&mut st.pending_shards);
+            let elapsed_now = prior_elapsed_s + t_start.elapsed().as_secs_f64();
+            checkpointer.submit(ShardFlushJob {
+                shards_path: shards_path.clone(),
+                mode: args.mode,
+                seed: args.seed,
+                records,
+                completed_broad: st.completed,
+                completed_hard: rollout_completed,
+                total_broad_planned: n_broad,
+                total_rollout_planned: n_rollout,
+                total_items,
+                elapsed_s: elapsed_now,
+                phase: "broad",
+                logger: Arc::clone(&logger),
+            });
+        }
         broad_slots = st.slots;
         broad_completed = st.completed;
         upgraded_3ply_cubes = st.upgraded_3ply_cubes;
@@ -2745,8 +3380,9 @@ fn run() -> Result<(), String> {
         "labeled {broad_completed}/{n_broad} broad items in {broad_s:.2}s (3ply_cube_upgrades={upgraded_3ply_cubes})"
     );
 
-    // 8. Label hard + rival positions continuously with LPT scheduling (`HardCube` first)
-    //    and non-blocking async checkpoints.
+    // 8. Label hard + rival positions continuously with LPT scheduling (`HardCube` first,
+    //    sub-sorted by pip count descending), lockstep micro-batched bulk rollouts,
+    //    trial-level splitting on the final `~2 * threads` tail items, and O(delta) shard checkpoints.
     let t_hard = Instant::now();
     let cancel = CancelToken::new();
     let truncate_plies = if args.rollout_truncate == 0 {
@@ -2754,7 +3390,7 @@ fn run() -> Result<(), String> {
     } else {
         Some(args.rollout_truncate)
     };
-    let mut base_ro_cfg = RolloutConfig {
+    let base_ro_cfg = RolloutConfig {
         trials: args.rollout_trials,
         batch_size: args.rollout_trials,
         truncate_plies,
@@ -2767,104 +3403,45 @@ fn run() -> Result<(), String> {
     };
 
     if !interrupted && rollout_completed < n_rollout {
-        // Broad phase is 100% complete here -> share immutable Arc across all hard checkpoints
-        // with zero per-row cloning.
-        let broad_done_arc: Arc<Vec<Arc<LabeledRow>>> = Arc::new(
-            broad_slots
-                .iter()
-                .map(|s| Arc::clone(s.as_ref().expect("broad slot complete")))
-                .collect(),
-        );
-
         let mut hard_schedule: Vec<usize> = (0..n_rollout)
             .filter(|&i| rollout_slots[i].is_none())
             .collect();
-        // LPT order: HardCube (2 rollout branches: NoDouble + DoubleTake) first, then HardContact,
-        // then RivalCandidate; stable sort preserves deterministic tie-breaking.
-        hard_schedule.sort_by_key(|&abs_idx| match rollout_items[abs_idx].kind {
-            LabelKind::HardCube => 0u8,
-            LabelKind::HardContact => 1u8,
-            _ => 2u8,
+        // LPT order: HardCube (2 rollout branches) -> HardContact -> RivalCandidate,
+        // sub-sorted by pip count descending so deepest contact rollouts run earliest.
+        hard_schedule.sort_by_key(|&abs_idx| {
+            let tier = match rollout_items[abs_idx].kind {
+                LabelKind::HardCube => 0u8,
+                LabelKind::HardContact => 1u8,
+                _ => 2u8,
+            };
+            (
+                tier,
+                Reverse(estimated_pip_count(&rollout_items[abs_idx].board)),
+                abs_idx,
+            )
         });
 
-        if hard_schedule.len() < args.threads && args.threads > 1 {
-            // Small remaining set: parallelize trials inside each rollout across all cores.
-            base_ro_cfg.threads = args.threads;
-            let mut last_ckpt_hard = rollout_completed;
-            for &abs_idx in &hard_schedule {
-                if stop_requested() {
-                    interrupted = true;
-                    break;
-                }
-                let item = &rollout_items[abs_idx];
-                debug_assert!(item.kind.is_rollout());
-                let item_seed = args.seed ^ SplitMix64::mix(abs_idx as u64 + 1);
-                let row = label_rollout_item(
-                    &engine,
-                    args.mode,
-                    item,
-                    &base_ro_cfg,
-                    args.hard_weight,
-                    item_seed,
-                    &cancel,
-                )?;
-                rollout_slots[abs_idx] = Some(Arc::new(row));
-                rollout_completed += 1;
-                done_counter.fetch_add(1, Ordering::Relaxed);
-                emit_progress("hard", false);
-
-                if stop_requested() {
-                    interrupted = true;
-                    break;
-                }
-
-                if args.checkpoint_every_hard > 0
-                    && rollout_completed - last_ckpt_hard >= args.checkpoint_every_hard
-                    && rollout_completed < n_rollout
-                {
-                    last_ckpt_hard = rollout_completed;
-                    let (r_rows, r_idxs) = collect_completed_slots(&rollout_slots);
-                    let elapsed_now = prior_elapsed_s + t_start.elapsed().as_secs_f64();
-                    checkpointer.submit(CheckpointJob {
-                        path: partial_path.clone(),
-                        args: Arc::clone(&args),
-                        model: Arc::clone(&model),
-                        broad_rows: Arc::clone(&broad_done_arc),
-                        broad_indices: None,
-                        rollout_rows: r_rows,
-                        rollout_indices: r_idxs,
-                        total_broad_planned: n_broad,
-                        total_hard_planned: n_hard,
-                        total_rivals_planned: n_rivals,
-                        total_rollout_planned: n_rollout,
-                        total_items,
-                        upgraded_3ply_cubes,
-                        games_played: mined.games_played,
-                        mine_s,
-                        broad_s,
-                        hard_s: t_hard.elapsed().as_secs_f64(),
-                        elapsed_s: elapsed_now,
-                        phase: "hard",
-                        logger: Arc::clone(&logger),
-                    });
-                }
-            }
+        let tail_len = if args.threads > 1 {
+            (2 * args.threads).min(hard_schedule.len())
         } else {
-            // Continuous dynamic work-stealing across ALL hard + rival items on the all-core pool
-            // (1 internal thread per rollout, pooled RolloutScratchGuard reused across items).
-            base_ro_cfg.threads = 1;
+            0
+        };
+        let bulk_len = hard_schedule.len() - tail_len;
+        let (bulk_schedule, tail_schedule) = hard_schedule.split_at(bulk_len);
+
+        if !bulk_schedule.is_empty() {
             struct HardState {
                 slots: Vec<Option<Arc<LabeledRow>>>,
                 completed: usize,
-                last_ckpt: usize,
+                pending_shards: Vec<ShardRecord>,
             }
 
             let hard_state = Mutex::new(HardState {
                 slots: rollout_slots,
                 completed: rollout_completed,
-                last_ckpt: rollout_completed,
+                pending_shards: Vec::with_capacity(args.checkpoint_every_hard.max(1)),
             });
-            let n_hard_workers = args.threads.min(hard_schedule.len()).max(1);
+            let n_hard_workers = args.threads.min(bulk_schedule.len()).max(1);
             let next_sched = AtomicUsize::new(0);
             let hard_res: Result<(), String> = pool.install(|| {
                 (0..n_hard_workers)
@@ -2875,10 +3452,10 @@ fn run() -> Result<(), String> {
                                 break;
                             }
                             let s_idx = next_sched.fetch_add(1, Ordering::Relaxed);
-                            if s_idx >= hard_schedule.len() {
+                            if s_idx >= bulk_schedule.len() {
                                 break;
                             }
-                            let abs_idx = hard_schedule[s_idx];
+                            let abs_idx = bulk_schedule[s_idx];
                             let item = &rollout_items[abs_idx];
                             debug_assert!(item.kind.is_rollout());
                             let item_seed = args.seed ^ SplitMix64::mix(abs_idx as u64 + 1);
@@ -2895,35 +3472,33 @@ fn run() -> Result<(), String> {
 
                             let ckpt_job = {
                                 let mut st = hard_state.lock().unwrap();
-                                st.slots[abs_idx] = Some(row_arc);
+                                st.slots[abs_idx] = Some(Arc::clone(&row_arc));
                                 st.completed += 1;
+                                if args.checkpoint_every_hard > 0 {
+                                    st.pending_shards.push(ShardRecord {
+                                        is_rollout: true,
+                                        abs_idx,
+                                        row: row_arc,
+                                    });
+                                }
                                 if args.checkpoint_every_hard > 0
-                                    && st.completed - st.last_ckpt >= args.checkpoint_every_hard
+                                    && st.pending_shards.len() >= args.checkpoint_every_hard
                                     && st.completed < n_rollout
                                     && !stop_requested()
                                 {
-                                    st.last_ckpt = st.completed;
-                                    let (r_rows, r_idxs) = collect_completed_slots(&st.slots);
+                                    let records = std::mem::take(&mut st.pending_shards);
                                     let elapsed_now =
                                         prior_elapsed_s + t_start.elapsed().as_secs_f64();
-                                    Some(CheckpointJob {
-                                        path: partial_path.clone(),
-                                        args: Arc::clone(&args),
-                                        model: Arc::clone(&model),
-                                        broad_rows: Arc::clone(&broad_done_arc),
-                                        broad_indices: None,
-                                        rollout_rows: r_rows,
-                                        rollout_indices: r_idxs,
+                                    Some(ShardFlushJob {
+                                        shards_path: shards_path.clone(),
+                                        mode: args.mode,
+                                        seed: args.seed,
+                                        records,
+                                        completed_broad: broad_completed,
+                                        completed_hard: st.completed,
                                         total_broad_planned: n_broad,
-                                        total_hard_planned: n_hard,
-                                        total_rivals_planned: n_rivals,
                                         total_rollout_planned: n_rollout,
                                         total_items,
-                                        upgraded_3ply_cubes,
-                                        games_played: mined.games_played,
-                                        mine_s,
-                                        broad_s,
-                                        hard_s: t_hard.elapsed().as_secs_f64(),
                                         elapsed_s: elapsed_now,
                                         phase: "hard",
                                         logger: Arc::clone(&logger),
@@ -2943,13 +3518,55 @@ fn run() -> Result<(), String> {
                     })
             });
 
-            let st = hard_state.into_inner().unwrap();
+            let mut st = hard_state.into_inner().unwrap();
+            if !st.pending_shards.is_empty() && !tail_schedule.is_empty() && !stop_requested() {
+                let records = std::mem::take(&mut st.pending_shards);
+                let elapsed_now = prior_elapsed_s + t_start.elapsed().as_secs_f64();
+                checkpointer.submit(ShardFlushJob {
+                    shards_path: shards_path.clone(),
+                    mode: args.mode,
+                    seed: args.seed,
+                    records,
+                    completed_broad: broad_completed,
+                    completed_hard: st.completed,
+                    total_broad_planned: n_broad,
+                    total_rollout_planned: n_rollout,
+                    total_items,
+                    elapsed_s: elapsed_now,
+                    phase: "hard",
+                    logger: Arc::clone(&logger),
+                });
+            }
             rollout_slots = st.slots;
             rollout_completed = st.completed;
             hard_res?;
-            if stop_requested() || rollout_completed < n_rollout {
-                interrupted = true;
+        }
+
+        // Trial-level split for the final `~2 * threads` tail items (0-ULP ascending reduction,
+        // keeping all P+E cores busy right down to the last trial chunk).
+        if !stop_requested() && !tail_schedule.is_empty() {
+            let tail_rows = label_rollout_tail_trial_split(
+                &pool,
+                &engine,
+                args.mode,
+                &rollout_items,
+                tail_schedule,
+                &base_ro_cfg,
+                args.hard_weight,
+                args.seed,
+                &cancel,
+                args.threads,
+            )?;
+            for (abs_idx, row) in tail_rows {
+                rollout_slots[abs_idx] = Some(Arc::new(row));
+                rollout_completed += 1;
+                done_counter.fetch_add(1, Ordering::Relaxed);
             }
+            emit_progress("hard", false);
+        }
+
+        if stop_requested() || rollout_completed < n_rollout {
+            interrupted = true;
         }
     }
     let hard_s = t_hard.elapsed().as_secs_f64();
@@ -2983,6 +3600,9 @@ fn run() -> Result<(), String> {
             final_elapsed,
             true,
         )?;
+        if shards_path.exists() {
+            let _ = fs::remove_file(&shards_path);
+        }
         let saved_items = broad_rows.len() + rollout_rows.len();
         logger.emit(
             "checkpoint",
@@ -3045,6 +3665,9 @@ fn run() -> Result<(), String> {
 
     if partial_path.exists() {
         let _ = fs::remove_file(&partial_path);
+    }
+    if shards_path.exists() {
+        let _ = fs::remove_file(&shards_path);
     }
 
     let total_rows = broad_rows.len() + rollout_rows.len();
@@ -3275,8 +3898,12 @@ mod tests {
         };
 
         let make_row = |v: f32, tag: u8| {
+            let mut x = [0.0f32; MAX_FEAT_DIM];
+            for slot in x.iter_mut().take(args.mode.feature_dim()) {
+                *slot = v;
+            }
             Arc::new(LabeledRow {
-                x: vec![v; args.mode.feature_dim()],
+                x,
                 tgt_scalar: v,
                 tgt_prob5: [0.0; 5],
                 w: if tag >= 2 { 3.0 } else { 1.0 },
@@ -3335,5 +3962,134 @@ mod tests {
         assert!(resumed.rollout_slots[1].is_none());
         assert!(resumed.rollout_slots[2].is_none());
         assert_eq!(resumed.rollout_slots[3].as_ref().unwrap().tgt_scalar, -0.125);
+
+        // 3) Append-only shard journal replay + truncated-tail crash tolerance.
+        let tmp_shards = env::temp_dir().join(format!(
+            "puretd_label_bank_shards_test_{}.partial.shards",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp_shards);
+        let rec1 = vec![
+            ShardRecord {
+                is_rollout: false,
+                abs_idx: 2,
+                row: make_row(0.5, TAG_BROAD_CHECKER),
+            },
+            ShardRecord {
+                is_rollout: true,
+                abs_idx: 1,
+                row: make_row(-0.25, TAG_HARD_CONTACT),
+            },
+        ];
+        append_checkpoint_shard(&tmp_shards, BankMode::Cubeful, 4242, &rec1)
+            .expect("append shard 1");
+        // Simulate abrupt crash leaving trailing garbage bytes.
+        {
+            let mut f = OpenOptions::new().append(true).open(&tmp_shards).unwrap();
+            f.write_all(&[0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02]).unwrap();
+        }
+        let mut b_slots = resumed.broad_slots;
+        let mut r_slots = resumed.rollout_slots;
+        let mut b_done = resumed.completed_broad;
+        let mut r_done = resumed.completed_hard;
+        let mut upg = resumed.prior_upgraded_3ply_cubes;
+        let replayed = replay_checkpoint_shards(
+            &tmp_shards,
+            BankMode::Cubeful,
+            4242,
+            &mut b_slots,
+            &mut r_slots,
+            &mut b_done,
+            &mut r_done,
+            &mut upg,
+        )
+        .expect("replay shards with truncated tail");
+        let _ = fs::remove_file(&tmp_shards);
+        assert_eq!(replayed, 2);
+        assert_eq!(b_done, 3);
+        assert_eq!(r_done, 3);
+        assert_eq!(b_slots[2].as_ref().unwrap().tgt_scalar, 0.5);
+        assert_eq!(r_slots[1].as_ref().unwrap().tgt_scalar, -0.25);
+    }
+
+    #[test]
+    fn tail_trial_split_matches_single_thread_zero_ulp() {
+        let Some(model_path) = test_cubeful_model_path() else {
+            return;
+        };
+        let model = Arc::new(Model::load(&model_path).expect("load model"));
+        let mut cfg = SearchConfig::default_for_mode(EngineMode::Cubeful);
+        cfg.clamp_cubeful_leaves = true;
+        cfg.board_sanity = true;
+        cfg.threads = 1;
+        cfg.cache_mb = 0;
+        cfg.cache_stats = false;
+        let engine = Engine::from_model_with_config(model, EngineMode::Cubeful, cfg)
+            .expect("build engine");
+
+        let board = BoardState::initial();
+        let cube = CubeState::centered(true);
+        let items = vec![
+            MinedItem {
+                board,
+                cube: Some(cube),
+                kind: LabelKind::HardCube,
+                is_cube_action: true,
+            },
+            MinedItem {
+                board,
+                cube: Some(cube),
+                kind: LabelKind::HardContact,
+                is_cube_action: false,
+            },
+        ];
+        let ro_cfg = RolloutConfig {
+            trials: 12,
+            batch_size: 12,
+            truncate_plies: Some(6),
+            vr_plies: 2,
+            playout_plies: 0,
+            stratified: true,
+            seed: 999,
+            threads: 1,
+            disable_playout_bearoff: false,
+        };
+        let cancel = CancelToken::new();
+        let pool = build_all_core_pool(4).expect("pool 4");
+        let tail = label_rollout_tail_trial_split(
+            &pool,
+            &engine,
+            BankMode::Cubeful,
+            &items,
+            &[0, 1],
+            &ro_cfg,
+            3.0,
+            999,
+            &cancel,
+            4,
+        )
+        .expect("tail trial split");
+        assert_eq!(tail.len(), 2);
+
+        for (abs_idx, got) in tail {
+            let item_seed = 999 ^ SplitMix64::mix(abs_idx as u64 + 1);
+            let exp = label_rollout_item(
+                &engine,
+                BankMode::Cubeful,
+                &items[abs_idx],
+                &ro_cfg,
+                3.0,
+                item_seed,
+                &cancel,
+            )
+            .expect("single-thread rollout");
+            assert_eq!(
+                got.tgt_scalar.to_bits(),
+                exp.tgt_scalar.to_bits(),
+                "0-ULP mismatch on tail item {abs_idx}"
+            );
+            assert_eq!(got.w.to_bits(), exp.w.to_bits());
+            assert_eq!(got.tag, exp.tag);
+        }
     }
 }

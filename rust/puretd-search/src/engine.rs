@@ -9,25 +9,24 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use puretd_nn::{
-    flip_prob5_f64, prob5_postprocess, CubeContext, CubePerspective, EngineKind, EvalScratch,
-    Model, BASE_FEATURES_196,
+    flip_prob5_f64, CubeContext, CubePerspective, EngineKind, EvalScratch, Model, BASE_FEATURES_196,
 };
-use puretd_sys::{
-    bgc_jan_cubeless_equity, bgc_jan_equity, encode_state, BoardState, NUM_FEATURES_196,
-};
+use puretd_sys::{bgc_jan_cubeless_equity, bgc_jan_equity, BoardState, NUM_FEATURES_196};
 use rayon::prelude::*;
 
-use crate::bearoff_api::{BearoffLookup, BearoffScratch, BearoffTier};
-use crate::cache::{CacheKey, CacheStats, CacheValue, TranspositionCache};
+use crate::bearoff_api::{BearoffJanEval, BearoffLookup, BearoffScratch, BearoffTier};
+use crate::cache::{
+    CacheKey, CacheStats, CacheValue, LocalTranspositionCache, TranspositionCache,
+};
 use crate::expand::{
-    expand21_with_dedup, expand_roll_root, pack_board, ExpandScratch, ReplyRef,
-    DICE_MULTIPLICITIES, DICE_WEIGHTS,
+    encode_board_196, encode_board_ptr, expand21_with_dedup, expand_roll_root, pack_board,
+    push_encoded_board_196, ExpandScratch, ReplyRef, DICE_MULTIPLICITIES, DICE_WEIGHTS,
 };
 use crate::leaves::{
-    clamp_cubeful_leaf, eval_prob5_net_single, flip_scalar, jan_pick_better_mover,
+    clamp_cubeful_leaf_board, eval_prob5_net_single, flip_scalar, jan_pick_better_mover,
     jan_pick_better_opp, jan_terminal_leaf, leaf_jan_batch, leaf_post_cube_single,
-    leaf_pre_cube_single, leaf_scalar_batch, terminal_mover_value, terminal_opp_value, JanBranch,
-    JanLeaf, LeafScratch, MAX_MONEY_CTXS,
+    leaf_pre_cube_single, leaf_scalar_batch, prob5_postprocess_board, terminal_mover_value,
+    terminal_opp_value, JanBranch, JanLeaf, LeafScratch, MAX_MONEY_CTXS,
 };
 use crate::match_engine::MatchWorkerScratch;
 use crate::met::MatchEquityTable;
@@ -104,10 +103,7 @@ fn eval_prob5_batch_vecs(
         handled_by_bo.resize(n, false);
         n_nn = 0;
         for (i, b) in boards.iter().enumerate() {
-            if let Some(p0) = bo.ts_win_prob(b) {
-                probs_out[i] = clamp_prob5_f64([p0, 0.0, 0.0, 0.0, 0.0]);
-                handled_by_bo[i] = true;
-            } else if let Some(p) = bo.exact_probs5(b) {
+            if let Some((p, _)) = bo.exact_prob5_with_ts(b) {
                 probs_out[i] = clamp_prob5_f64(p);
                 handled_by_bo[i] = true;
             } else {
@@ -133,12 +129,8 @@ fn eval_prob5_batch_vecs(
                 raw_out[base + 3],
                 raw_out[base + 4],
             ];
-            let sanity = if board_sanity {
-                Some(&feats196[i * BASE_FEATURES_196..(i + 1) * BASE_FEATURES_196])
-            } else {
-                None
-            };
-            let (clamped, _) = prob5_postprocess(raw, sanity);
+            let sanity = board_sanity.then_some(&boards[i]);
+            let (clamped, _) = prob5_postprocess_board(raw, sanity);
             probs_out[i] = [
                 clamped[0] as f64,
                 clamped[1] as f64,
@@ -171,12 +163,8 @@ fn eval_prob5_batch_vecs(
                 raw_out[base + 3],
                 raw_out[base + 4],
             ];
-            let sanity = if board_sanity {
-                Some(&compact_feats[ci * BASE_FEATURES_196..(ci + 1) * BASE_FEATURES_196])
-            } else {
-                None
-            };
-            let (clamped, _) = prob5_postprocess(raw, sanity);
+            let sanity = board_sanity.then_some(&boards[orig_i]);
+            let (clamped, _) = prob5_postprocess_board(raw, sanity);
             probs_out[orig_i] = [
                 clamped[0] as f64,
                 clamped[1] as f64,
@@ -197,11 +185,16 @@ pub struct DepthScratch {
     roll_term: Vec<bool>,
     roll_keep: [Vec<bool>; MAX_MONEY_CTXS],
     filter_order: Vec<usize>,
-    kept_children: Vec<(u32, u8)>,
+    kept_mask: Vec<u8>,
+    reply_keep_mask: Vec<u8>,
     kept_vals: Vec<[f64; MAX_MONEY_CTXS]>,
     kept_secs: Vec<[f64; MAX_MONEY_CTXS]>,
     prob5_vecs: Vec<[f64; 5]>,
     prob5_bo_handled: Vec<bool>,
+    prob5_unique_slot: Vec<u32>,
+    prob5_kept_unique: Vec<u32>,
+    prob5_roll_kept: [Vec<ReplyRef>; 21],
+    prob5_child_mover: Vec<[f64; 5]>,
 }
 
 impl DepthScratch {
@@ -217,11 +210,16 @@ impl DepthScratch {
                 Vec::with_capacity(256),
             ],
             filter_order: Vec::with_capacity(256),
-            kept_children: Vec::with_capacity(64),
-            kept_vals: Vec::with_capacity(64),
-            kept_secs: Vec::with_capacity(64),
+            kept_mask: Vec::with_capacity(1024),
+            reply_keep_mask: Vec::with_capacity(2048),
+            kept_vals: Vec::with_capacity(1024),
+            kept_secs: Vec::with_capacity(1024),
             prob5_vecs: Vec::with_capacity(1024),
             prob5_bo_handled: Vec::with_capacity(1024),
+            prob5_unique_slot: Vec::new(),
+            prob5_kept_unique: Vec::new(),
+            prob5_roll_kept: std::array::from_fn(|_| Vec::new()),
+            prob5_child_mover: Vec::new(),
         }
     }
 }
@@ -233,6 +231,10 @@ pub struct SearchScratch {
     pub root_expand: ExpandScratch,
     pub root_leaves: LeafScratch,
     pub depths: Vec<DepthScratch>,
+    /// Optional per-thread non-atomic transposition cache (used by sequential callers such as
+    /// `label_bank.rs` workers to keep transposition caching strictly L2-resident with zero
+    /// cross-core atomic traffic).
+    pub local_cache: Option<LocalTranspositionCache>,
     root_scores: Vec<f64>,
     root_sort_key: Vec<f64>,
     root_sec: Vec<f64>,
@@ -241,6 +243,9 @@ pub struct SearchScratch {
     root_keep: Vec<bool>,
     root_group: Vec<u8>,
     filter_order: Vec<usize>,
+    batch_feats: Vec<f32>,
+    batch_indices: Vec<usize>,
+    batch_raw: Vec<f32>,
 }
 
 impl SearchScratch {
@@ -252,6 +257,7 @@ impl SearchScratch {
             root_expand: ExpandScratch::new(),
             root_leaves: LeafScratch::new(),
             depths: Vec::with_capacity(MAX_DEPTH),
+            local_cache: None,
             root_scores: Vec::with_capacity(256),
             root_sort_key: Vec::with_capacity(256),
             root_sec: Vec::with_capacity(256),
@@ -260,6 +266,27 @@ impl SearchScratch {
             root_keep: Vec::with_capacity(256),
             root_group: Vec::with_capacity(256),
             filter_order: Vec::with_capacity(256),
+            batch_feats: Vec::new(),
+            batch_indices: Vec::new(),
+            batch_raw: Vec::new(),
+        }
+    }
+
+    /// Attach a compact non-atomic per-thread transposition cache (`kb` KiB, e.g. 512 KiB).
+    pub fn with_local_cache_kb(mut self, kb: usize) -> Self {
+        self.local_cache = if kb == 0 {
+            None
+        } else {
+            Some(LocalTranspositionCache::new_kb(kb))
+        };
+        self
+    }
+
+    /// O(1) logical clear of the attached thread-local transposition cache (if any).
+    #[inline]
+    pub fn clear_local_cache(&mut self) {
+        if let Some(ref mut lc) = self.local_cache {
+            lc.clear();
         }
     }
 }
@@ -540,7 +567,10 @@ impl Engine {
             )));
         }
         config.validate(mode)?;
-        let cache = Arc::new(TranspositionCache::new(config.cache_mb));
+        let cache = Arc::new(TranspositionCache::with_options(
+            config.cache_mb,
+            config.cache_stats,
+        ));
         let pool = build_opt_pool(config.threads)?;
         Ok(Self {
             model,
@@ -600,7 +630,10 @@ impl Engine {
     /// Configure the transposition cache budget in MiB (`0` disables caching; builder pattern).
     pub fn with_cache_mb(mut self, cache_mb: usize) -> Self {
         self.config.cache_mb = cache_mb;
-        self.cache = Arc::new(TranspositionCache::new(cache_mb));
+        self.cache = Arc::new(TranspositionCache::with_options(
+            cache_mb,
+            self.config.cache_stats,
+        ));
         self
     }
 
@@ -634,11 +667,15 @@ impl Engine {
     /// Update the engine's [`SearchConfig`].
     pub fn set_config(&mut self, config: SearchConfig) -> Result<(), SearchError> {
         config.validate(self.mode)?;
-        let cache_changed = config.cache_mb != self.config.cache_mb;
+        let cache_changed =
+            config.cache_mb != self.config.cache_mb || config.cache_stats != self.config.cache_stats;
         let threads_changed = config.threads.max(1) != self.config.threads.max(1);
         self.config = config;
         if cache_changed {
-            self.cache = Arc::new(TranspositionCache::new(config.cache_mb));
+            self.cache = Arc::new(TranspositionCache::with_options(
+                config.cache_mb,
+                config.cache_stats,
+            ));
         }
         if threads_changed {
             self.pool = build_opt_pool(config.threads)?;
@@ -721,6 +758,75 @@ impl Engine {
     }
 
     #[inline]
+    fn cache_get_opt(
+        &self,
+        local_cache: Option<&LocalTranspositionCache>,
+        board: &BoardState,
+        depth: u8,
+        ctx_tag: u64,
+        fhash: u64,
+        chash: u64,
+    ) -> Option<(f64, f64)> {
+        if depth == 0 {
+            return None;
+        }
+        let val = if let Some(lc) = local_cache {
+            if !lc.is_enabled() {
+                return None;
+            }
+            let key = CacheKey::new(board, false, depth, ctx_tag, fhash, chash);
+            lc.get(&key)?
+        } else {
+            if !self.cache.is_enabled() {
+                return None;
+            }
+            let key = CacheKey::new(board, false, depth, ctx_tag, fhash, chash);
+            self.cache.get(&key)?
+        };
+        match val {
+            CacheValue::Scalar(v) => Some((v, 0.0)),
+            CacheValue::Janowski { val, sec } => Some((val, sec)),
+            CacheValue::Prob5(p) => Some((bgc_jan_cubeless_equity(&p), 0.0)),
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn cache_put_opt(
+        &self,
+        local_cache: Option<&mut LocalTranspositionCache>,
+        board: &BoardState,
+        depth: u8,
+        ctx_tag: u64,
+        fhash: u64,
+        chash: u64,
+        val: f64,
+        sec: f64,
+    ) {
+        if depth == 0 {
+            return;
+        }
+        let cv = if self.mode == EngineMode::Prob5Jan {
+            CacheValue::Janowski { val, sec }
+        } else {
+            CacheValue::Scalar(val)
+        };
+        if let Some(lc) = local_cache {
+            if !lc.is_enabled() {
+                return;
+            }
+            let key = CacheKey::new(board, false, depth, ctx_tag, fhash, chash);
+            lc.put(&key, cv);
+        } else {
+            if !self.cache.is_enabled() {
+                return;
+            }
+            let key = CacheKey::new(board, false, depth, ctx_tag, fhash, chash);
+            self.cache.put(&key, cv);
+        }
+    }
+
+    #[inline]
     fn cache_get(
         &self,
         board: &BoardState,
@@ -729,15 +835,7 @@ impl Engine {
         fhash: u64,
         chash: u64,
     ) -> Option<(f64, f64)> {
-        if !self.cache.is_enabled() || depth == 0 {
-            return None;
-        }
-        let key = CacheKey::new(board, false, depth, ctx_tag, fhash, chash);
-        match self.cache.get(&key)? {
-            CacheValue::Scalar(v) => Some((v, 0.0)),
-            CacheValue::Janowski { val, sec } => Some((val, sec)),
-            CacheValue::Prob5(p) => Some((bgc_jan_cubeless_equity(&p), 0.0)),
-        }
+        self.cache_get_opt(None, board, depth, ctx_tag, fhash, chash)
     }
 
     #[inline]
@@ -752,16 +850,7 @@ impl Engine {
         val: f64,
         sec: f64,
     ) {
-        if !self.cache.is_enabled() || depth == 0 {
-            return;
-        }
-        let key = CacheKey::new(board, false, depth, ctx_tag, fhash, chash);
-        let cv = if self.mode == EngineMode::Prob5Jan {
-            CacheValue::Janowski { val, sec }
-        } else {
-            CacheValue::Scalar(val)
-        };
-        self.cache.put(&key, cv);
+        self.cache_put_opt(None, board, depth, ctx_tag, fhash, chash, val, sec);
     }
 
     #[inline]
@@ -1104,6 +1193,7 @@ impl Engine {
             &mut scratch.eval,
             &mut scratch.bearoff,
             &mut scratch.depths,
+            scratch.local_cache.as_mut(),
         )
     }
 
@@ -1117,46 +1207,58 @@ impl Engine {
         let bo = self.bearoff_ref()?;
         match self.mode {
             EngineMode::Cubeful => {
-                if bo.exact_tier(board, self.config.bearoff_hazard) == BearoffTier::None {
-                    return None;
-                }
                 let fold = self.config.cube_levels != CubeLevels::None;
                 let mut out_v = [0.0; MAX_MONEY_CTXS];
-                for (i, &c) in req_cubes.iter().enumerate() {
-                    let persp = c.persp_for(board.turn);
-                    out_v[i] = bo
-                        .race_equity(board, persp, fold, self.config.bearoff_hazard, bo_scratch)
-                        .expect("exact tier must yield race_equity");
+                if req_cubes.len() == 1 {
+                    let persp = req_cubes[0].persp_for(board.turn);
+                    out_v[0] = bo.race_equity(
+                        board,
+                        persp,
+                        fold,
+                        self.config.bearoff_hazard,
+                        bo_scratch,
+                    )?;
+                } else {
+                    let eqs = bo.race_equities_all(
+                        board,
+                        fold,
+                        self.config.bearoff_hazard,
+                        bo_scratch,
+                    )?;
+                    for (i, &c) in req_cubes.iter().enumerate() {
+                        out_v[i] = eqs[c.persp_for(board.turn) as usize];
+                    }
                 }
                 Some((out_v, [0.0; MAX_MONEY_CTXS]))
             }
             EngineMode::Prob5Jan => {
-                let tier = bo.exact_tier(board, self.config.bearoff_hazard);
-                if tier == BearoffTier::None {
-                    return None;
-                }
                 let fold = self.config.cube_fold && self.config.cube_levels != CubeLevels::None;
-                let p0 = match tier {
-                    BearoffTier::TwoSided => bo.ts_win_prob(board).unwrap_or(0.5),
-                    BearoffTier::Hazard => bo.exact_probs5(board).map_or(0.5, |p| p[0]),
-                    BearoffTier::None => unreachable!(),
+                let single_persp = if req_cubes.len() == 1 {
+                    Some(req_cubes[0].persp_for(board.turn))
+                } else {
+                    None
                 };
-                let sec_val = 2.0 * p0 - 1.0;
-                let mut out_v = [0.0; MAX_MONEY_CTXS];
-                let mut out_s = [0.0; MAX_MONEY_CTXS];
-                for (i, &c) in req_cubes.iter().enumerate() {
-                    let persp = c.persp_for(board.turn);
-                    out_v[i] = bo
-                        .race_equity(board, persp, fold, self.config.bearoff_hazard, bo_scratch)
-                        .expect("exact tier must yield race_equity");
-                    out_s[i] = sec_val;
+                match bo.jan_leaf_eval(
+                    board,
+                    single_persp,
+                    fold,
+                    self.config.bearoff_hazard,
+                    bo_scratch,
+                )? {
+                    BearoffJanEval::Exact { eqs, win_prob, .. } => {
+                        let sec_val = 2.0 * win_prob - 1.0;
+                        let mut out_v = [0.0; MAX_MONEY_CTXS];
+                        let mut out_s = [0.0; MAX_MONEY_CTXS];
+                        for (i, &c) in req_cubes.iter().enumerate() {
+                            out_v[i] = eqs[c.persp_for(board.turn) as usize];
+                            out_s[i] = sec_val;
+                        }
+                        Some((out_v, out_s))
+                    }
+                    BearoffJanEval::Probs5(_) => None,
                 }
-                Some((out_v, out_s))
             }
-            EngineMode::Prob5
-                if self.config.prob5_bearoff
-                    && bo.exact_tier(board, false) == BearoffTier::TwoSided =>
-            {
+            EngineMode::Prob5 if self.config.prob5_bearoff => {
                 let p0 = bo.ts_win_prob(board)?;
                 let mut out_v = [0.0; MAX_MONEY_CTXS];
                 out_v[0] = 2.0 * p0 - 1.0;
@@ -1175,54 +1277,96 @@ impl Engine {
     ) -> Option<([f64; MAX_MONEY_CTXS], [f64; MAX_MONEY_CTXS])> {
         let bo = self.bearoff_ref()?;
         match self.mode {
-            EngineMode::Cubeful | EngineMode::Prob5Jan => {
-                let tier = bo.exact_tier(board, self.config.bearoff_hazard);
-                if tier == BearoffTier::None {
-                    return None;
-                }
+            EngineMode::Cubeful => {
                 let mut out_v = [0.0; MAX_MONEY_CTXS];
                 if cubes.len() == 2
                     && cubes[0].persp_for(board.turn) != CubePerspective::Theirs
                     && cubes[1].persp_for(board.turn) == CubePerspective::Theirs
                 {
                     let persp0 = cubes[0].persp_for(board.turn);
+                    let (nd, dt) = bo.race_cube_values(
+                        board,
+                        persp0,
+                        self.config.bearoff_hazard,
+                        bo_scratch,
+                    )?;
+                    out_v[0] = nd;
+                    out_v[1] = dt * 0.5;
+                } else if cubes.len() == 1 {
+                    let persp = cubes[0].persp_for(board.turn);
+                    out_v[0] = bo.race_equity(
+                        board,
+                        persp,
+                        false,
+                        self.config.bearoff_hazard,
+                        bo_scratch,
+                    )?;
+                } else {
+                    let eqs = bo.race_equities_all(
+                        board,
+                        false,
+                        self.config.bearoff_hazard,
+                        bo_scratch,
+                    )?;
+                    for (i, &c) in cubes.iter().enumerate() {
+                        out_v[i] = eqs[c.persp_for(board.turn) as usize];
+                    }
+                }
+                Some((out_v, [0.0; MAX_MONEY_CTXS]))
+            }
+            EngineMode::Prob5Jan => {
+                let is_cube_pair = cubes.len() == 2
+                    && cubes[0].persp_for(board.turn) != CubePerspective::Theirs
+                    && cubes[1].persp_for(board.turn) == CubePerspective::Theirs;
+                if is_cube_pair {
+                    let tier = bo.exact_tier(board, self.config.bearoff_hazard);
+                    if tier == BearoffTier::None {
+                        return None;
+                    }
+                    let persp0 = cubes[0].persp_for(board.turn);
                     let (nd, dt) = bo
                         .race_cube_values(board, persp0, self.config.bearoff_hazard, bo_scratch)
                         .expect("exact tier must yield race_cube_values");
-                    out_v[0] = nd;
-                    out_v[1] = dt * 0.5;
-                } else {
-                    for (i, &c) in cubes.iter().enumerate() {
-                        let persp = c.persp_for(board.turn);
-                        out_v[i] = bo
-                            .race_equity(
-                                board,
-                                persp,
-                                false,
-                                self.config.bearoff_hazard,
-                                bo_scratch,
-                            )
-                            .expect("exact tier must yield race_equity");
-                    }
-                }
-                let mut out_s = [0.0; MAX_MONEY_CTXS];
-                if self.mode == EngineMode::Prob5Jan {
                     let p0 = match tier {
                         BearoffTier::TwoSided => bo.ts_win_prob(board).unwrap_or(0.5),
                         BearoffTier::Hazard => bo.exact_probs5(board).map_or(0.5, |p| p[0]),
                         BearoffTier::None => unreachable!(),
                     };
                     let sec_val = 2.0 * p0 - 1.0;
-                    for s in out_s.iter_mut().take(cubes.len()) {
-                        *s = sec_val;
-                    }
+                    let mut out_v = [0.0; MAX_MONEY_CTXS];
+                    let mut out_s = [0.0; MAX_MONEY_CTXS];
+                    out_v[0] = nd;
+                    out_v[1] = dt * 0.5;
+                    out_s[0] = sec_val;
+                    out_s[1] = sec_val;
+                    return Some((out_v, out_s));
                 }
-                Some((out_v, out_s))
+                let single_persp = if cubes.len() == 1 {
+                    Some(cubes[0].persp_for(board.turn))
+                } else {
+                    None
+                };
+                match bo.jan_leaf_eval(
+                    board,
+                    single_persp,
+                    false,
+                    self.config.bearoff_hazard,
+                    bo_scratch,
+                )? {
+                    BearoffJanEval::Exact { eqs, win_prob, .. } => {
+                        let sec_val = 2.0 * win_prob - 1.0;
+                        let mut out_v = [0.0; MAX_MONEY_CTXS];
+                        let mut out_s = [0.0; MAX_MONEY_CTXS];
+                        for (i, &c) in cubes.iter().enumerate() {
+                            out_v[i] = eqs[c.persp_for(board.turn) as usize];
+                            out_s[i] = sec_val;
+                        }
+                        Some((out_v, out_s))
+                    }
+                    BearoffJanEval::Probs5(_) => None,
+                }
             }
-            EngineMode::Prob5
-                if self.config.prob5_bearoff
-                    && bo.exact_tier(board, false) == BearoffTier::TwoSided =>
-            {
+            EngineMode::Prob5 if self.config.prob5_bearoff => {
                 let p0 = bo.ts_win_prob(board)?;
                 let mut out_v = [0.0; MAX_MONEY_CTXS];
                 out_v[0] = 2.0 * p0 - 1.0;
@@ -1246,6 +1390,7 @@ impl Engine {
         eval: &mut EvalScratch,
         bo_scratch: &mut BearoffScratch,
         depths: &mut [DepthScratch],
+        local_cache: Option<&mut LocalTranspositionCache>,
     ) -> Result<([f64; MAX_MONEY_CTXS], [f64; MAX_MONEY_CTXS]), SearchError> {
         check_cancel(cancel)?;
         if plies == 0 {
@@ -1293,6 +1438,7 @@ impl Engine {
                 eval,
                 bo_scratch,
                 depths,
+                local_cache,
             );
         }
 
@@ -1310,6 +1456,7 @@ impl Engine {
             eval,
             bo_scratch,
             depths,
+            local_cache,
         )?;
 
         let mut out_vals = [0.0; MAX_MONEY_CTXS];
@@ -1336,7 +1483,8 @@ impl Engine {
     }
 
     /// Sequential recursive `W(board, cubes, plies)` for `0..=MAX_DEPTH` plies, evaluating
-    /// 1..=3 cube contexts simultaneously with per-context transposition cache probes/stores.
+    /// 1..=3 cube contexts simultaneously with per-context transposition cache probes/stores
+    /// and cross-roll `kept_mask` child deduplication.
     #[allow(clippy::too_many_arguments)]
     fn eval_post_cube_multi_seq(
         &self,
@@ -1350,6 +1498,7 @@ impl Engine {
         eval: &mut EvalScratch,
         bo_scratch: &mut BearoffScratch,
         depths: &mut [DepthScratch],
+        mut local_cache: Option<&mut LocalTranspositionCache>,
     ) -> Result<([f64; MAX_MONEY_CTXS], [f64; MAX_MONEY_CTXS]), SearchError> {
         check_cancel(cancel)?;
         if plies == 0 {
@@ -1395,7 +1544,9 @@ impl Engine {
         for i in 0..n_ctx {
             let tag = money_ctx_tag(self.mode, board.turn, cubes.get(i).copied());
             if dedup {
-                if let Some((v, s)) = self.cache_get(board, plies, tag, fhash, chash) {
+                if let Some((v, s)) =
+                    self.cache_get_opt(local_cache.as_deref(), board, plies, tag, fhash, chash)
+                {
                     out_vals[i] = v;
                     out_secs[i] = s;
                     continue;
@@ -1482,7 +1633,16 @@ impl Engine {
                     out_vals[orig] = val;
                     out_secs[orig] = sec;
                     if dedup {
-                        self.cache_put(board, 1, miss_tags[m], fhash, chash, val, sec);
+                        self.cache_put_opt(
+                            local_cache.as_deref_mut(),
+                            board,
+                            1,
+                            miss_tags[m],
+                            fhash,
+                            chash,
+                            val,
+                            sec,
+                        );
                     }
                 }
                 return Ok((out_vals, out_secs));
@@ -1559,13 +1719,22 @@ impl Engine {
                 let orig = miss_orig[m];
                 out_vals[orig] = sum;
                 if dedup {
-                    self.cache_put(board, 1, miss_tags[m], fhash, chash, sum, 0.0);
+                    self.cache_put_opt(
+                        local_cache.as_deref_mut(),
+                        board,
+                        1,
+                        miss_tags[m],
+                        fhash,
+                        chash,
+                        sum,
+                        0.0,
+                    );
                 }
             }
             return Ok((out_vals, out_secs));
         }
 
-        // ── d >= 2: 0-ply screen + per-context filter + union_kept recursion ──
+        // ── d >= 2: 0-ply screen + per-context filter + cross-roll kept_mask dedup ──
         self.eval_0ply_screen_batch(
             board,
             &miss_cubes[..n_miss],
@@ -1576,55 +1745,26 @@ impl Engine {
             &mut cur.leaves,
         );
 
-        let mut roll_best_val = [[0.0f64; 21]; MAX_MONEY_CTXS];
-        let mut roll_best_sec = [[0.0f64; 21]; MAX_MONEY_CTXS];
-        let mut pass_eval: Option<([f64; MAX_MONEY_CTXS], [f64; MAX_MONEY_CTXS])> = None;
+        let n_unique = cur.expand.unique_boards.len();
+        let all_miss_mask = (1u8 << n_miss) - 1;
+        cur.kept_mask.clear();
+        cur.kept_mask.resize(n_unique, 0);
+        cur.reply_keep_mask.clear();
+        cur.reply_keep_mask.resize(cur.expand.replies.len(), 0);
 
+        // Pass 1: filter every roll per missed context and accumulate union kept_mask across rolls.
         for r in 0..21 {
-            check_cancel(cancel)?;
             if cur.expand.roll_is_pass[r] {
-                let (mv, ms) = match pass_eval {
-                    Some(v) => v,
-                    None => {
-                        let pass_idx = cur
-                            .expand
-                            .forced_pass_unique_idx
-                            .expect("forced pass roll must record unique_idx");
-                        let pass_board = cur.expand.unique_boards[pass_idx as usize];
-                        let sub_arg: &[CubeState] = if self.mode.is_cubeful() {
-                            &miss_cubes[..n_miss]
-                        } else {
-                            &[]
-                        };
-                        let (opp_v, opp_s) = self.eval_pre_cube_multi_seq(
-                            &pass_board,
-                            sub_arg,
-                            plies - 1,
-                            short_circuit_bearoff,
-                            dedup,
-                            inner_filters,
-                            cancel,
-                            eval,
-                            bo_scratch,
-                            lower_depths,
-                        )?;
-                        let mut mv = [0.0f64; MAX_MONEY_CTXS];
-                        let mut ms = [0.0f64; MAX_MONEY_CTXS];
-                        for m in 0..n_miss {
-                            mv[m] = flip_scalar(self.mode, opp_v[m]);
-                            ms[m] = -opp_s[m];
-                        }
-                        pass_eval = Some((mv, ms));
-                        (mv, ms)
-                    }
-                };
-                for m in 0..n_miss {
-                    roll_best_val[m][r] = mv[m];
-                    roll_best_sec[m][r] = ms[m];
-                }
+                let pass_u = cur
+                    .expand
+                    .forced_pass_unique_idx
+                    .expect("forced pass roll must record unique_idx")
+                    as usize;
+                cur.kept_mask[pass_u] |= all_miss_mask;
                 continue;
             }
 
+            let off = cur.expand.roll_offsets[r];
             let replies = cur.expand.roll_replies(r);
             let nr = replies.len();
             cur.roll_term.clear();
@@ -1633,7 +1773,6 @@ impl Engine {
                 cur.roll_term[j] = rep.is_terminal();
             }
 
-            // Apply filter per missed context independently (terminals never consume slots).
             for m in 0..n_miss {
                 cur.roll_scores.clear();
                 cur.roll_scores.resize(nr, 0.0);
@@ -1657,10 +1796,6 @@ impl Engine {
                 );
             }
 
-            // Collect union of kept non-terminal children and evaluate each ONCE for its subset.
-            cur.kept_children.clear();
-            cur.kept_vals.clear();
-            cur.kept_secs.clear();
             for (j, &rep) in replies.iter().enumerate() {
                 if rep.is_terminal() {
                     continue;
@@ -1671,54 +1806,85 @@ impl Engine {
                         mask |= 1u8 << m;
                     }
                 }
+                cur.reply_keep_mask[off + j] = mask;
                 if mask != 0 {
-                    cur.kept_children.push((rep.unique_idx, mask));
+                    cur.kept_mask[rep.unique_idx as usize] |= mask;
                 }
             }
+        }
 
-            for idx in 0..cur.kept_children.len() {
-                let (u_idx, mask) = cur.kept_children[idx];
-                let child_board = cur.expand.unique_boards[u_idx as usize];
-                let mut sub_cubes = [CubeState::default(); MAX_MONEY_CTXS];
-                let mut sub_map = [0usize; MAX_MONEY_CTXS];
-                let mut sub_n = 0usize;
-                for (m, &mc) in miss_cubes.iter().enumerate().take(n_miss) {
-                    if (mask & (1u8 << m)) != 0 {
-                        sub_cubes[sub_n] = mc;
-                        sub_map[sub_n] = m;
-                        sub_n += 1;
-                    }
+        // Pass 2: evaluate each deduplicated kept child ONCE across all 21 rolls for its union mask.
+        cur.kept_vals.clear();
+        cur.kept_vals.resize(n_unique, [0.0f64; MAX_MONEY_CTXS]);
+        cur.kept_secs.clear();
+        cur.kept_secs.resize(n_unique, [0.0f64; MAX_MONEY_CTXS]);
+        for u_idx in 0..n_unique {
+            let mask = cur.kept_mask[u_idx];
+            if mask == 0 {
+                continue;
+            }
+            check_cancel(cancel)?;
+            let child_board = cur.expand.unique_boards[u_idx];
+            let mut sub_cubes = [CubeState::default(); MAX_MONEY_CTXS];
+            let mut sub_map = [0usize; MAX_MONEY_CTXS];
+            let mut sub_n = 0usize;
+            for (m, &mc) in miss_cubes.iter().enumerate().take(n_miss) {
+                if (mask & (1u8 << m)) != 0 {
+                    sub_cubes[sub_n] = mc;
+                    sub_map[sub_n] = m;
+                    sub_n += 1;
                 }
-                let sub_arg: &[CubeState] = if self.mode.is_cubeful() {
-                    &sub_cubes[..sub_n]
-                } else {
-                    &[]
-                };
-                let (opp_v, opp_s) = self.eval_pre_cube_multi_seq(
-                    &child_board,
-                    sub_arg,
-                    plies - 1,
-                    short_circuit_bearoff,
-                    dedup,
-                    inner_filters,
-                    cancel,
-                    eval,
-                    bo_scratch,
-                    lower_depths,
-                )?;
-                let mut mv = [0.0f64; MAX_MONEY_CTXS];
-                let mut ms = [0.0f64; MAX_MONEY_CTXS];
-                for s_i in 0..sub_n {
-                    let m = sub_map[s_i];
-                    mv[m] = flip_scalar(self.mode, opp_v[s_i]);
-                    ms[m] = -opp_s[s_i];
+            }
+            let sub_arg: &[CubeState] = if self.mode.is_cubeful() {
+                &sub_cubes[..sub_n]
+            } else {
+                &[]
+            };
+            let (opp_v, opp_s) = self.eval_pre_cube_multi_seq(
+                &child_board,
+                sub_arg,
+                plies - 1,
+                short_circuit_bearoff,
+                dedup,
+                inner_filters,
+                cancel,
+                eval,
+                bo_scratch,
+                lower_depths,
+                local_cache.as_deref_mut(),
+            )?;
+            let mut mv = [0.0f64; MAX_MONEY_CTXS];
+            let mut ms = [0.0f64; MAX_MONEY_CTXS];
+            for s_i in 0..sub_n {
+                let m = sub_map[s_i];
+                mv[m] = flip_scalar(self.mode, opp_v[s_i]);
+                ms[m] = -opp_s[s_i];
+            }
+            cur.kept_vals[u_idx] = mv;
+            cur.kept_secs[u_idx] = ms;
+        }
+
+        // Pass 3: pick best per roll/context in exact reply order and accumulate 0..21 in f64.
+        let mut roll_best_val = [[0.0f64; 21]; MAX_MONEY_CTXS];
+        let mut roll_best_sec = [[0.0f64; 21]; MAX_MONEY_CTXS];
+        for r in 0..21 {
+            if cur.expand.roll_is_pass[r] {
+                let pass_u = cur
+                    .expand
+                    .forced_pass_unique_idx
+                    .expect("forced pass roll must record unique_idx")
+                    as usize;
+                for m in 0..n_miss {
+                    roll_best_val[m][r] = cur.kept_vals[pass_u][m];
+                    roll_best_sec[m][r] = cur.kept_secs[pass_u][m];
                 }
-                cur.kept_vals.push(mv);
-                cur.kept_secs.push(ms);
+                continue;
             }
 
-            // Pick best per context over terminals and keep[m] ONLY in exact reply order.
+            let off = cur.expand.roll_offsets[r];
+            let replies = cur.expand.roll_replies(r);
             for m in 0..n_miss {
+                let bit = 1u8 << m;
                 let gc = if self.mode.is_cubeful() {
                     miss_cubes[m].gammons_count()
                 } else {
@@ -1730,7 +1896,6 @@ impl Engine {
                     let mut bv = 0.0f32;
                     let mut bs = 0.0f32;
                     let mut have = false;
-                    let mut kc = 0usize;
                     for (j, &rep) in replies.iter().enumerate() {
                         if rep.is_terminal() {
                             let gr = rep.terminal_gr as i32;
@@ -1741,19 +1906,14 @@ impl Engine {
                                 best_s = ts;
                                 have = true;
                             }
-                        } else {
-                            let any_kept = cur.roll_keep.iter().take(n_miss).any(|k| k[j]);
-                            if any_kept {
-                                if cur.roll_keep[m][j] {
-                                    let cv = cur.kept_vals[kc][m];
-                                    let cs = cur.kept_secs[kc][m];
-                                    if jan_pick_better_mover(cv, cs, have, &mut bv, &mut bs) {
-                                        best_v = cv;
-                                        best_s = cs;
-                                        have = true;
-                                    }
-                                }
-                                kc += 1;
+                        } else if (cur.reply_keep_mask[off + j] & bit) != 0 {
+                            let u = rep.unique_idx as usize;
+                            let cv = cur.kept_vals[u][m];
+                            let cs = cur.kept_secs[u][m];
+                            if jan_pick_better_mover(cv, cs, have, &mut bv, &mut bs) {
+                                best_v = cv;
+                                best_s = cs;
+                                have = true;
                             }
                         }
                     }
@@ -1761,23 +1921,16 @@ impl Engine {
                     roll_best_sec[m][r] = best_s;
                 } else {
                     let mut best_v = f64::NEG_INFINITY;
-                    let mut kc = 0usize;
                     for (j, &rep) in replies.iter().enumerate() {
                         if rep.is_terminal() {
                             let tv = terminal_mover_value(self.mode, rep.terminal_gr as i32, gc);
                             if tv > best_v {
                                 best_v = tv;
                             }
-                        } else {
-                            let any_kept = cur.roll_keep.iter().take(n_miss).any(|k| k[j]);
-                            if any_kept {
-                                if cur.roll_keep[m][j] {
-                                    let cv = cur.kept_vals[kc][m];
-                                    if cv > best_v {
-                                        best_v = cv;
-                                    }
-                                }
-                                kc += 1;
+                        } else if (cur.reply_keep_mask[off + j] & bit) != 0 {
+                            let cv = cur.kept_vals[rep.unique_idx as usize][m];
+                            if cv > best_v {
+                                best_v = cv;
                             }
                         }
                     }
@@ -1800,7 +1953,16 @@ impl Engine {
             out_vals[orig] = sum_v;
             out_secs[orig] = sum_s;
             if dedup {
-                self.cache_put(board, plies, miss_tags[m], fhash, chash, sum_v, sum_s);
+                self.cache_put_opt(
+                    local_cache.as_deref_mut(),
+                    board,
+                    plies,
+                    miss_tags[m],
+                    fhash,
+                    chash,
+                    sum_v,
+                    sum_s,
+                );
             }
         }
         Ok((out_vals, out_secs))
@@ -2210,6 +2372,7 @@ impl Engine {
                                 &mut scratch.eval,
                                 &mut scratch.bearoff,
                                 &mut scratch.depths,
+                                None,
                             )?;
                             let mut res = FlatTaskResult::default();
                             for s_i in 0..sub_n {
@@ -2442,7 +2605,7 @@ impl Engine {
                     }
                 }
                 let mut feat = [0.0f32; NUM_FEATURES_196];
-                encode_state(board, &mut feat);
+                encode_board_196(board, &mut feat);
                 let mut ctxs = [CubeContext::new(CubePerspective::Centered, false); MAX_MONEY_CTXS];
                 for i in 0..n_ctx {
                     ctxs[i] = CubeContext::new(cubes[i].persp_for(board.turn), false);
@@ -2452,7 +2615,7 @@ impl Engine {
                     .forward_cubeful_contexts(&feat, &ctxs[..n_ctx], &mut raw[..n_ctx], eval);
                 for i in 0..n_ctx {
                     out[i] = if self.config.clamp_cubeful_leaves {
-                        clamp_cubeful_leaf(raw[i] as f64, &feat, cubes[i].gammons_count())
+                        clamp_cubeful_leaf_board(raw[i] as f64, board, cubes[i].gammons_count())
                     } else {
                         raw[i] as f64
                     };
@@ -2539,14 +2702,14 @@ impl Engine {
             EngineMode::Cubeful => {
                 let c = cube.expect("Cubeful requires cube");
                 let mut feat = [0.0f32; NUM_FEATURES_196];
-                encode_state(board, &mut feat);
+                encode_board_196(board, &mut feat);
                 let ctx = [CubeContext::new(c.persp_for(board.turn), is_cube_action)];
                 let mut out = [0.0f32; 1];
                 self.model
                     .forward_cubeful_contexts(&feat, &ctx, &mut out, &mut scratch.eval);
                 let v = out[0] as f64;
                 if self.config.clamp_cubeful_leaves {
-                    Ok(clamp_cubeful_leaf(v, &feat, c.gammons_count()))
+                    Ok(clamp_cubeful_leaf_board(v, board, c.gammons_count()))
                 } else {
                     Ok(v)
                 }
@@ -2586,31 +2749,47 @@ impl Engine {
             EngineMode::Cubeful => {
                 let c = cube.expect("Cubeful requires cube");
                 const STRIDE: usize = BASE_FEATURES_196 + 4;
-                let mut feats = vec![0.0f32; n * STRIDE];
+                let total = n * STRIDE;
+                scratch.batch_feats.clear();
+                scratch.batch_feats.reserve(total);
                 let ica = if is_cube_action { 1.0f32 } else { 0.0f32 };
-                for (i, b) in boards.iter().enumerate() {
-                    let row = &mut feats[i * STRIDE..(i + 1) * STRIDE];
-                    let base: &mut [f32; NUM_FEATURES_196] =
-                        (&mut row[..NUM_FEATURES_196]).try_into().unwrap();
-                    encode_state(b, base);
-                    let persp = c.persp_for(b.turn) as usize;
-                    row[BASE_FEATURES_196 + persp] = 1.0;
-                    row[BASE_FEATURES_196 + 3] = ica;
+                // SAFETY: `reserve(total)` guarantees capacity >= `n * STRIDE`, and every
+                // float in `0..total` is initialized before `set_len(total)`.
+                unsafe {
+                    let base_ptr = scratch.batch_feats.as_mut_ptr();
+                    for (i, b) in boards.iter().enumerate() {
+                        let row_ptr = base_ptr.add(i * STRIDE);
+                        encode_board_ptr(b, row_ptr);
+                        let mut cube_cols = [0.0f32; 4];
+                        cube_cols[c.persp_for(b.turn) as usize] = 1.0;
+                        cube_cols[3] = ica;
+                        std::ptr::write_unaligned(
+                            row_ptr.add(BASE_FEATURES_196) as *mut [f32; 4],
+                            cube_cols,
+                        );
+                    }
+                    scratch.batch_feats.set_len(total);
                 }
-                self.model
-                    .forward_batch(&feats, STRIDE, n, &mut out, &mut scratch.eval);
+                self.model.forward_batch(
+                    &scratch.batch_feats,
+                    STRIDE,
+                    n,
+                    &mut out,
+                    &mut scratch.eval,
+                );
                 if self.config.clamp_cubeful_leaves {
                     let gc = c.gammons_count();
                     for (i, slot) in out.iter_mut().enumerate() {
-                        let base = &feats[i * STRIDE..i * STRIDE + BASE_FEATURES_196];
-                        *slot = clamp_cubeful_leaf(*slot as f64, base, gc) as f32;
+                        *slot = clamp_cubeful_leaf_board(*slot as f64, &boards[i], gc) as f32;
                     }
                 }
                 Ok(out)
             }
             EngineMode::Prob | EngineMode::Equity => {
-                let mut nn_indices = Vec::with_capacity(n);
-                let mut feats = Vec::with_capacity(n * BASE_FEATURES_196);
+                scratch.batch_indices.clear();
+                scratch.batch_feats.clear();
+                scratch.batch_indices.reserve(n);
+                scratch.batch_feats.reserve(n * BASE_FEATURES_196);
                 for (i, b) in boards.iter().enumerate() {
                     if b.is_game_over() {
                         out[i] = leaf_post_cube_single(
@@ -2624,23 +2803,22 @@ impl Engine {
                             &mut scratch.bearoff,
                         ) as f32;
                     } else {
-                        nn_indices.push(i);
-                        let off = feats.len();
-                        feats.resize(off + BASE_FEATURES_196, 0.0);
-                        let row: &mut [f32; NUM_FEATURES_196] =
-                            (&mut feats[off..off + NUM_FEATURES_196])
-                                .try_into()
-                                .unwrap();
-                        encode_state(b, row);
+                        scratch.batch_indices.push(i);
+                        push_encoded_board_196(b, &mut scratch.batch_feats);
                     }
                 }
-                let m = nn_indices.len();
+                let m = scratch.batch_indices.len();
                 if m > 0 {
-                    let mut raw = vec![0.0f32; m];
-                    self.model
-                        .forward_batch(&feats, BASE_FEATURES_196, m, &mut raw, &mut scratch.eval);
-                    for (j, &idx) in nn_indices.iter().enumerate() {
-                        out[idx] = raw[j];
+                    scratch.batch_raw.resize(m, 0.0);
+                    self.model.forward_batch(
+                        &scratch.batch_feats,
+                        BASE_FEATURES_196,
+                        m,
+                        &mut scratch.batch_raw,
+                        &mut scratch.eval,
+                    );
+                    for (j, &idx) in scratch.batch_indices.iter().enumerate() {
+                        out[idx] = scratch.batch_raw[j];
                     }
                 }
                 Ok(out)
@@ -2651,8 +2829,10 @@ impl Engine {
                 } else {
                     None
                 };
-                let mut nn_indices = Vec::with_capacity(n);
-                let mut feats = Vec::with_capacity(n * BASE_FEATURES_196);
+                scratch.batch_indices.clear();
+                scratch.batch_feats.clear();
+                scratch.batch_indices.reserve(n);
+                scratch.batch_feats.reserve(n * BASE_FEATURES_196);
                 for (i, b) in boards.iter().enumerate() {
                     if b.is_game_over() {
                         out[i] = leaf_post_cube_single(
@@ -2668,44 +2848,38 @@ impl Engine {
                         continue;
                     }
                     if let Some(bo) = bo {
-                        if bo.exact_tier(b, false) == BearoffTier::TwoSided {
-                            if let Some(p0) = bo.ts_win_prob(b) {
-                                out[i] = (2.0 * p0 - 1.0) as f32;
-                                continue;
-                            }
-                        } else if let Some(p) = bo.exact_probs5(b) {
-                            out[i] = bgc_jan_cubeless_equity(&p) as f32;
+                        if let Some((p, is_ts)) = bo.exact_prob5_with_ts(b) {
+                            out[i] = if is_ts {
+                                (2.0 * p[0] - 1.0) as f32
+                            } else {
+                                bgc_jan_cubeless_equity(&p) as f32
+                            };
                             continue;
                         }
                     }
-                    nn_indices.push(i);
-                    let off = feats.len();
-                    feats.resize(off + BASE_FEATURES_196, 0.0);
-                    let row: &mut [f32; NUM_FEATURES_196] =
-                        (&mut feats[off..off + NUM_FEATURES_196])
-                            .try_into()
-                            .unwrap();
-                    encode_state(b, row);
+                    scratch.batch_indices.push(i);
+                    push_encoded_board_196(b, &mut scratch.batch_feats);
                 }
-                let m = nn_indices.len();
+                let m = scratch.batch_indices.len();
                 if m > 0 {
-                    let mut raw = vec![0.0f32; m * 5];
-                    self.model
-                        .forward_batch(&feats, BASE_FEATURES_196, m, &mut raw, &mut scratch.eval);
-                    for (j, &idx) in nn_indices.iter().enumerate() {
+                    scratch.batch_raw.resize(m * 5, 0.0);
+                    self.model.forward_batch(
+                        &scratch.batch_feats,
+                        BASE_FEATURES_196,
+                        m,
+                        &mut scratch.batch_raw,
+                        &mut scratch.eval,
+                    );
+                    for (j, &idx) in scratch.batch_indices.iter().enumerate() {
                         let r5 = [
-                            raw[j * 5],
-                            raw[j * 5 + 1],
-                            raw[j * 5 + 2],
-                            raw[j * 5 + 3],
-                            raw[j * 5 + 4],
+                            scratch.batch_raw[j * 5],
+                            scratch.batch_raw[j * 5 + 1],
+                            scratch.batch_raw[j * 5 + 2],
+                            scratch.batch_raw[j * 5 + 3],
+                            scratch.batch_raw[j * 5 + 4],
                         ];
-                        let sanity = if self.config.board_sanity {
-                            Some(&feats[j * BASE_FEATURES_196..(j + 1) * BASE_FEATURES_196])
-                        } else {
-                            None
-                        };
-                        out[idx] = prob5_postprocess(r5, sanity).1;
+                        let sanity = self.config.board_sanity.then_some(&boards[idx]);
+                        out[idx] = prob5_postprocess_board(r5, sanity).1;
                     }
                 }
                 Ok(out)
@@ -2713,8 +2887,10 @@ impl Engine {
             EngineMode::Prob5Jan => {
                 let c = cube.expect("Prob5Jan requires cube");
                 let bo = self.bearoff_ref();
-                let mut nn_indices = Vec::with_capacity(n);
-                let mut feats = Vec::with_capacity(n * BASE_FEATURES_196);
+                scratch.batch_indices.clear();
+                scratch.batch_feats.clear();
+                scratch.batch_indices.reserve(n);
+                scratch.batch_feats.reserve(n * BASE_FEATURES_196);
                 for (i, b) in boards.iter().enumerate() {
                     if b.is_game_over() {
                         out[i] = leaf_post_cube_single(
@@ -2731,56 +2907,48 @@ impl Engine {
                     }
                     if let Some(bo) = bo {
                         let persp = c.persp_for(b.turn);
-                        let tier = bo.exact_tier(b, self.config.bearoff_hazard);
-                        if tier != BearoffTier::None {
-                            if let Some(v) = bo.race_equity(
-                                b,
-                                persp,
-                                false,
-                                self.config.bearoff_hazard,
-                                &mut scratch.bearoff,
-                            ) {
-                                out[i] = v as f32;
-                                continue;
-                            }
-                        } else if let Some(p) = bo.exact_probs5(b) {
-                            out[i] = bgc_jan_equity(
-                                &p,
-                                persp_to_c(persp),
-                                self.config.janowski_x,
-                                c.jacoby,
-                            ) as f32;
+                        if let Some(ev) = bo.jan_leaf_eval(
+                            b,
+                            Some(persp),
+                            false,
+                            self.config.bearoff_hazard,
+                            &mut scratch.bearoff,
+                        ) {
+                            out[i] = match ev {
+                                BearoffJanEval::Exact { eqs, .. } => eqs[persp as usize] as f32,
+                                BearoffJanEval::Probs5(p) => bgc_jan_equity(
+                                    &p,
+                                    persp_to_c(persp),
+                                    self.config.janowski_x,
+                                    c.jacoby,
+                                ) as f32,
+                            };
                             continue;
                         }
                     }
-                    nn_indices.push(i);
-                    let off = feats.len();
-                    feats.resize(off + BASE_FEATURES_196, 0.0);
-                    let row: &mut [f32; NUM_FEATURES_196] =
-                        (&mut feats[off..off + NUM_FEATURES_196])
-                            .try_into()
-                            .unwrap();
-                    encode_state(b, row);
+                    scratch.batch_indices.push(i);
+                    push_encoded_board_196(b, &mut scratch.batch_feats);
                 }
-                let m = nn_indices.len();
+                let m = scratch.batch_indices.len();
                 if m > 0 {
-                    let mut raw = vec![0.0f32; m * 5];
-                    self.model
-                        .forward_batch(&feats, BASE_FEATURES_196, m, &mut raw, &mut scratch.eval);
-                    for (j, &idx) in nn_indices.iter().enumerate() {
+                    scratch.batch_raw.resize(m * 5, 0.0);
+                    self.model.forward_batch(
+                        &scratch.batch_feats,
+                        BASE_FEATURES_196,
+                        m,
+                        &mut scratch.batch_raw,
+                        &mut scratch.eval,
+                    );
+                    for (j, &idx) in scratch.batch_indices.iter().enumerate() {
                         let r5 = [
-                            raw[j * 5],
-                            raw[j * 5 + 1],
-                            raw[j * 5 + 2],
-                            raw[j * 5 + 3],
-                            raw[j * 5 + 4],
+                            scratch.batch_raw[j * 5],
+                            scratch.batch_raw[j * 5 + 1],
+                            scratch.batch_raw[j * 5 + 2],
+                            scratch.batch_raw[j * 5 + 3],
+                            scratch.batch_raw[j * 5 + 4],
                         ];
-                        let sanity = if self.config.board_sanity {
-                            Some(&feats[j * BASE_FEATURES_196..(j + 1) * BASE_FEATURES_196])
-                        } else {
-                            None
-                        };
-                        let (clamped, _) = prob5_postprocess(r5, sanity);
+                        let sanity = self.config.board_sanity.then_some(&boards[idx]);
+                        let (clamped, _) = prob5_postprocess_board(r5, sanity);
                         let p = [
                             clamped[0] as f64,
                             clamped[1] as f64,
@@ -2823,37 +2991,62 @@ impl Engine {
     }
 
     #[inline]
-    fn cache_get_prob5_vec(
+    fn cache_get_prob5_vec_opt(
         &self,
+        local_cache: Option<&LocalTranspositionCache>,
         board: &BoardState,
         depth: u8,
         fhash: u64,
         chash: u64,
     ) -> Option<[f64; 5]> {
-        if !self.cache.is_enabled() || depth == 0 {
+        if depth == 0 {
             return None;
         }
-        let key = CacheKey::new(board, false, depth, PROB5_VEC_CTX_TAG, fhash, chash);
-        match self.cache.get(&key)? {
+        let val = if let Some(lc) = local_cache {
+            if !lc.is_enabled() {
+                return None;
+            }
+            let key = CacheKey::new(board, false, depth, PROB5_VEC_CTX_TAG, fhash, chash);
+            lc.get(&key)?
+        } else {
+            if !self.cache.is_enabled() {
+                return None;
+            }
+            let key = CacheKey::new(board, false, depth, PROB5_VEC_CTX_TAG, fhash, chash);
+            self.cache.get(&key)?
+        };
+        match val {
             CacheValue::Prob5(p) => Some(p),
             _ => None,
         }
     }
 
     #[inline]
-    fn cache_put_prob5_vec(
+    fn cache_put_prob5_vec_opt(
         &self,
+        local_cache: Option<&mut LocalTranspositionCache>,
         board: &BoardState,
         depth: u8,
         fhash: u64,
         chash: u64,
         probs: [f64; 5],
     ) {
-        if !self.cache.is_enabled() || depth == 0 {
+        if depth == 0 {
             return;
         }
-        let key = CacheKey::new(board, false, depth, PROB5_VEC_CTX_TAG, fhash, chash);
-        self.cache.put(&key, CacheValue::Prob5(probs));
+        if let Some(lc) = local_cache {
+            if !lc.is_enabled() {
+                return;
+            }
+            let key = CacheKey::new(board, false, depth, PROB5_VEC_CTX_TAG, fhash, chash);
+            lc.put(&key, CacheValue::Prob5(probs));
+        } else {
+            if !self.cache.is_enabled() {
+                return;
+            }
+            let key = CacheKey::new(board, false, depth, PROB5_VEC_CTX_TAG, fhash, chash);
+            self.cache.put(&key, CacheValue::Prob5(probs));
+        }
     }
 
     fn eval_prob5_vec_1ply_inner(
@@ -2862,6 +3055,7 @@ impl Engine {
         chash: u64,
         eval: &mut EvalScratch,
         depth_scratch: &mut DepthScratch,
+        local_cache: Option<&mut LocalTranspositionCache>,
     ) -> [f64; 5] {
         if board.is_game_over() {
             return terminal_prob5_on_roll(board);
@@ -2873,7 +3067,9 @@ impl Engine {
                 }
             }
         }
-        if let Some(cached) = self.cache_get_prob5_vec(board, 1, 0, chash) {
+        if let Some(cached) =
+            self.cache_get_prob5_vec_opt(local_cache.as_deref(), board, 1, 0, chash)
+        {
             return cached;
         }
 
@@ -2914,7 +3110,7 @@ impl Engine {
         }
 
         let res = clamp_prob5_f64(acc);
-        self.cache_put_prob5_vec(board, 1, 0, chash, res);
+        self.cache_put_prob5_vec_opt(local_cache, board, 1, 0, chash, res);
         res
     }
 
@@ -2934,7 +3130,13 @@ impl Engine {
         }
         let chash = self.effective_config_hash(true);
         ensure_depths(&mut scratch.depths, 1);
-        Ok(self.eval_prob5_vec_1ply_inner(board, chash, &mut scratch.eval, &mut scratch.depths[0]))
+        Ok(self.eval_prob5_vec_1ply_inner(
+            board,
+            chash,
+            &mut scratch.eval,
+            &mut scratch.depths[0],
+            scratch.local_cache.as_mut(),
+        ))
     }
 
     /// 2-ply expected `[P(win), P(wg), P(wbg), P(lg), P(lbg)]` probability vector for a
@@ -2966,7 +3168,9 @@ impl Engine {
         let chash = self.effective_config_hash(true);
         let filter = self.config.level1_filter;
         let fhash = filter_hash(2, &[filter]);
-        if let Some(cached) = self.cache_get_prob5_vec(board, 2, fhash, chash) {
+        if let Some(cached) =
+            self.cache_get_prob5_vec_opt(scratch.local_cache.as_ref(), board, 2, fhash, chash)
+        {
             return Ok(cached);
         }
 
@@ -2991,21 +3195,22 @@ impl Engine {
         );
 
         let n_unique = d1.expand.unique_boards.len();
-        let mut unique_slot = vec![u32::MAX; n_unique];
-        let mut kept_unique: Vec<u32> = Vec::with_capacity(64);
-        let mut roll_kept_replies: [Vec<ReplyRef>; 21] = std::array::from_fn(|_| Vec::new());
+        d1.prob5_unique_slot.clear();
+        d1.prob5_unique_slot.resize(n_unique, u32::MAX);
+        d1.prob5_kept_unique.clear();
 
-        for (r, roll_out) in roll_kept_replies.iter_mut().enumerate() {
+        for r in 0..21 {
+            d1.prob5_roll_kept[r].clear();
             if d1.expand.roll_is_pass[r] {
                 let pass_u = d1
                     .expand
                     .forced_pass_unique_idx
                     .expect("forced pass roll must record unique_idx");
-                if unique_slot[pass_u as usize] == u32::MAX {
-                    unique_slot[pass_u as usize] = kept_unique.len() as u32;
-                    kept_unique.push(pass_u);
+                if d1.prob5_unique_slot[pass_u as usize] == u32::MAX {
+                    d1.prob5_unique_slot[pass_u as usize] = d1.prob5_kept_unique.len() as u32;
+                    d1.prob5_kept_unique.push(pass_u);
                 }
-                roll_out.push(ReplyRef::non_terminal(pass_u));
+                d1.prob5_roll_kept[r].push(ReplyRef::non_terminal(pass_u));
                 continue;
             }
 
@@ -3038,24 +3243,26 @@ impl Engine {
                 }
                 if !rep.is_terminal() {
                     let u = rep.unique_idx;
-                    if unique_slot[u as usize] == u32::MAX {
-                        unique_slot[u as usize] = kept_unique.len() as u32;
-                        kept_unique.push(u);
+                    if d1.prob5_unique_slot[u as usize] == u32::MAX {
+                        d1.prob5_unique_slot[u as usize] = d1.prob5_kept_unique.len() as u32;
+                        d1.prob5_kept_unique.push(u);
                     }
                 }
-                roll_out.push(rep);
+                d1.prob5_roll_kept[r].push(rep);
             }
         }
 
         // Evaluate all unique kept children at 1-ply (parallel on `self.pool` when available).
-        let n_tasks = kept_unique.len();
-        let mut child_mover_probs = vec![[0.0f64; 5]; n_tasks];
+        let n_tasks = d1.prob5_kept_unique.len();
+        d1.prob5_child_mover.clear();
+        d1.prob5_child_mover.resize(n_tasks, [0.0f64; 5]);
         if n_tasks > 0 {
             if self.use_parallel_pool() && n_tasks > 1 {
                 let n_workers = self.threads().min(n_tasks).max(1);
                 let mut guard = ScratchGuard::checkout(&self.scratch_pool, &self.model, n_workers);
                 let next_idx = AtomicUsize::new(0);
                 let unique_boards = &d1.expand.unique_boards;
+                let kept_unique = &d1.prob5_kept_unique;
                 let worker_results: Vec<Vec<(usize, [f64; 5])>> = self.pool_ref().install(|| {
                     guard
                         .scratches
@@ -3074,6 +3281,7 @@ impl Engine {
                                     chash,
                                     &mut ws.eval,
                                     &mut ws.depths[0],
+                                    None,
                                 );
                                 local.push((idx, flip_prob5_f64(opp_p)));
                             }
@@ -3083,18 +3291,19 @@ impl Engine {
                 });
                 for local in worker_results {
                     for (idx, p) in local {
-                        child_mover_probs[idx] = p;
+                        d1.prob5_child_mover[idx] = p;
                     }
                 }
             } else {
-                for (idx, &u) in kept_unique.iter().enumerate() {
+                for (idx, &u) in d1.prob5_kept_unique.iter().enumerate() {
                     let opp_p = self.eval_prob5_vec_1ply_inner(
                         &d1.expand.unique_boards[u as usize],
                         chash,
                         &mut scratch.eval,
                         d0,
+                        scratch.local_cache.as_mut(),
                     );
-                    child_mover_probs[idx] = flip_prob5_f64(opp_p);
+                    d1.prob5_child_mover[idx] = flip_prob5_f64(opp_p);
                 }
             }
         }
@@ -3104,12 +3313,12 @@ impl Engine {
         for (r, &w) in DICE_WEIGHTS.iter().enumerate() {
             let mut best_eq = f64::NEG_INFINITY;
             let mut best_p = [0.0f64; 5];
-            for &rep in &roll_kept_replies[r] {
+            for &rep in &d1.prob5_roll_kept[r] {
                 let p_mover = if rep.is_terminal() {
                     terminal_prob5_for_mover(rep.terminal_gr as i32)
                 } else {
-                    let slot = unique_slot[rep.unique_idx as usize] as usize;
-                    child_mover_probs[slot]
+                    let slot = d1.prob5_unique_slot[rep.unique_idx as usize] as usize;
+                    d1.prob5_child_mover[slot]
                 };
                 let eq = bgc_jan_cubeless_equity(&p_mover);
                 if eq > best_eq {
@@ -3123,7 +3332,7 @@ impl Engine {
         }
 
         let res = clamp_prob5_f64(acc);
-        self.cache_put_prob5_vec(board, 2, fhash, chash, res);
+        self.cache_put_prob5_vec_opt(scratch.local_cache.as_mut(), board, 2, fhash, chash, res);
         Ok(res)
     }
 
@@ -3905,6 +4114,7 @@ impl Engine {
                             &mut scratch.eval,
                             &mut scratch.bearoff,
                             &mut scratch.depths,
+                            None,
                         )?;
                         local.push((idx, (vals[0], secs[0])));
                     }

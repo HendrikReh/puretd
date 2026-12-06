@@ -735,6 +735,9 @@ pub struct SearchConfig {
     pub threads: usize,
     /// Transposition cache budget in MiB (`0` disables caching; default `DEFAULT_CACHE_MB = 32`).
     pub cache_mb: usize,
+    /// Enable per-probe/store atomic telemetry counters on the shared transposition cache
+    /// (default `true`; set `false` for zero counter-RMW overhead in bulk batch labeling).
+    pub cache_stats: bool,
 }
 
 impl Default for SearchConfig {
@@ -757,6 +760,7 @@ impl Default for SearchConfig {
             clamp_cubeful_leaves: false,
             threads: default_pcore_threads(),
             cache_mb: DEFAULT_CACHE_MB,
+            cache_stats: true,
         }
     }
 }

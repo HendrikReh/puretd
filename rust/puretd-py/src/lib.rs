@@ -19,8 +19,9 @@ use puretd_search::{
 };
 use puretd_sys::{BoardState, Play};
 use pyo3::exceptions::{PyKeyboardInterrupt, PyRuntimeError, PyValueError};
+use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyTuple};
+use pyo3::types::{PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 
 // ── Shared mmap BearoffStore cache ──────────────────────────────────────────
 
@@ -105,8 +106,11 @@ fn parse_analysis_preset(name: &str) -> PyResult<AnalysisPreset> {
         "analysis-2ply" | "analysis_2ply" | "2ply" => Ok(AnalysisPreset::Analysis2Ply),
         "play-2ply" | "play_2ply" => Ok(AnalysisPreset::Play2Ply),
         "exact" => Ok(AnalysisPreset::Exact),
+        "analysis-3ply-cube" | "analysis_3ply_cube" | "3ply-cube" | "3ply_cube" | "3ply" => {
+            Ok(AnalysisPreset::Analysis3PlyCube)
+        }
         other => Err(PyValueError::new_err(format!(
-            "unknown analysis preset '{other}' (expected analysis-1ply, analysis-2ply, play-2ply, exact)"
+            "unknown analysis preset '{other}' (expected analysis-1ply, analysis-2ply, play-2ply, exact, analysis-3ply-cube)"
         ))),
     }
 }
@@ -126,7 +130,8 @@ fn parse_move_filter(obj: &Bound<'_, PyAny>) -> PyResult<MoveFilter> {
     if obj.is_none() {
         return Ok(MoveFilter::ALL);
     }
-    if let Ok(s) = obj.extract::<String>() {
+    if obj.is_instance_of::<PyString>() {
+        let s: String = obj.extract()?;
         return match s.to_ascii_lowercase().as_str() {
             "all" | "exact" => Ok(MoveFilter::ALL),
             "analysis-1ply" => Ok(MoveFilter::analysis_1ply()),
@@ -134,25 +139,30 @@ fn parse_move_filter(obj: &Bound<'_, PyAny>) -> PyResult<MoveFilter> {
             "analysis-2ply-l1" => Ok(MoveFilter::analysis_2ply_l1()),
             "play-2ply-root" => Ok(MoveFilter::play_2ply_root()),
             "play-2ply-l1" => Ok(MoveFilter::play_2ply_l1()),
+            "analysis-3ply-cube-l1" => Ok(MoveFilter::analysis_3ply_cube_l1()),
+            "analysis-3ply-cube-l2" => Ok(MoveFilter::analysis_3ply_cube_l2()),
             other => Err(PyValueError::new_err(format!(
                 "unknown move filter name '{other}'"
             ))),
         };
     }
-    if let Ok(thresh) = obj.extract::<f32>() {
+    if obj.is_instance_of::<PyFloat>() || obj.is_instance_of::<PyInt>() {
+        let thresh: f32 = obj.extract()?;
         return MoveFilter::from_root_thresh(thresh).map_err(search_err_to_py);
     }
-    if let Ok((min_keep, max_keep, thresh)) = obj.extract::<(u8, u8, f32)>() {
-        if thresh.is_nan() || thresh < 0.0 {
-            return Err(PyValueError::new_err(format!(
-                "MoveFilter thresh must be >= 0.0, got {thresh}"
-            )));
+    if obj.is_instance_of::<PyTuple>() {
+        if let Ok((min_keep, max_keep, thresh)) = obj.extract::<(u8, u8, f32)>() {
+            if thresh.is_nan() || thresh < 0.0 {
+                return Err(PyValueError::new_err(format!(
+                    "MoveFilter thresh must be >= 0.0, got {thresh}"
+                )));
+            }
+            return Ok(MoveFilter {
+                min_keep,
+                max_keep,
+                thresh,
+            });
         }
-        return Ok(MoveFilter {
-            min_keep,
-            max_keep,
-            thresh,
-        });
     }
     if let Ok(dict) = obj.downcast::<PyDict>() {
         let min_keep: u8 = dict
@@ -189,18 +199,22 @@ fn parse_move_filter(obj: &Bound<'_, PyAny>) -> PyResult<MoveFilter> {
 // ── Python <-> Rust board / cube / match conversions ────────────────────────
 
 fn extract_board(obj: &Bound<'_, PyAny>) -> PyResult<BoardState> {
-    if let Ok((points, bar, off, turn)) = obj.extract::<([i32; 24], [i32; 2], [i32; 2], i32)>() {
-        return validate_board(BoardState {
-            points,
-            bar,
-            off,
-            turn,
-        });
+    if obj.is_instance_of::<PyTuple>() {
+        if let Ok((points, bar, off, turn)) = obj.extract::<([i32; 24], [i32; 2], [i32; 2], i32)>()
+        {
+            return validate_board(BoardState {
+                points,
+                bar,
+                off,
+                turn,
+            });
+        }
     }
-    let points: [i32; 24] = obj.getattr("points")?.extract()?;
-    let bar: [i32; 2] = obj.getattr("bar")?.extract()?;
-    let off: [i32; 2] = obj.getattr("off")?.extract()?;
-    let turn: i32 = obj.getattr("turn")?.extract()?;
+    let py = obj.py();
+    let points: [i32; 24] = obj.getattr(intern!(py, "points"))?.extract()?;
+    let bar: [i32; 2] = obj.getattr(intern!(py, "bar"))?.extract()?;
+    let off: [i32; 2] = obj.getattr(intern!(py, "off"))?.extract()?;
+    let turn: i32 = obj.getattr(intern!(py, "turn"))?.extract()?;
     validate_board(BoardState {
         points,
         bar,
@@ -226,15 +240,23 @@ fn extract_cube(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<CubeState>> {
     if obj.is_none() {
         return Ok(None);
     }
-    let (owner_i, value_i, jacoby): (i32, i32, bool) =
+    let (owner_i, value_i, jacoby): (i32, i32, bool) = if obj.is_instance_of::<PyTuple>() {
         if let Ok(tup) = obj.extract::<(i32, i32, bool)>() {
             tup
         } else {
-            let owner: i32 = obj.getattr("cube_owner")?.extract()?;
-            let value: i32 = obj.getattr("cube_value")?.extract()?;
-            let jacoby: bool = obj.getattr("jacoby")?.extract()?;
+            let py = obj.py();
+            let owner: i32 = obj.getattr(intern!(py, "cube_owner"))?.extract()?;
+            let value: i32 = obj.getattr(intern!(py, "cube_value"))?.extract()?;
+            let jacoby: bool = obj.getattr(intern!(py, "jacoby"))?.extract()?;
             (owner, value, jacoby)
-        };
+        }
+    } else {
+        let py = obj.py();
+        let owner: i32 = obj.getattr(intern!(py, "cube_owner"))?.extract()?;
+        let value: i32 = obj.getattr(intern!(py, "cube_value"))?.extract()?;
+        let jacoby: bool = obj.getattr(intern!(py, "jacoby"))?.extract()?;
+        (owner, value, jacoby)
+    };
     if value_i <= 0 {
         return Err(PyValueError::new_err(format!(
             "invalid cube_value {value_i}"
@@ -247,7 +269,8 @@ fn extract_cube(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<CubeState>> {
 }
 
 fn parse_match_cube_owner(obj: &Bound<'_, PyAny>) -> PyResult<MatchCubeOwner> {
-    if let Ok(i) = obj.extract::<i32>() {
+    if obj.is_instance_of::<PyInt>() {
+        let i: i32 = obj.extract()?;
         return match i {
             0 => Ok(MatchCubeOwner::Centered),
             1 => Ok(MatchCubeOwner::Mine),
@@ -257,7 +280,8 @@ fn parse_match_cube_owner(obj: &Bound<'_, PyAny>) -> PyResult<MatchCubeOwner> {
             ))),
         };
     }
-    if let Ok(s) = obj.extract::<String>() {
+    if obj.is_instance_of::<PyString>() {
+        let s: String = obj.extract()?;
         return match s.to_ascii_lowercase().as_str() {
             "centered" | "center" => Ok(MatchCubeOwner::Centered),
             "mine" | "me" | "on_roll" => Ok(MatchCubeOwner::Mine),
@@ -410,11 +434,7 @@ fn board_to_py<'py>(py: Python<'py>, b: &BoardState) -> PyResult<Bound<'py, PyTu
 
 fn play_moves_to_py<'py>(py: Python<'py>, play: &Play) -> PyResult<Bound<'py, PyTuple>> {
     let n = (play.num_moves.max(0) as usize).min(play.moves.len());
-    let mut items = Vec::with_capacity(n);
-    for m in &play.moves[..n] {
-        items.push((m.src, m.dst));
-    }
-    PyTuple::new(py, items)
+    PyTuple::new(py, play.moves[..n].iter().map(|m| (m.src, m.dst)))
 }
 
 fn scored_move_to_py<'py>(py: Python<'py>, m: &ScoredMove) -> PyResult<Bound<'py, PyDict>> {
@@ -462,7 +482,10 @@ fn match_scored_move_to_py<'py>(
     d.set_item("state", board_to_py(py, &m.state)?)?;
     d.set_item("mwc", m.mwc)?;
     d.set_item("equity", m.equity)?;
-    d.set_item("probs5", m.probs5.map(|p| p.to_vec()))?;
+    match m.probs5 {
+        Some(p) => d.set_item("probs5", PyList::new(py, p)?)?,
+        None => d.set_item("probs5", py.None())?,
+    }
     d.set_item("depth", m.depth)?;
     Ok(d)
 }
@@ -512,7 +535,7 @@ fn rollout_stats_to_py<'py>(
     d.set_item("vr_factor", st.vr_factor)?;
     d.set_item("diff_vs_best", st.diff_vs_best)?;
     d.set_item("diff_std_err", st.diff_std_err)?;
-    d.set_item("probs5_mean", st.probs5_mean.to_vec())?;
+    d.set_item("probs5_mean", PyList::new(py, st.probs5_mean)?)?;
     d.set_item("mean_plies", st.mean_plies)?;
     Ok(d)
 }
@@ -759,6 +782,7 @@ impl RustEngine {
             let p = parse_analysis_preset(p_name)?;
             cfg.root_filter = p.root_filter();
             cfg.level1_filter = p.level1_filter();
+            cfg.level2_filter = p.level2_filter();
         }
         if let Some(rf) = root_filter {
             cfg.root_filter = parse_move_filter(rf)?;
@@ -954,14 +978,18 @@ impl RustEngine {
     }
 
     /// 0-ply `prob5` 5-vector and cubeless equity from `board.turn`'s view.
-    fn value_prob5(&self, py: Python<'_>, board: &Bound<'_, PyAny>) -> PyResult<(Vec<f32>, f32)> {
+    fn value_prob5<'py>(
+        &self,
+        py: Python<'py>,
+        board: &Bound<'_, PyAny>,
+    ) -> PyResult<(Bound<'py, PyList>, f32)> {
         let b = extract_board(board)?;
         let eng = self.engine_arc()?;
         let mut sc = self.take_scratch(&eng);
         let res = py.allow_threads(|| eng.value_prob5(&b, &mut sc));
         self.return_scratch(sc);
         let (probs, eq) = res.map_err(search_err_to_py)?;
-        Ok((probs.to_vec(), eq))
+        Ok((PyList::new(py, probs)?, eq))
     }
 
     /// 1-ply position evaluation from `board.turn`'s view.
@@ -984,19 +1012,20 @@ impl RustEngine {
     /// 21 mover-view money reference values (`(1,1)..(6,6)` in `DICE_PAIRS` order)
     /// computed from one expansion (for luck-adjusted `variance.py` runs).
     #[pyo3(signature = (board, cube = None))]
-    fn dice_values(
+    fn dice_values<'py>(
         &self,
-        py: Python<'_>,
+        py: Python<'py>,
         board: &Bound<'_, PyAny>,
         cube: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Vec<f64>> {
+    ) -> PyResult<Bound<'py, PyList>> {
         let b = extract_board(board)?;
         let c = extract_cube(cube)?;
         let eng = self.engine_arc()?;
         let mut sc = self.take_scratch(&eng);
         let res = py.allow_threads(|| eng.dice_values(&b, c, &mut sc));
         self.return_scratch(sc);
-        res.map(|v| v.to_vec()).map_err(search_err_to_py)
+        let vals = res.map_err(search_err_to_py)?;
+        PyList::new(py, vals)
     }
 
     /// Best legal checker play for `(d1, d2)` at `plies` (`0..=2`), or `None` on a forced pass.
@@ -1724,35 +1753,27 @@ fn play_batch_vr<'py>(
         .map_err(search_err_to_py)?;
     py.check_signals()?;
 
-    let n = pairs.len();
-    let mut raw = Vec::with_capacity(n);
-    let mut luck = Vec::with_capacity(n);
-    let mut turns = Vec::with_capacity(n);
-    let mut corrected = Vec::with_capacity(n);
-    let mut cube_value = Vec::with_capacity(n);
-    let mut ended_by_drop = Vec::with_capacity(n);
-    let mut seconds = Vec::with_capacity(n);
-    let mut cpu_seconds = Vec::with_capacity(n);
-    for p in pairs {
-        raw.push(p.raw);
-        luck.push(p.luck);
-        turns.push(p.turns);
-        corrected.push(p.corrected);
-        cube_value.push(p.cube_value);
-        ended_by_drop.push(p.ended_by_drop);
-        seconds.push(p.seconds);
-        cpu_seconds.push(p.cpu_seconds);
-    }
-
     let d = PyDict::new(py);
-    d.set_item("raw", raw)?;
-    d.set_item("luck", luck)?;
-    d.set_item("turns", turns)?;
-    d.set_item("corrected", corrected)?;
-    d.set_item("cube_value", cube_value)?;
-    d.set_item("ended_by_drop", ended_by_drop)?;
-    d.set_item("seconds", seconds)?;
-    d.set_item("cpu_seconds", cpu_seconds)?;
+    d.set_item("raw", PyList::new(py, pairs.iter().map(|p| p.raw))?)?;
+    d.set_item("luck", PyList::new(py, pairs.iter().map(|p| p.luck))?)?;
+    d.set_item("turns", PyList::new(py, pairs.iter().map(|p| p.turns))?)?;
+    d.set_item(
+        "corrected",
+        PyList::new(py, pairs.iter().map(|p| p.corrected))?,
+    )?;
+    d.set_item(
+        "cube_value",
+        PyList::new(py, pairs.iter().map(|p| p.cube_value))?,
+    )?;
+    d.set_item(
+        "ended_by_drop",
+        PyList::new(py, pairs.iter().map(|p| p.ended_by_drop))?,
+    )?;
+    d.set_item("seconds", PyList::new(py, pairs.iter().map(|p| p.seconds))?)?;
+    d.set_item(
+        "cpu_seconds",
+        PyList::new(py, pairs.iter().map(|p| p.cpu_seconds))?,
+    )?;
     Ok(d)
 }
 
