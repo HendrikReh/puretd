@@ -19,6 +19,7 @@ Key design details:
     round over Apple Silicon unified memory (<0.3 ms for 4L/5L nets).
 """
 
+import math
 import os
 from typing import List, Optional, Tuple
 
@@ -119,6 +120,105 @@ def _torch_prob5_layers(net):
     return [m for m in net.trunk if isinstance(m, torch.nn.Linear)] + [net.head]
 
 
+def _export_mlx_optimizer_state(mx, mopt, opt, n_layers: int) -> dict:
+    """Export MLX Adam/SGD state into the portable `.resume.pt` format."""
+    is_adam = isinstance(opt, mopt.Adam)
+    is_sgd = isinstance(opt, mopt.SGD)
+    opt_type = "adam" if is_adam else ("sgd" if is_sgd else type(opt).__name__.lower())
+
+    step_arr = opt.state.get("step")
+    if step_arr is not None:
+        mx.eval(step_arr)
+        step_int = int(step_arr.item())
+    else:
+        step_int = 0
+
+    layers_state = opt.state.get("layers", [])
+    arrs_to_eval = []
+    for i in range(min(n_layers, len(layers_state))):
+        ls = layers_state[i]
+        for pname in ("weight", "bias"):
+            ps = ls.get(pname, {})
+            for k in ("m", "v"):
+                if k in ps:
+                    arrs_to_eval.append(ps[k])
+    if arrs_to_eval:
+        mx.eval(*arrs_to_eval)
+
+    params_out = []
+    for i in range(n_layers):
+        ls = layers_state[i] if i < len(layers_state) else {}
+        for pname in ("weight", "bias"):
+            ps = ls.get(pname, {})
+            if is_adam:
+                m_arr = ps.get("m")
+                v_arr = ps.get("v")
+                params_out.append({
+                    "step": step_int,
+                    "m": torch.from_numpy(np.array(m_arr, dtype=np.float32, copy=True)) if m_arr is not None else None,
+                    "v": torch.from_numpy(np.array(v_arr, dtype=np.float32, copy=True)) if v_arr is not None else None,
+                })
+            elif is_sgd:
+                v_arr = ps.get("v")
+                params_out.append({
+                    "v": torch.from_numpy(np.array(v_arr, dtype=np.float32, copy=True)) if v_arr is not None else None,
+                })
+            else:
+                params_out.append({})
+    return {
+        "type": opt_type,
+        "step": step_int,
+        "params": params_out,
+    }
+
+
+def _load_mlx_optimizer_state(mx, mopt, opt, model_layers, state_refs, opt_state: Optional[dict]) -> bool:
+    """Restore portable `.resume.pt` Adam/SGD state into an MLX optimizer."""
+    if not opt_state:
+        return False
+    saved_type = opt_state.get("type")
+    saved_params = opt_state.get("params") or []
+    is_adam = isinstance(opt, mopt.Adam)
+    is_sgd = isinstance(opt, mopt.SGD)
+    if is_adam and saved_type != "adam":
+        return False
+    if is_sgd and saved_type != "sgd":
+        return False
+    if len(saved_params) != 2 * len(model_layers):
+        return False
+
+    step_int = int(opt_state.get("step", 0))
+    if "step" in opt.state:
+        opt.state["step"] = mx.array(step_int, dtype=opt.state["step"].dtype)
+    else:
+        opt.state["step"] = mx.array(step_int, dtype=mx.uint64)
+
+    layers_state = opt.state.get("layers", [])
+    for i, layer in enumerate(model_layers):
+        if i >= len(layers_state):
+            break
+        ls = layers_state[i]
+        for j, pname in enumerate(("weight", "bias")):
+            entry = saved_params[2 * i + j]
+            ps = ls.get(pname)
+            if ps is None:
+                continue
+            target_param = getattr(layer, pname)
+            if is_adam:
+                m = entry.get("m")
+                v = entry.get("v")
+                if m is not None and tuple(m.shape) == tuple(target_param.shape):
+                    ps["m"] = mx.array(m.detach().cpu().numpy().astype(np.float32, copy=False))
+                if v is not None and tuple(v.shape) == tuple(target_param.shape):
+                    ps["v"] = mx.array(v.detach().cpu().numpy().astype(np.float32, copy=False))
+            elif is_sgd:
+                v = entry.get("v")
+                if v is not None and tuple(v.shape) == tuple(target_param.shape):
+                    ps["v"] = mx.array(v.detach().cpu().numpy().astype(np.float32, copy=False))
+    mx.eval(state_refs)
+    return True
+
+
 class MlxTDTrainer:
     """Compiled MLX GPU master trainer for `TDNetwork` (`trainer.py`)."""
 
@@ -136,7 +236,9 @@ class MlxTDTrainer:
         self.mnn = mnn
         self.mopt = mopt
         self.eval_every = _eval_every()
-        self.grad_clip = grad_clip
+        self.grad_clip = (
+            float(grad_clip) if (grad_clip is not None and float(grad_clip) > 0.0) else None
+        )
         self._compiled_bs: Optional[int] = None
         self._compiled_step = None
 
@@ -176,10 +278,12 @@ class MlxTDTrainer:
 
         val_and_grad = mnn.value_and_grad(self.model, _loss_fn)
 
+        clip_val = self.grad_clip
+
         def _step_eager(xb, yb):
             loss, grads = val_and_grad(self.model, xb, yb)
-            if grad_clip is not None:
-                grads, _ = mopt.clip_grad_norm(grads, float(grad_clip))
+            if clip_val is not None:
+                grads, _ = mopt.clip_grad_norm(grads, clip_val)
             self.opt.update(self.model, grads)
             return loss
 
@@ -198,6 +302,19 @@ class MlxTDTrainer:
 
     def sync_to_torch(self, net) -> None:
         _copy_mlx_layers_to_torch(self.mx, self.model.layers, _torch_td_layers(net))
+
+    def export_optimizer_state(self) -> dict:
+        return _export_mlx_optimizer_state(
+            self.mx, self.mopt, self.opt, len(self.model.layers)
+        )
+
+    def load_optimizer_state(self, opt_state: Optional[dict]) -> bool:
+        ok = _load_mlx_optimizer_state(
+            self.mx, self.mopt, self.opt, self.model.layers, self.state, opt_state
+        )
+        if ok:
+            self._compiled_step = None
+        return ok
 
     def train_epoch(
         self,
@@ -257,12 +374,16 @@ class MlxProb5Trainer:
         lr: float,
         pw_weight: float,
         use_mse: bool,
+        grad_clip: Optional[float] = None,
     ):
         mx, mnn, mopt = _import_mlx()
         self.mx = mx
         self.mnn = mnn
         self.mopt = mopt
         self.eval_every = _eval_every()
+        self.grad_clip = (
+            float(grad_clip) if (grad_clip is not None and float(grad_clip) > 0.0) else None
+        )
         self._compiled_bs: Optional[int] = None
         self._compiled_step = None
 
@@ -308,8 +429,12 @@ class MlxProb5Trainer:
 
         val_and_grad = mnn.value_and_grad(self.model, _loss_and_per_out)
 
+        clip_val = self.grad_clip
+
         def _step_eager(xb, yb):
             (loss, per_out), grads = val_and_grad(self.model, xb, yb)
+            if clip_val is not None:
+                grads, _ = mopt.clip_grad_norm(grads, clip_val)
             self.opt.update(self.model, grads)
             return loss, per_out
 
@@ -328,6 +453,19 @@ class MlxProb5Trainer:
 
     def sync_to_torch(self, net) -> None:
         _copy_mlx_layers_to_torch(self.mx, self.model.layers, _torch_prob5_layers(net))
+
+    def export_optimizer_state(self) -> dict:
+        return _export_mlx_optimizer_state(
+            self.mx, self.mopt, self.opt, len(self.model.layers)
+        )
+
+    def load_optimizer_state(self, opt_state: Optional[dict]) -> bool:
+        ok = _load_mlx_optimizer_state(
+            self.mx, self.mopt, self.opt, self.model.layers, self.state, opt_state
+        )
+        if ok:
+            self._compiled_step = None
+        return ok
 
     def train_round(
         self,
@@ -383,3 +521,259 @@ class MlxProb5Trainer:
         _flush()
         per_out_avg = (per_out_sum / max(len(batch_losses), 1)).astype(np.float32)
         return batch_losses, per_out_avg
+
+
+class MlxDistillTrainer:
+    """Compiled MLX GPU supervised / ExIt distillation trainer for `tools/distill.py`.
+
+    Supports both `TDNetwork` (weighted MSE) and `ProbNetwork` (weighted BCE /
+    BCEWithLogits), per-step linear or cosine LR scheduling inside `mx.compile`,
+    optional gradient norm clipping, and held-out validation evaluation.
+    """
+
+    def __init__(
+        self,
+        net,
+        *,
+        lr: float,
+        end_lr: float,
+        total_steps: int,
+        lr_schedule: str = "linear",
+        grad_clip: Optional[float] = None,
+    ):
+        mx, mnn, mopt = _import_mlx()
+        self.mx = mx
+        self.mnn = mnn
+        self.mopt = mopt
+        self.eval_every = _eval_every()
+        self.is_prob5 = getattr(net, "output_mode", None) == "prob5"
+        self.raw_logits = bool(getattr(net, "raw_logits", False)) if self.is_prob5 else False
+        self.grad_clip = (
+            float(grad_clip) if (grad_clip is not None and float(grad_clip) > 0.0) else None
+        )
+        self._compiled_bs: Optional[int] = None
+        self._compiled_step = None
+
+        out_dim = 5 if self.is_prob5 else 1
+        dims = [int(net.input_size)] + [int(h) for h in net.hidden_sizes] + [out_dim]
+        if self.is_prob5:
+            final_sigmoid = not self.raw_logits
+            torch_layers = _torch_prob5_layers(net)
+        else:
+            final_sigmoid = getattr(net, "output_mode", "probability") != "equity"
+            torch_layers = _torch_td_layers(net)
+
+        self.model = _build_mlp_module(
+            mx, mnn, dims, getattr(net, "activation", "relu"), final_sigmoid
+        )
+        _copy_torch_layers_to_mlx(mx, torch_layers, self.model.layers)
+
+        lr0 = float(lr)
+        lr1 = float(end_lr)
+        denom = float(max(int(total_steps) - 1, 1))
+        if lr_schedule == "cosine":
+            def _lr_sched(step):
+                frac = mx.minimum(step.astype(mx.float32) / denom, 1.0)
+                return mx.array(lr1, dtype=mx.float32) + (
+                    0.5 * (lr0 - lr1) * (1.0 + mx.cos(math.pi * frac))
+                )
+        elif lr_schedule == "linear":
+            def _lr_sched(step):
+                frac = mx.minimum(step.astype(mx.float32) / denom, 1.0)
+                return mx.array(lr0, dtype=mx.float32) + (lr1 - lr0) * frac
+        else:
+            raise ValueError(f"MlxDistillTrainer: unsupported lr_schedule {lr_schedule!r}")
+
+        self.opt = mopt.Adam(
+            learning_rate=_lr_sched,
+            betas=[0.9, 0.999],
+            eps=1e-8,
+            bias_correction=True,
+        )
+        self.opt.init(self.model.trainable_parameters())
+        self.state = [self.model.state, self.opt.state]
+        mx.eval(self.state)
+
+        is_prob5 = self.is_prob5
+        raw_logits = self.raw_logits
+        clip_val = self.grad_clip
+
+        def _weighted_loss(model, xb, yb, wb):
+            pred = model(xb)
+            if is_prob5:
+                if raw_logits:
+                    elem = (
+                        mx.maximum(pred, 0.0)
+                        - pred * yb
+                        + mx.log1p(mx.exp(-mx.abs(pred)))
+                    )
+                else:
+                    log_p = mx.maximum(mx.log(mx.maximum(pred, 1e-38)), -100.0)
+                    log_1mp = mx.maximum(mx.log(mx.maximum(1.0 - pred, 1e-38)), -100.0)
+                    elem = -(yb * log_p + (1.0 - yb) * log_1mp)
+                per_row = mx.mean(elem, axis=-1)
+            else:
+                pred = pred.squeeze(-1)
+                per_row = mx.square(pred - yb)
+            w_sum = mx.maximum(mx.sum(wb), 1e-12)
+            return mx.sum(per_row * wb) / w_sum
+
+        self._loss_fn = _weighted_loss
+        val_and_grad = mnn.value_and_grad(self.model, _weighted_loss)
+
+        def _step_eager(xb, yb, wb):
+            loss, grads = val_and_grad(self.model, xb, yb, wb)
+            if clip_val is not None:
+                grads, _ = mopt.clip_grad_norm(grads, clip_val)
+            self.opt.update(self.model, grads)
+            return loss
+
+        self._step_eager = _step_eager
+
+    def _get_compiled_step(self, batch_size: int):
+        if self._compiled_step is None or self._compiled_bs != batch_size:
+            self._compiled_bs = batch_size
+            self._compiled_step = self.mx.compile(
+                self._step_eager, inputs=self.state, outputs=self.state
+            )
+        return self._compiled_step
+
+    def sync_to_torch(self, net) -> None:
+        torch_layers = (
+            _torch_prob5_layers(net) if self.is_prob5 else _torch_td_layers(net)
+        )
+        _copy_mlx_layers_to_torch(self.mx, self.model.layers, torch_layers)
+
+    def export_optimizer_state(self) -> dict:
+        return _export_mlx_optimizer_state(
+            self.mx, self.mopt, self.opt, len(self.model.layers)
+        )
+
+    def load_optimizer_state(self, opt_state: Optional[dict]) -> bool:
+        ok = _load_mlx_optimizer_state(
+            self.mx, self.mopt, self.opt, self.model.layers, self.state, opt_state
+        )
+        if ok:
+            self._compiled_step = None
+        return ok
+
+    def current_lr(self) -> float:
+        lr_arr = self.opt.learning_rate
+        self.mx.eval(lr_arr)
+        return float(lr_arr.item())
+
+    def train_epoch(
+        self,
+        x_train: np.ndarray,
+        y_train: np.ndarray,
+        w_train: np.ndarray,
+        order: np.ndarray,
+        batch_size: int,
+    ) -> float:
+        """Train one shuffled epoch; returns mean per-row weighted loss."""
+        mx = self.mx
+        n = len(order)
+        if n == 0:
+            return float("nan")
+        x_mx = mx.array(np.ascontiguousarray(x_train, dtype=np.float32))
+        y_mx = mx.array(np.ascontiguousarray(y_train, dtype=np.float32))
+        w_mx = mx.array(np.ascontiguousarray(w_train, dtype=np.float32))
+        ord_mx = mx.array(np.ascontiguousarray(order, dtype=np.int32))
+        step_compiled = self._get_compiled_step(batch_size)
+
+        run_sum = 0.0
+        pending = []
+        pending_sizes: List[int] = []
+        eval_every = self.eval_every
+
+        def _flush():
+            nonlocal run_sum
+            if not pending:
+                return
+            stacked = mx.stack(pending)
+            mx.eval(self.state, stacked)
+            vals = np.asarray(stacked, dtype=np.float64)
+            for v, sz in zip(vals, pending_sizes):
+                run_sum += float(v) * sz
+            pending.clear()
+            pending_sizes.clear()
+
+        for start in range(0, n, batch_size):
+            end = min(start + batch_size, n)
+            idx = ord_mx[start:end]
+            xb = x_mx[idx]
+            yb = y_mx[idx]
+            wb = w_mx[idx]
+            sz = end - start
+            if sz == batch_size:
+                loss = step_compiled(xb, yb, wb)
+                pending.append(loss)
+                pending_sizes.append(sz)
+                if len(pending) >= eval_every:
+                    _flush()
+            else:
+                _flush()
+                loss = self._step_eager(xb, yb, wb)
+                mx.eval(self.state, loss)
+                run_sum += float(loss.item()) * sz
+
+        _flush()
+        return run_sum / n
+
+    def evaluate(
+        self,
+        x_val: np.ndarray,
+        y_val: np.ndarray,
+        w_val: np.ndarray,
+        chunk_size: int = 65536,
+    ) -> Tuple[float, float]:
+        """Return (weighted_val_loss, val_mae_x1000) on held-out rows."""
+        mx = self.mx
+        nv = len(x_val)
+        if nv == 0:
+            return float("nan"), float("nan")
+
+        eq_w = mx.array([2.0, 1.0, 1.0, -1.0, -1.0], dtype=mx.float32)
+        loss_num = 0.0
+        w_tot = 0.0
+        ae_sum = 0.0
+        for i in range(0, nv, chunk_size):
+            xb = mx.array(np.ascontiguousarray(x_val[i:i + chunk_size], dtype=np.float32))
+            yb = mx.array(np.ascontiguousarray(y_val[i:i + chunk_size], dtype=np.float32))
+            wb = mx.array(np.ascontiguousarray(w_val[i:i + chunk_size], dtype=np.float32))
+            pred = self.model(xb)
+            if self.is_prob5:
+                if self.raw_logits:
+                    elem = (
+                        mx.maximum(pred, 0.0)
+                        - pred * yb
+                        + mx.log1p(mx.exp(-mx.abs(pred)))
+                    )
+                    probs = mx.sigmoid(pred)
+                else:
+                    log_p = mx.maximum(mx.log(mx.maximum(pred, 1e-38)), -100.0)
+                    log_1mp = mx.maximum(mx.log(mx.maximum(1.0 - pred, 1e-38)), -100.0)
+                    elem = -(yb * log_p + (1.0 - yb) * log_1mp)
+                    probs = pred
+                per_row = mx.mean(elem, axis=-1)
+                # prob5_postprocess nested constraints
+                p0 = probs[:, 0]
+                p1 = mx.minimum(p0, probs[:, 1])
+                p2 = mx.minimum(p1, probs[:, 2])
+                p3 = mx.minimum(1.0 - p0, probs[:, 3])
+                p4 = mx.minimum(p3, probs[:, 4])
+                pp = mx.stack([p0, p1, p2, p3, p4], axis=-1)
+                p_eq = mx.sum(pp * eq_w, axis=-1) - 1.0
+                y_eq = mx.sum(yb * eq_w, axis=-1) - 1.0
+                ae = mx.sum(mx.abs(p_eq - y_eq))
+            else:
+                pred1 = pred.squeeze(-1)
+                per_row = mx.square(pred1 - yb)
+                ae = mx.sum(mx.abs(pred1 - yb))
+            l_chunk = mx.sum(per_row * wb)
+            w_chunk = mx.sum(wb)
+            mx.eval(l_chunk, w_chunk, ae)
+            loss_num += float(l_chunk.item())
+            w_tot += float(w_chunk.item())
+            ae_sum += float(ae.item())
+        return loss_num / max(w_tot, 1e-12), 1000.0 * ae_sum / nv

@@ -29,6 +29,18 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 import numpy as np
+from tools.metrics_log import MetricsLogger
+
+
+def _default_backend() -> str:
+    """Default to native Apple Silicon NEON when libpuretd_neon.so is built, else simd."""
+    if (
+        sys.platform == "darwin"
+        and platform.machine().lower() in ("arm64", "aarch64")
+        and (ROOT / "c_api" / "libpuretd_neon.so").exists()
+    ):
+        return "neon"
+    return "simd"
 
 DEFAULT_4L = ROOT / "best_models/cubeless_prob5_512_512_256_256.pt"
 DEFAULT_3L = ROOT / "best_models/experimental/small_models/cubeless_prob5_512_512_256.pt"
@@ -295,7 +307,8 @@ def main(argv=None):
     ap.add_argument("--workers", type=int, default=None,
                     help="worker processes (default: 10 for --backend rust, 8 otherwise)")
     ap.add_argument("--chunk-pairs", type=int, default=50)
-    ap.add_argument("--backend", default="simd", choices=("simd", "ref", "cblas", "torch", "rust"))
+    ap.add_argument("--backend", default=_default_backend(),
+                    choices=("neon", "simd", "ref", "cblas", "torch", "rust"))
     ap.add_argument("--single-pass", action="store_true",
                     help="play each game once with luck correction active (skip dual-replay timing check)")
     ap.add_argument("--rust-preset", choices=("analysis-1ply", "analysis-2ply", "play-2ply", "exact"),
@@ -308,6 +321,8 @@ def main(argv=None):
     ap.add_argument("--beta", type=float, default=1.0, help="fixed coefficient, never fitted here")
     ap.add_argument("--out", type=Path, help="new .npz path; JSON summary saved alongside")
     ap.add_argument("--summarize", nargs="+", type=Path, help="summarize compatible saved runs")
+    ap.add_argument("--metrics-log", default=None,
+                    help="Path to write JSONL telemetry (or set BG_METRICS_LOG)")
     a = ap.parse_args(argv)
     if not math.isfinite(a.beta):
         ap.error("--beta must be finite")
@@ -518,61 +533,133 @@ def main(argv=None):
     batches, done = [], 0
     started = time.perf_counter()
     last = started
+    mlog = MetricsLogger(a.metrics_log, tool="variance")
+    mlog.run_start(
+        game_mode=a.game_mode,
+        backend=a.backend,
+        workers=a.workers,
+        total_items=a.pairs,
+        pairs=a.pairs,
+        games=2 * a.pairs,
+        side1=meta["side1"],
+        side2=meta["side2"],
+        reference=meta["reference"],
+        plies=meta["plies"],
+        single_pass=bool(a.single_pass),
+        seed=a.seed,
+        save_path=str(a.out),
+        argv=sys.argv if argv is None else ["experiments/head_to_head/variance.py", *argv],
+    )
     print(f"{a.pairs} pairs; {a.workers} workers; backend={a.backend}; "
           f"single_pass={a.single_pass}; reference={Path(_spec_parts(a.reference)[1]).name}; "
           f"every={a.every}; plies={meta['plies']}", flush=True)
-    if a.workers == 1:
-        _init_worker(bins, a.backend, a.every, cubeful, a.jacoby, a.plies,
-                     native_plies, root_filter, a.single_pass, rust_preset,
-                     rust_threads or 1, a.rust_cache_mb)
-        try:
-            for task in tasks:
-                start, data = _chunk(task)
-                batches.append((start, data))
-                done += len(data["raw"])
-                now = time.perf_counter()
-                if now - last >= 15 or done == a.pairs:
-                    print(f"  {done}/{a.pairs} pairs in {now-started:.1f}s", flush=True)
-                    last = now
-        finally:
-            if _RUST_RUNNER is not None:
-                _RUST_RUNNER.close()
-    else:
-        with ProcessPoolExecutor(
-            max_workers=a.workers, mp_context=mp.get_context("spawn"),
-            initializer=_init_worker,
-            initargs=(bins, a.backend, a.every, cubeful, a.jacoby, a.plies,
-                      native_plies, root_filter, a.single_pass, rust_preset,
-                      rust_threads or 1, a.rust_cache_mb),
-        ) as pool:
-            futures = [pool.submit(_chunk, task) for task in tasks]
-            for f in as_completed(futures):
-                start, data = f.result()
-                batches.append((start, data))
-                done += len(data["raw"])
-                now = time.perf_counter()
-                if now - last >= 15 or done == a.pairs:
-                    print(f"  {done}/{a.pairs} pairs in {now-started:.1f}s", flush=True)
-                    last = now
-    batches.sort(key=lambda item: item[0])
-    data = {k: np.concatenate([d[k] for _, d in batches]) for k in batches[0][1]}
-    meta["wall_seconds_including_replays"] = time.perf_counter() - started
-    result = summarize(data, a.beta)
-    if has_external:
-        result["gnubg_cube_clamps"] = int(data["gnubg_cube_clamps"].sum())
-    if cubeful:
-        result["capped128"] = summarize(data, a.beta, payoff_cap=128)
-        result["max_cube"] = int(data["cube_value"].max())
-        result["drops"] = int(data["ended_by_drop"].sum())
-    a.out.parent.mkdir(parents=True, exist_ok=True)
-    with a.out.open("xb") as f:
-        np.savez_compressed(f, **data, metadata=json.dumps(meta, sort_keys=True),
-                            pair_id=np.arange(a.pair_start, a.pair_start + a.pairs, dtype=np.int64))
-    with a.out.with_suffix(".json").open("x") as f:
-        json.dump(dict(metadata=meta, summary=result), f, indent=2, allow_nan=False)
-        f.write("\n")
-    print(json.dumps(result, indent=2, allow_nan=False))
-    print(f"Saved {a.out}", flush=True)
+    try:
+        if a.workers == 1:
+            _init_worker(bins, a.backend, a.every, cubeful, a.jacoby, a.plies,
+                         native_plies, root_filter, a.single_pass, rust_preset,
+                         rust_threads or 1, a.rust_cache_mb)
+            try:
+                for task in tasks:
+                    start, data = _chunk(task)
+                    batches.append((start, data))
+                    done += len(data["raw"])
+                    now = time.perf_counter()
+                    if now - last >= 15 or done == a.pairs:
+                        el = now - started
+                        eta = el / max(done, 1) * max(a.pairs - done, 0)
+                        print(f"  {done}/{a.pairs} pairs in {el:.1f}s", flush=True)
+                        mlog.progress(
+                            items=done,
+                            total_items=a.pairs,
+                            items_per_sec=round(done / max(el, 1e-9), 2),
+                            elapsed_s=round(el, 3),
+                            eta_s=round(eta, 2),
+                        )
+                        last = now
+            finally:
+                if _RUST_RUNNER is not None:
+                    _RUST_RUNNER.close()
+        else:
+            with ProcessPoolExecutor(
+                max_workers=a.workers, mp_context=mp.get_context("spawn"),
+                initializer=_init_worker,
+                initargs=(bins, a.backend, a.every, cubeful, a.jacoby, a.plies,
+                          native_plies, root_filter, a.single_pass, rust_preset,
+                          rust_threads or 1, a.rust_cache_mb),
+            ) as pool:
+                futures = [pool.submit(_chunk, task) for task in tasks]
+                for f in as_completed(futures):
+                    start, data = f.result()
+                    batches.append((start, data))
+                    done += len(data["raw"])
+                    now = time.perf_counter()
+                    if now - last >= 15 or done == a.pairs:
+                        el = now - started
+                        eta = el / max(done, 1) * max(a.pairs - done, 0)
+                        print(f"  {done}/{a.pairs} pairs in {el:.1f}s", flush=True)
+                        mlog.progress(
+                            items=done,
+                            total_items=a.pairs,
+                            items_per_sec=round(done / max(el, 1e-9), 2),
+                            elapsed_s=round(el, 3),
+                            eta_s=round(eta, 2),
+                        )
+                        last = now
+        batches.sort(key=lambda item: item[0])
+        data = {k: np.concatenate([d[k] for _, d in batches]) for k in batches[0][1]}
+        meta["wall_seconds_including_replays"] = time.perf_counter() - started
+        result = summarize(data, a.beta)
+        if has_external:
+            result["gnubg_cube_clamps"] = int(data["gnubg_cube_clamps"].sum())
+        if cubeful:
+            result["capped128"] = summarize(data, a.beta, payoff_cap=128)
+            result["max_cube"] = int(data["cube_value"].max())
+            result["drops"] = int(data["ended_by_drop"].sum())
+        a.out.parent.mkdir(parents=True, exist_ok=True)
+        with a.out.open("xb") as f:
+            np.savez_compressed(f, **data, metadata=json.dumps(meta, sort_keys=True),
+                                pair_id=np.arange(a.pair_start, a.pair_start + a.pairs, dtype=np.int64))
+        with a.out.with_suffix(".json").open("x") as f:
+            json.dump(dict(metadata=meta, summary=result), f, indent=2, allow_nan=False)
+            f.write("\n")
+        mlog.eval(
+            mean_meq=result["adjusted"]["mean_mEq"],
+            ci_lo=result["adjusted"]["ci95_mEq"][0],
+            ci_hi=result["adjusted"]["ci95_mEq"][1],
+            se_meq=result["adjusted"]["se_mEq"],
+            raw_mean_meq=result["raw"]["mean_mEq"],
+            pair_z=result["luck_centering"]["pair_z"],
+            games_over_128=result["tails"]["games_over_128"],
+            pairs=result["pairs"],
+            games=result["games"],
+            variance_factor=result["variance_factor"],
+            side1=meta["side1"],
+            side2=meta["side2"],
+            reference=meta["reference"],
+            game_mode=a.game_mode,
+            backend=a.backend,
+            plies=meta["plies"],
+            out=str(a.out),
+            elapsed_s=round(meta["wall_seconds_including_replays"], 3),
+        )
+        mlog.run_end(
+            status="ok",
+            elapsed_s=round(meta["wall_seconds_including_replays"], 3),
+            pairs=result["pairs"],
+            games=result["games"],
+            final_checkpoint=str(a.out),
+        )
+        print(json.dumps(result, indent=2, allow_nan=False))
+        print(f"Saved {a.out}", flush=True)
+    except BaseException as e:
+        mlog.run_end(
+            status="error",
+            elapsed_s=round(time.perf_counter() - started, 3),
+            error=str(e),
+        )
+        raise
+    finally:
+        mlog.close()
 
 
 if __name__ == "__main__":

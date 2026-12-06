@@ -16,8 +16,9 @@
 //! # Cache & Pipeline Architecture (M4 Pro: 128 KB L1d, 16 MB shared L2, 32 NEON regs)
 //! - Weights are packed into 128-byte aligned panels of `PANEL_WIDTH = 32` outputs
 //!   (8 NEON `float32x4_t` vectors = 128 B per `k` = 1 exact cache line).
-//! - Hidden layers run in L2-friendly chunks (`CHUNK_ROWS = 144`, ~1.0 MB scratch/thread
-//!   so 10 P-cores + 2.25 MB weights fit cleanly inside M4 Pro's 16 MB shared L2):
+//! - Hidden layers run in L2-friendly adaptive chunks (`144` rows for `max_dim < 768`,
+//!   `72` rows for `max_dim >= 768`, keeping 10 P-cores + weights cleanly inside M4 Pro's
+//!   16 MB shared L2 cache even for 5L-wide `[768, 768, 512, 256, 256]` models):
 //!   - `c >= 2`: decomposed into zero-spill `MR=3 × NV=8` (24 accs) and `MR=2 × NV=8`
 //!     (16 accs) tiles with zero `MR=1` remainder tails.
 //!   - `c == 1`: `MR=1 × NV=16` (2 panels at once = 16 accs, hiding FMA latency).
@@ -36,12 +37,32 @@ use crate::bgnv::{
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::*;
 
-/// Rows per L2-resident chunk in `forward_batch`.
+/// Default rows per L2-resident chunk in `forward_batch` (for `max_dim < 768`).
 ///
 /// `144` is divisible by `2`, `3`, `4`, and `6`, keeping per-thread working scratch
 /// around ~1.0 MB so 10 P-cores plus a 2.25 MB 4-layer model fit comfortably inside
 /// Apple M4 Pro's 16 MB shared L2 cache.
 pub const CHUNK_ROWS: usize = 144;
+
+/// L2-resident chunk size for wide networks (`max_dim >= 768`, e.g. 5L `[768,768,512,256,256]`).
+///
+/// `72` is divisible by `2`, `3`, `4`, `6`, `8`, and `9`, halving per-thread live scratch
+/// so 10 P-cores + wide weights stay inside Apple M4 Pro's 16 MB shared L2 cache
+/// (~10.6 MB vs ~15.9 MB) while preserving 0-ULP bit-exactness.
+pub const WIDE_CHUNK_ROWS: usize = 72;
+
+/// Hidden-width threshold above which [`chunk_rows_for_dim`] selects [`WIDE_CHUNK_ROWS`].
+pub const WIDE_DIM_THRESHOLD: usize = 768;
+
+/// Adaptive L2-friendly chunk size for a model's maximum layer width.
+#[inline]
+pub const fn chunk_rows_for_dim(max_dim: usize) -> usize {
+    if max_dim >= WIDE_DIM_THRESHOLD {
+        WIDE_CHUNK_ROWS
+    } else {
+        CHUNK_ROWS
+    }
+}
 
 /// Maximum `in_dim` for pre-scaled `u16` offsets (`k * PANEL_WIDTH <= u16::MAX`).
 #[cfg(target_arch = "aarch64")]
@@ -96,9 +117,10 @@ pub struct EvalScratch {
 }
 
 impl EvalScratch {
-    /// Allocate scratch sized for `model` with the default `CHUNK_ROWS`.
+    /// Allocate scratch sized for `model` with its adaptive L2-friendly chunk size.
     pub fn new(model: &Model) -> Self {
-        Self::with_capacity(model.max_padded_dim(), CHUNK_ROWS)
+        let max_dim = model.max_padded_dim();
+        Self::with_capacity(max_dim, chunk_rows_for_dim(max_dim))
     }
 
     /// Allocate scratch for models up to `max_dim` width and chunks up to `max_chunk` rows.
@@ -221,12 +243,14 @@ impl Model {
             "output slice too short for {n} rows"
         );
 
-        let chunk_cap = n.min(CHUNK_ROWS);
-        scratch.ensure(self.max_padded_dim(), chunk_cap);
+        let max_dim = self.max_padded_dim();
+        let chunk_rows = chunk_rows_for_dim(max_dim);
+        let chunk_cap = n.min(chunk_rows);
+        scratch.ensure(max_dim, chunk_cap);
 
         let mut row = 0usize;
         while row < n {
-            let c = (n - row).min(CHUNK_ROWS);
+            let c = (n - row).min(chunk_rows);
             let x_chunk = &inputs[row * stride..];
             let y_chunk = &mut out[row * out_dim..(row + c) * out_dim];
             self.forward_chunk(x_chunk, stride, c, y_chunk, scratch);
@@ -285,9 +309,11 @@ impl Model {
         assert!(bases.len() >= (n_boards - 1) * base_stride + BASE_FEATURES_196);
         assert!(out.len() >= n_boards * n_ctx);
 
-        let boards_per_chunk = (CHUNK_ROWS / n_ctx).max(1);
+        let max_dim = self.max_padded_dim();
+        let chunk_rows = chunk_rows_for_dim(max_dim);
+        let boards_per_chunk = (chunk_rows / n_ctx).max(1);
         let max_rows = boards_per_chunk * n_ctx;
-        scratch.ensure(self.max_padded_dim(), max_rows.max(boards_per_chunk));
+        scratch.ensure(max_dim, max_rows.max(boards_per_chunk));
 
         let mut b0 = 0usize;
         while b0 < n_boards {
@@ -329,7 +355,7 @@ impl Model {
         crate::prob5::prob5_postprocess(raw, sanity_slice)
     }
 
-    /// Execute one chunk of `c <= CHUNK_ROWS` rows through all layers.
+    /// Execute one chunk of `c <= chunk_rows_for_dim(max_padded_dim)` rows through all layers.
     fn forward_chunk(
         &self,
         inputs: &[f32],
@@ -2293,6 +2319,89 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn adaptive_chunk_rows_for_wide_models_is_zero_ulp_bit_exact() {
+        assert_eq!(chunk_rows_for_dim(512), CHUNK_ROWS);
+        assert_eq!(chunk_rows_for_dim(736), CHUNK_ROWS);
+        assert_eq!(chunk_rows_for_dim(768), WIDE_CHUNK_ROWS);
+        assert_eq!(chunk_rows_for_dim(1024), WIDE_CHUNK_ROWS);
+
+        let narrow = make_synthetic_model(
+            "cubeful_perspective196",
+            200,
+            &[512, 256],
+            Activation::Relu,
+            OutputMode::Equity,
+            901,
+        );
+        let narrow_scratch = EvalScratch::new(&narrow);
+        assert_eq!(narrow_scratch.max_chunk, CHUNK_ROWS);
+
+        let wide = make_synthetic_model(
+            "cubeful_perspective196",
+            200,
+            &[768, 256],
+            Activation::Relu,
+            OutputMode::Equity,
+            902,
+        );
+        let mut wide_scratch = EvalScratch::new(&wide);
+        assert_eq!(wide_scratch.max_chunk, WIDE_CHUNK_ROWS);
+
+        for &n in &[1usize, 71, 72, 73, 145] {
+            let xs = make_sparse_inputs(n, 200, 200, 910 + n as u64);
+            let mut batch_out = vec![0.0f32; n];
+            wide.forward_batch(&xs, 200, n, &mut batch_out, &mut wide_scratch);
+            assert_eq!(wide_scratch.max_chunk, WIDE_CHUNK_ROWS);
+            for r in 0..n {
+                let mut single_out = [0.0f32; 1];
+                wide.forward_single(
+                    &xs[r * 200..(r + 1) * 200],
+                    &mut single_out,
+                    &mut wide_scratch,
+                );
+                assert_eq!(
+                    batch_out[r].to_bits(),
+                    single_out[0].to_bits(),
+                    "wide model 0-ULP mismatch at n={n} row={r}"
+                );
+            }
+        }
+
+        // Also verify cubeful context sharing across multiple chunks at WIDE_CHUNK_ROWS=72.
+        let ctxs = [
+            CubeContext::new(CubePerspective::Centered, false),
+            CubeContext::new(CubePerspective::Mine, false),
+            CubeContext::new(CubePerspective::Theirs, true),
+        ];
+        let n_boards = 31; // 31 * 3 = 93 > 72 -> spans 2 chunks
+        let bases = make_sparse_inputs(n_boards, 196, 196, 955);
+        let mut shared = vec![0.0f32; n_boards * ctxs.len()];
+        wide.forward_cubeful_contexts_batch(
+            &bases,
+            196,
+            n_boards,
+            &ctxs,
+            &mut shared,
+            &mut wide_scratch,
+        );
+        for b in 0..n_boards {
+            for (ci, ctx) in ctxs.iter().enumerate() {
+                let mut full = [0.0f32; 200];
+                full[..196].copy_from_slice(&bases[b * 196..(b + 1) * 196]);
+                full[196 + ctx.perspective as usize] = 1.0;
+                full[199] = if ctx.is_cube_action { 1.0 } else { 0.0 };
+                let mut direct = [0.0f32; 1];
+                wide.forward_single(&full, &mut direct, &mut wide_scratch);
+                assert_eq!(
+                    shared[b * ctxs.len() + ci].to_bits(),
+                    direct[0].to_bits(),
+                    "wide model cubeful context 0-ULP mismatch board={b} ctx={ci}"
+                );
             }
         }
     }

@@ -1,0 +1,1164 @@
+"""Safe allowlisted job launcher, M4 Pro hardware estimator & linter, and SSE broadcaster.
+
+Strictly zero `shell=True` execution; every launched command is built from an
+explicit allowlisted tool registry with validated arguments.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import queue
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from typing import Any
+
+from .advisor import POWER_PROFILES
+from .registry import compute_l2_footprint, compute_params, inspect_checkpoint, read_run_detail
+
+GRACEFUL_STOP_TIMEOUT_S = 20.0
+
+
+ALLOWED_TOOLS: frozenset[str] = frozenset({
+    "train_batch",
+    "train_prob5",
+    "distill",
+    "collect_positions",
+    "average_checkpoints",
+    "variance",
+    "label_bank",
+    "export_bgnv",
+})
+
+HEAVY_TOOLS: frozenset[str] = frozenset({
+    "train_batch",
+    "train_prob5",
+    "distill",
+    "collect_positions",
+    "label_bank",
+})
+
+# Environment variable keys permitted via env_overrides (strict allowlist)
+ALLOWED_ENV_KEYS: frozenset[str] = frozenset({
+    "BG_COLLECT_CHUNK_EPS",
+    "BG_COLLECT_THREADS",
+    "BG_MLX_EVAL_EVERY",
+    "GNUBG_CMD",
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+})
+
+
+def _safe_rel_path(raw: Any, repo_root: Path) -> tuple[str | None, str | None]:
+    """Validate a path stays cleanly within repo_root (no traversal or control chars)."""
+    if raw is None:
+        return None, None
+    s = str(raw).strip()
+    if not s:
+        return None, None
+    if "\x00" in s or "\n" in s or "\r" in s:
+        return None, f"Invalid control characters in path: {s!r}"
+    # Special symbolic opponents like gnubg-ext / gnubg-ext-full
+    if s in ("gnubg-ext", "gnubg-ext-full", "gnubg-nn"):
+        return s, None
+    p = Path(s)
+    resolved = p.resolve() if p.is_absolute() else (repo_root / p).resolve()
+    root_res = repo_root.resolve()
+    try:
+        rel = resolved.relative_to(root_res)
+    except ValueError:
+        return None, f"Path escapes repository root: {s!r}"
+    return str(rel).replace("\\", "/"), None
+
+
+def _parse_hidden(raw: Any, fallback: list[int] | None = None) -> tuple[list[int], str | None]:
+    if raw is None or raw == "":
+        return list(fallback or [512, 512, 256, 256]), None
+    if isinstance(raw, list):
+        try:
+            vals = [int(x) for x in raw if str(x).strip() != ""]
+        except (ValueError, TypeError):
+            return [], f"Invalid hidden layer specification: {raw!r}"
+    elif isinstance(raw, str):
+        parts = [p.strip() for p in raw.replace("[", "").replace("]", "").split(",") if p.strip()]
+        try:
+            vals = [int(x) for x in parts]
+        except ValueError:
+            return [], f"Invalid hidden layer specification: {raw!r}"
+    else:
+        return [], f"Invalid hidden layer type: {type(raw).__name__}"
+    if not vals or any(v <= 0 or v > 4096 for v in vals):
+        return [], f"Hidden widths must be positive integers <= 4096, got {vals!r}"
+    return vals, None
+
+
+def _format_duration(hours: float | None) -> str:
+    if hours is None:
+        return "—"
+    secs = hours * 3600.0
+    if secs < 60:
+        return f"~{max(1, int(round(secs)))} s"
+    if secs < 3600:
+        return f"~{secs / 60.0:.1f} min"
+    if hours < 48:
+        return f"~{hours:.1f} h"
+    return f"~{hours / 24.0:.1f} d ({hours:.0f} h)"
+
+
+def _python_bin(repo_root: Path, use_rust_venv: bool = False) -> str:
+    if use_rust_venv:
+        rp = repo_root / "rust" / "puretd-py" / ".venv" / "bin" / "python"
+        if rp.is_file():
+            return str(rp)
+    vp = repo_root / ".venv" / "bin" / "python"
+    if vp.is_file():
+        return str(vp)
+    return sys.executable
+
+
+def _format_cli(argv: list[str], env: dict[str, str], repo_root: Path) -> str:
+    root_prefix = str(repo_root) + "/"
+    pretty_argv = [a[len(root_prefix):] if a.startswith(root_prefix) else a for a in argv]
+    env_prefix = " ".join(f"{k}={shlex.quote(v)}" for k, v in sorted(env.items()))
+    cmd_str = " ".join(shlex.quote(a) for a in pretty_argv)
+    return f"{env_prefix} {cmd_str}".strip() if env_prefix else cmd_str
+
+
+# ---------------------------------------------------------------------------
+# Hardware Estimator, Safety Linter & Safe Command Builder
+# ---------------------------------------------------------------------------
+
+
+def estimate_job(
+    repo_root: Path,
+    payload: dict[str, Any],
+    *,
+    metrics_log_path: str | None = None,
+    strict_inputs: bool = False,
+) -> dict[str, Any]:
+    """Validate payload, build safe argv/env, estimate M4 Pro runtime & L2 footprint, and lint traps."""
+    errors: list[dict[str, str]] = []
+    warnings: list[dict[str, str]] = []
+
+    tool = str(payload.get("tool") or "").strip()
+    if tool not in ALLOWED_TOOLS:
+        errors.append({
+            "code": "disallowed_tool",
+            "message": f"Tool {tool!r} is not in allowlist: {sorted(ALLOWED_TOOLS)}",
+        })
+        return {
+            "ok": False,
+            "tool": tool,
+            "argv": [],
+            "command": "",
+            "env": {},
+            "params": 0,
+            "hidden_sizes": [],
+            "input_size": 0,
+            "output_size": 0,
+            "l2_mb_10t": 0.0,
+            "l2_budget_mb": 16.0,
+            "l2_pct": 0.0,
+            "l2_verdict": "green",
+            "chunk_rows": 144,
+            "est_ep_per_sec": None,
+            "est_items_per_sec": None,
+            "wall_clock_hours": None,
+            "wall_clock_label": "—",
+            "bottleneck": "—",
+            "warnings": warnings,
+            "errors": errors,
+            "auto_resume": bool(payload.get("auto_resume", True)),
+            "save_every_minutes": float(payload.get("save_every_minutes") if payload.get("save_every_minutes") not in (None, "") else 15.0),
+        }
+
+    game_mode = str(payload.get("game_mode") or ("cubeless-money" if tool == "train_prob5" else "cubeful-money")).strip()
+    if game_mode == "cubeless_prob5":
+        game_mode = "cubeless-money"
+    is_prob5 = (tool == "train_prob5") or (game_mode == "cubeless-money" and "prob5" in str(payload.get("base_ckpt") or payload.get("teacher_ckpt") or ""))
+    is_cubeful = game_mode == "cubeful-money" and not is_prob5
+
+    base_ckpt, err = _safe_rel_path(payload.get("base_ckpt"), repo_root)
+    if err:
+        errors.append({"code": "invalid_path", "message": err})
+    teacher_ckpt, err = _safe_rel_path(payload.get("teacher_ckpt"), repo_root)
+    if err:
+        errors.append({"code": "invalid_path", "message": err})
+    bank_path, err = _safe_rel_path(payload.get("bank_path"), repo_root)
+    if err:
+        errors.append({"code": "invalid_path", "message": err})
+    save_path, err = _safe_rel_path(payload.get("save_path"), repo_root)
+    if err:
+        errors.append({"code": "invalid_path", "message": err})
+    resume_state_path, err = _safe_rel_path(payload.get("resume_state_path"), repo_root)
+    if err:
+        errors.append({"code": "invalid_path", "message": err})
+
+    # Inspect base checkpoint metadata if present on disk
+    base_meta: dict[str, Any] | None = None
+    if base_ckpt and base_ckpt.endswith(".pt") and (repo_root / base_ckpt).is_file():
+        try:
+            base_meta = inspect_checkpoint(repo_root / base_ckpt)
+        except Exception:
+            base_meta = None
+
+    fallback_hidden = base_meta["hidden_sizes"] if base_meta else [512, 512, 256, 256]
+    hidden_sizes, h_err = _parse_hidden(payload.get("hidden"), fallback=fallback_hidden)
+    if h_err:
+        errors.append({"code": "invalid_hidden", "message": h_err})
+        hidden_sizes = [512, 512, 256, 256]
+
+    if len(hidden_sizes) > 8:
+        errors.append({
+            "code": "max_layers_exceeded",
+            "message": f"BGNV v2 supports at most 8 hidden layers (got {len(hidden_sizes)}).",
+        })
+
+    # Input/output dimensions
+    if base_meta and not payload.get("warm_start_cubeful"):
+        input_size = int(base_meta["input_size"])
+        output_size = int(base_meta["output_size"])
+    else:
+        input_size = 200 if is_cubeful else 196
+        output_size = 5 if is_prob5 else 1
+
+    # Check 200-input cubeful checkpoint passed to train_prob5
+    if tool == "train_prob5" and base_meta and base_meta["input_size"] != 196:
+        errors.append({
+            "code": "prob5_input_mismatch",
+            "message": f"`train_prob5.py` requires 196-input checkpoints, but `{base_ckpt}` has input_size={base_meta['input_size']}.",
+        })
+
+    params = compute_params(input_size, hidden_sizes, output_size)
+    l2 = compute_l2_footprint(input_size, hidden_sizes, output_size, threads=10, adaptive_chunk=True)
+
+    # Linter checks for architecture & L2 cache
+    non_m32 = [h for h in hidden_sizes if h % 32 != 0]
+    if non_m32:
+        warnings.append({
+            "code": "non_multiple_of_32",
+            "severity": "warning",
+            "message": f"Hidden widths {non_m32} are not multiples of 32 (PANEL_WIDTH=32 / 128B cache line).",
+            "fix": "Round widths to multiples of 64/128/256 for optimal sparse NEON packing.",
+        })
+    if l2["l2_mb_10t"] > 16.0:
+        warnings.append({
+            "code": "l2_spill",
+            "severity": "critical",
+            "message": (
+                f"10-thread live L2 footprint ({l2['l2_mb_10t']} MB) exceeds Apple M4 Pro's 16 MB shared L2! "
+                "Expect 25–40% memory-bandwidth slowdown."
+            ),
+            "fix": "Keep width <= [768,768,512,256,256] (10.6 MB live L2 with adaptive CHUNK_ROWS=72).",
+        })
+    elif l2["l2_mb_10t"] > 15.0:
+        warnings.append({
+            "code": "l2_tight",
+            "severity": "warning",
+            "message": f"10-thread L2 footprint ({l2['l2_mb_10t']} MB) is very close to M4 Pro's 16 MB L2 ceiling.",
+            "fix": "Ensure adaptive CHUNK_ROWS=72 is compiled into libpuretd_neon.so.",
+        })
+
+    # Shared numeric params
+    oneply = bool(payload.get("oneply", False))
+    expand = bool(payload.get("expand", False))
+    episodes = max(1, int(float(payload.get("episodes") or 10_000_000)))
+    episodes_per_round = max(100, int(float(payload.get("episodes_per_round") or 4000)))
+    batch_size = max(64, int(float(payload.get("batch_size") or 256)))
+    lr = float(payload.get("lr") if payload.get("lr") not in (None, "") else (1.5e-5 if oneply else 3e-5))
+    end_lr = payload.get("end_lr")
+    end_lr_f = float(end_lr) if end_lr not in (None, "") else None
+    grad_clip = float(payload.get("grad_clip") if payload.get("grad_clip") not in (None, "") else 1.0)
+    save_every = int(float(payload.get("save_every") or 0))
+    warmup_cycles = int(float(payload.get("warmup_cycles") or 0))
+    workers = max(1, min(64, int(float(payload.get("workers") or 14))))
+    device = str(payload.get("device") or "mlx").strip().lower()
+    pipeline_collect = bool(payload.get("pipeline_collect", True))
+    boltzmann_temp = float(payload.get("boltzmann_temp") or 0.0)
+    oneply_acting = bool(payload.get("oneply_acting", False))
+    use_caffeinate = bool(payload.get("caffeinate", True))
+    auto_resume = bool(payload.get("auto_resume", True))
+    save_every_minutes = max(
+        0.0,
+        float(payload.get("save_every_minutes") if payload.get("save_every_minutes") not in (None, "") else 15.0),
+    )
+
+    env: dict[str, str] = {}
+    raw_env_ov = payload.get("env_overrides") or {}
+    if isinstance(raw_env_ov, dict):
+        for k, v in raw_env_ov.items():
+            if k in ALLOWED_ENV_KEYS and v is not None and str(v).strip() != "":
+                env[str(k)] = str(v).strip()
+
+    # Build tool-specific argv, estimates, and safety lints
+    argv: list[str] = []
+    est_ep_per_sec: float | None = None
+    est_items_per_sec: float | None = None
+    wall_clock_hours: float | None = None
+    bottleneck = "—"
+
+    base_4l_params = compute_params(200, [512, 512, 256, 256], 1)  # 562,945
+    param_scale = base_4l_params / max(params, 100_000)
+    l2_speed_factor = 0.72 if l2["l2_mb_10t"] > 16.0 else (0.90 if l2["l2_mb_10t"] > 14.5 else 1.0)
+
+    if tool in ("train_batch", "train_prob5"):
+        py = _python_bin(repo_root)
+        script = f"{tool}.py"
+        argv = [py, str(repo_root / script)]
+
+        if tool == "train_batch":
+            argv.extend(["--game-mode", game_mode])
+            if game_mode == "cubeful-money":
+                argv.append("--jacoby")
+
+        if resume_state_path:
+            argv.extend(["--resume-state", resume_state_path])
+            if strict_inputs and not (repo_root / resume_state_path).is_file():
+                errors.append({"code": "missing_input", "message": f"Resume state not found: {resume_state_path}"})
+        elif base_ckpt:
+            if expand:
+                argv.extend(["--expand", base_ckpt, "--hidden", ",".join(str(h) for h in hidden_sizes)])
+            else:
+                argv.extend(["--resume", base_ckpt])
+            if strict_inputs and not (repo_root / base_ckpt).is_file():
+                errors.append({"code": "missing_input", "message": f"Base checkpoint not found: {base_ckpt}"})
+        else:
+            argv.extend(["--hidden", ",".join(str(h) for h in hidden_sizes)])
+
+        if oneply:
+            argv.append("--oneply")
+        if tool == "train_batch" and oneply_acting:
+            argv.append("--oneply-acting")
+            warnings.append({
+                "code": "oneply_acting_trap",
+                "severity": "critical",
+                "message": "`--oneply-acting` silently disables the fast C/NEON collector and falls back to slow Python CPU collection!",
+                "fix": "Use `--oneply` (0-ply acting + exact 21-roll 1-ply Bellman targets) to stay on the NEON fast path.",
+            })
+        if tool == "train_batch" and boltzmann_temp != 0.0:
+            argv.extend(["--boltzmann-temp", f"{boltzmann_temp:g}"])
+            warnings.append({
+                "code": "boltzmann_temp_trap",
+                "severity": "critical",
+                "message": "`--boltzmann-temp != 0` silently disables the fast C/NEON collector (~15× slowdown on M4 Pro)!",
+                "fix": "Set `boltzmann_temp = 0` for self-play RL; use Rust ExIt `--explore-prob` for exploration instead.",
+            })
+        elif tool == "train_prob5" and boltzmann_temp != 0.0:
+            warnings.append({
+                "code": "boltzmann_unsupported",
+                "severity": "warning",
+                "message": "`train_prob5.py` does not support `--boltzmann-temp`; flag omitted.",
+                "fix": "Leave `boltzmann_temp = 0` for prob5 runs.",
+            })
+
+        argv.extend([
+            "--num-episodes", str(episodes),
+            "--episodes-per-round", str(episodes_per_round),
+            "--batch-size", str(batch_size),
+            "--lr", f"{lr:g}",
+        ])
+        if end_lr_f is not None:
+            argv.extend(["--end-lr", f"{end_lr_f:g}"])
+        if grad_clip > 0:
+            argv.extend(["--grad-clip", f"{grad_clip:g}"])
+        else:
+            warnings.append({
+                "code": "no_grad_clip",
+                "severity": "warning",
+                "message": "`--grad-clip` is disabled (`0`). Wide/1-ply runs risk occasional TD gradient spikes.",
+                "fix": "Set `--grad-clip 1.0` for stable convergence.",
+            })
+        if warmup_cycles > 0:
+            argv.extend(["--warmup-cycles", str(warmup_cycles)])
+        if save_every > 0:
+            argv.extend(["--save-every", str(save_every)])
+        argv.extend(["--workers", str(workers), "--device", device])
+        if pipeline_collect:
+            argv.append("--pipeline-collect")
+
+        out_pt = save_path or f"working_models/{tool}_{'_'.join(str(h) for h in hidden_sizes)}.pt"
+        argv.extend(["--save", out_pt])
+        if auto_resume and not resume_state_path:
+            argv.append("--auto-resume")
+        if save_every_minutes >= 0:
+            argv.extend(["--save-every-minutes", f"{save_every_minutes:g}"])
+        if metrics_log_path:
+            argv.extend(["--metrics-log", metrics_log_path])
+
+        # E-core chunk straggler prevention for 5L+ 1-ply
+        if oneply and (len(hidden_sizes) >= 5 or max(hidden_sizes) >= 768):
+            if "BG_COLLECT_CHUNK_EPS" not in env:
+                env["BG_COLLECT_CHUNK_EPS"] = "4"
+            elif env["BG_COLLECT_CHUNK_EPS"] != "4":
+                warnings.append({
+                    "code": "ecore_chunk_straggler",
+                    "severity": "warning",
+                    "message": f"`BG_COLLECT_CHUNK_EPS={env['BG_COLLECT_CHUNK_EPS']}` on 5L+ 1-ply may trigger M4 Pro E-core stragglers.",
+                    "fix": "Set `BG_COLLECT_CHUNK_EPS=4`.",
+                })
+
+        if device != "mlx":
+            warnings.append({
+                "code": "cpu_training_slow",
+                "severity": "warning",
+                "message": f"Training on `--device {device}` misses 5.6×–10× Metal GPU speedup on M4 Pro.",
+                "fix": "Select `--device mlx`.",
+            })
+
+        # Throughput estimate anchored to measured M4 Pro table
+        if oneply:
+            base_rate = 210.0 if tool == "train_batch" else 200.0
+            bottleneck = "CPU NEON 1-ply (~96%)"
+        else:
+            base_rate = 4545.0 if tool == "train_batch" else 2650.0
+            bottleneck = "MLX Metal GPU" if device == "mlx" else "PyTorch CPU train"
+
+        rate = base_rate * (param_scale ** (0.85 if oneply else 1.05)) * l2_speed_factor
+        rate *= min(1.0, workers / 14.0)
+        if boltzmann_temp != 0.0 or oneply_acting:
+            rate *= 0.08
+            bottleneck = "Python CPU Collector Fallback (SLOW)"
+        elif device != "mlx" and not oneply:
+            rate *= 0.22
+        est_ep_per_sec = round(max(1.0, rate), 1)
+        wall_clock_hours = round(episodes / (est_ep_per_sec * 3600.0), 3)
+
+    elif tool == "distill":
+        py = _python_bin(repo_root)
+        argv = [py, str(repo_root / "tools" / "distill.py")]
+        use_bank_targets = bool(payload.get("use_bank_targets", False))
+        t_ckpt = teacher_ckpt or base_ckpt or "best_models/experimental/cubeful_money_768_768_256_256_256.pt"
+        if not use_bank_targets:
+            argv.extend(["--teacher", t_ckpt])
+        if resume_state_path:
+            argv.extend(["--resume-state", resume_state_path])
+            if strict_inputs and not (repo_root / resume_state_path).is_file():
+                errors.append({"code": "missing_input", "message": f"Resume state not found: {resume_state_path}"})
+        elif base_ckpt:
+            argv.extend(["--resume", base_ckpt])
+        else:
+            argv.extend(["--hidden", ",".join(str(h) for h in hidden_sizes)])
+
+        rows_npz = bank_path or "working_models/gm_cf_p0_bank.npz"
+        argv.extend(["--rows", rows_npz])
+        if strict_inputs and not resume_state_path:
+            if not use_bank_targets and not (repo_root / t_ckpt).is_file():
+                errors.append({"code": "missing_input", "message": f"Teacher checkpoint not found: {t_ckpt}"})
+            if not (repo_root / rows_npz).is_file():
+                errors.append({"code": "missing_input", "message": f"Position bank .npz not found: {rows_npz}"})
+
+        if use_bank_targets:
+            argv.append("--use-bank-targets")
+        epochs = max(1, int(float(payload.get("epochs") or 20)))
+        distill_bs = max(64, int(float(payload.get("batch_size") or 2048)))
+        distill_lr = float(payload.get("lr") if payload.get("lr") not in (None, "") else 3e-4)
+        distill_end_lr = float(payload.get("end_lr") if payload.get("end_lr") not in (None, "") else 3e-6)
+        lr_schedule = str(payload.get("lr_schedule") or "cosine")
+        if lr_schedule not in ("linear", "cosine"):
+            lr_schedule = "cosine"
+        argv.extend([
+            "--epochs", str(epochs),
+            "--batch", str(distill_bs),
+            "--lr", f"{distill_lr:g}",
+            "--end-lr", f"{distill_end_lr:g}",
+            "--lr-schedule", lr_schedule,
+            "--grad-clip", f"{max(0.0, grad_clip):g}",
+            "--device", device,
+            "--out", save_path or "working_models/distilled.pt",
+        ])
+        if auto_resume and not resume_state_path:
+            argv.append("--auto-resume")
+        if save_every_minutes >= 0:
+            argv.extend(["--save-every-minutes", f"{save_every_minutes:g}"])
+        if metrics_log_path:
+            argv.extend(["--metrics-log", metrics_log_path])
+
+        if device != "mlx":
+            warnings.append({
+                "code": "cpu_distill_slow",
+                "severity": "warning",
+                "message": "Distillation on CPU takes 10–25× longer than `--device mlx` on M4 Pro.",
+                "fix": "Select `--device mlx` (~30s for 2.5M rows × 20 epochs).",
+            })
+        base_sec = (35.0 if device == "mlx" else 540.0) * (epochs / 20.0) / max(0.35, param_scale)
+        wall_clock_hours = round(base_sec / 3600.0, 4)
+        bottleneck = "MLX Metal GPU (mx.compile)" if device == "mlx" else "PyTorch CPU"
+
+    elif tool == "collect_positions":
+        py = _python_bin(repo_root)
+        model_pt = base_ckpt or teacher_ckpt or "best_models/experimental/cubeful_money_768_768_256_256_256.pt"
+        games = max(100, int(float(payload.get("episodes") or payload.get("games") or 40_000)))
+        out_npz = save_path or bank_path or "working_models/positions.npz"
+        seed = int(float(payload.get("seed") or 20261206))
+        argv = [
+            py, str(repo_root / "tools" / "collect_positions.py"),
+            "--model", model_pt,
+            "--game-mode", game_mode,
+            "--games", str(games),
+            "--workers", str(workers),
+            "--seed", str(seed),
+            "--out", out_npz,
+        ]
+        if oneply:
+            argv.append("--oneply")
+        if metrics_log_path:
+            argv.extend(["--metrics-log", metrics_log_path])
+        if strict_inputs and not (repo_root / model_pt).is_file():
+            errors.append({"code": "missing_input", "message": f"Acting model not found: {model_pt}"})
+        rate = (200.0 if oneply else 3800.0) * (param_scale ** 0.8) * min(1.0, workers / 14.0)
+        est_ep_per_sec = round(max(1.0, rate), 1)
+        wall_clock_hours = round(games / (est_ep_per_sec * 3600.0), 4)
+        bottleneck = "CPU NEON Threaded Collector"
+
+    elif tool == "label_bank":
+        broad = max(0, int(float(payload.get("broad_positions") if payload.get("broad_positions") is not None else 100_000)))
+        hard = max(0, int(float(payload.get("hard_positions") if payload.get("hard_positions") is not None else 10_000)))
+        hard_weight = float(payload.get("hard_weight") or 3.0)
+        trials = max(6, int(float(payload.get("rollout_trials") or 72)))
+        trunc = max(2, int(float(payload.get("rollout_truncate") or 12)))
+        vr_plies = max(0, int(float(payload.get("rollout_vr_plies") if payload.get("rollout_vr_plies") is not None else 6)))
+        mode_arg = "prob5" if is_prob5 else "cubeful"
+        model_bin = base_ckpt or (
+            "local-exports/cubeless_prob5_512_512_256_256.bin"
+            if is_prob5
+            else "local-exports/cubeful_money_512_512_256_256.bin"
+        )
+        out_npz = save_path or f"working_models/exit_{mode_arg}_bank.npz"
+        # Use precompiled binary if available, else cargo run --release
+        compiled_bin = repo_root / "rust" / "target" / "release" / "examples" / "label_bank"
+        if compiled_bin.is_file():
+            argv = [str(compiled_bin)]
+        else:
+            argv = [
+                "cargo", "run", "--release",
+                "--manifest-path", str(repo_root / "rust" / "Cargo.toml"),
+                "-p", "puretd-search", "--example", "label_bank", "--",
+            ]
+        argv.extend([
+            "--model", model_bin,
+            "--bearoff", "local-exports/bg_bearoff_c.bin",
+            "--mode", mode_arg,
+            "--broad-positions", str(broad),
+            "--hard-positions", str(hard),
+            "--hard-weight", f"{hard_weight:g}",
+            "--rollout-trials", str(trials),
+            "--rollout-truncate", str(trunc),
+            "--rollout-vr-plies", str(vr_plies),
+            "--threads", str(workers),
+            "--out", out_npz,
+        ])
+        if auto_resume or resume_state_path:
+            argv.append("--resume")
+        if payload.get("checkpoint_every"):
+            argv.extend(["--checkpoint-every", str(max(1, int(float(payload["checkpoint_every"]))))])
+        if metrics_log_path:
+            argv.extend(["--metrics-log", metrics_log_path])
+        if strict_inputs and not (repo_root / model_bin).is_file():
+            errors.append({"code": "missing_input", "message": f"BGNV teacher .bin not found: {model_bin} (run export_bgnv first)"})
+        if broad == 0 and hard > 0:
+            warnings.append({
+                "code": "narrow_subset_trap",
+                "severity": "critical",
+                "message": "`broad_positions=0` trains on a narrow hard-contact subset alone, which causes severe OOD money regression!",
+                "fix": "Mix broad 2-ply positions (weight 1.0) with hard rollout positions (weight 2.0–3.0).",
+            })
+        # Throughput anchored to M4 Pro 14-core measured 2-ply & VR rollout speeds
+        broad_rate = 95.0 * (param_scale ** 0.85) * min(1.0, workers / 14.0) * l2_speed_factor
+        hard_rate = 6.7 * (72.0 / trials) * (param_scale ** 0.85) * min(1.0, workers / 14.0) * l2_speed_factor
+        total_secs = (broad / max(1.0, broad_rate)) + (hard / max(0.2, hard_rate))
+        total_items = max(1, broad + hard)
+        est_items_per_sec = round(total_items / max(1.0, total_secs), 1)
+        wall_clock_hours = round(total_secs / 3600.0, 3)
+        bottleneck = "14-Core Rust 2-Ply & VR Rollouts"
+
+    elif tool == "average_checkpoints":
+        py = _python_bin(repo_root)
+        raw_ckpts = payload.get("ckpts") or []
+        if isinstance(raw_ckpts, str):
+            raw_ckpts = [c.strip() for c in raw_ckpts.split(",") if c.strip()]
+        valid_ckpts: list[str] = []
+        for c in raw_ckpts:
+            cp, cerr = _safe_rel_path(c, repo_root)
+            if cerr:
+                errors.append({"code": "invalid_path", "message": cerr})
+            elif cp:
+                valid_ckpts.append(cp)
+                if strict_inputs and not (repo_root / cp).is_file():
+                    errors.append({"code": "missing_input", "message": f"Checkpoint not found: {cp}"})
+        if len(valid_ckpts) < 2 and strict_inputs:
+            errors.append({"code": "too_few_ckpts", "message": "SWA requires at least 2 checkpoints."})
+        out_pt = save_path or "working_models/swa_avg.pt"
+        argv = [py, str(repo_root / "tools" / "average_checkpoints.py"), *valid_ckpts, "--save", out_pt]
+        wall_clock_hours = 0.003
+        bottleneck = "CPU float64 Weight Averaging"
+
+    elif tool == "variance":
+        backend = str(payload.get("backend") or "neon").strip().lower()
+        if backend not in ("neon", "rust", "ref", "cblas", "torch"):
+            backend = "neon"
+        plies1 = int(float(payload.get("plies1") or 0))
+        plies2 = int(float(payload.get("plies2") or 0))
+        if (plies1 > 0 or plies2 > 0) and backend != "rust":
+            backend = "rust"
+            warnings.append({
+                "code": "rust_required_for_nply",
+                "severity": "warning",
+                "message": "Switched `--backend` to `rust` because multi-ply H2H requires `puretd_rs`.",
+                "fix": "Use `rust` with `workers=10, rust_threads=1, cache_mb=16` on M4 Pro.",
+            })
+        side1, err1 = _safe_rel_path(payload.get("side1") or base_ckpt or "best_models/experimental/cubeful_money_768_768_256_256_256.pt", repo_root)
+        side2, err2 = _safe_rel_path(payload.get("side2") or "best_models/cubeful_money_512_512_256_256.pt", repo_root)
+        ref_p, err3 = _safe_rel_path(
+            payload.get("reference")
+            or ("best_models/cubeless_prob5_512_512_256_256.pt" if is_prob5 else "best_models/cubeful_money_512_512_256_256.pt"),
+            repo_root,
+        )
+        for e in (err1, err2, err3):
+            if e:
+                errors.append({"code": "invalid_path", "message": e})
+        pairs = max(10, min(1_000_000, int(float(payload.get("pairs") or 5000))))
+        use_rust = backend == "rust"
+        py = _python_bin(repo_root, use_rust_venv=use_rust)
+        eval_workers = min(10, workers) if use_rust else workers
+        var_mode = "cubeful-money" if game_mode == "cubeful-money" else "cubeless-money"
+        argv = [
+            py, str(repo_root / "experiments" / "head_to_head" / "variance.py"),
+            "--backend", backend,
+            "--single-pass",
+            "--game-mode", var_mode,
+            "--side1", side1 or "",
+            "--side2", side2 or "",
+            "--reference", ref_p or "",
+            "--pairs", str(pairs),
+            "--workers", str(eval_workers),
+        ]
+        if use_rust:
+            argv.extend(["--rust-threads", "1", "--rust-cache-mb", "16"])
+            if plies1 > 0:
+                argv.extend(["--plies1", str(plies1)])
+            if plies2 > 0:
+                argv.extend(["--plies2", str(plies2)])
+            if plies1 >= 2 or plies2 >= 2:
+                argv.extend(["--rust-preset", "play-2ply"])
+        if metrics_log_path:
+            argv.extend(["--metrics-log", metrics_log_path])
+        if side2 in ("gnubg-ext", "gnubg-ext-full"):
+            gnubg_bin = os.environ.get("GNUBG_CMD") or "/Users/hendrik/.local/bin/gnubg"
+            if Path(gnubg_bin).is_file():
+                env.setdefault("GNUBG_CMD", gnubg_bin)
+        if strict_inputs:
+            for sp in (side1, side2, ref_p):
+                if sp and sp not in ("gnubg-ext", "gnubg-ext-full", "gnubg-nn") and not (repo_root / sp).is_file():
+                    errors.append({"code": "missing_input", "message": f"Model not found: {sp}"})
+
+        prof_key = (
+            ("prob5_2v1" if is_prob5 else "cubeful_2v1")
+            if (plies1 >= 2 or plies2 >= 2)
+            else (
+                ("prob5_vs_gnubg0" if is_prob5 else "cubeful_vs_gnubg0")
+                if (side2 and "gnubg" in side2)
+                else ("prob5_0p" if is_prob5 else "cubeful_0p")
+            )
+        )
+        prof = POWER_PROFILES[prof_key]
+        pps = prof["rust_pairs_per_sec"] if use_rust else (prof["neon_pairs_per_sec"] or prof["rust_pairs_per_sec"])
+        est_items_per_sec = round(pps, 1)
+        wall_clock_hours = round((pairs / max(0.1, pps)) / 3600.0, 4)
+        bottleneck = "Rust 10P-Core VR H2H" if use_rust else "14-Core NEON C-API VR H2H"
+
+    elif tool == "export_bgnv":
+        py = _python_bin(repo_root)
+        in_pt = base_ckpt or "best_models/experimental/cubeful_money_768_768_256_256_256.pt"
+        out_bin = save_path or f"local-exports/{Path(in_pt).stem}.bin"
+        argv = [py, str(repo_root / "tools" / "export_bgnv_stdlib.py"), in_pt, out_bin]
+        if strict_inputs and not (repo_root / in_pt).is_file():
+            errors.append({"code": "missing_input", "message": f"Checkpoint not found: {in_pt}"})
+        wall_clock_hours = 0.001
+        bottleneck = "Pure-Stdlib BGNV Export"
+
+    # Optional macOS caffeinate -i wrapper (prevents sleep during multi-hour runs)
+    if use_caffeinate and sys.platform == "darwin" and shutil.which("caffeinate"):
+        argv = ["caffeinate", "-i", *argv]
+
+    return {
+        "ok": len(errors) == 0,
+        "tool": tool,
+        "argv": argv,
+        "command": _format_cli(argv, env, repo_root),
+        "env": env,
+        "params": params,
+        "hidden_sizes": hidden_sizes,
+        "input_size": input_size,
+        "output_size": output_size,
+        "l2_mb_10t": l2["l2_mb_10t"],
+        "l2_budget_mb": l2["l2_budget_mb"],
+        "l2_pct": l2["l2_pct"],
+        "l2_verdict": l2["l2_verdict"],
+        "chunk_rows": l2["chunk_rows"],
+        "est_ep_per_sec": est_ep_per_sec,
+        "est_items_per_sec": est_items_per_sec,
+        "wall_clock_hours": wall_clock_hours,
+        "wall_clock_label": _format_duration(wall_clock_hours),
+        "bottleneck": bottleneck,
+        "warnings": warnings,
+        "errors": errors,
+        "auto_resume": auto_resume,
+        "save_every_minutes": save_every_minutes,
+    }
+
+
+# ---------------------------------------------------------------------------
+# SSE Broadcaster & Safe Subprocess Manager
+# ---------------------------------------------------------------------------
+
+
+class EventBroadcaster:
+    """Thread-safe fan-out queue for Server-Sent Events (`/api/events`)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._subscribers: list[queue.Queue[tuple[str, dict[str, Any]]]] = []
+
+    def subscribe(self) -> queue.Queue[tuple[str, dict[str, Any]]]:
+        q: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue(maxsize=256)
+        with self._lock:
+            self._subscribers.append(q)
+        return q
+
+    def unsubscribe(self, q: queue.Queue[tuple[str, dict[str, Any]]]) -> None:
+        with self._lock:
+            if q in self._subscribers:
+                self._subscribers.remove(q)
+
+    def publish(self, event_name: str, data: dict[str, Any]) -> None:
+        with self._lock:
+            subs = list(self._subscribers)
+        for q in subs:
+            try:
+                q.put_nowait((event_name, data))
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                    q.put_nowait((event_name, data))
+                except queue.Empty:
+                    pass
+
+
+class JobManager:
+    """Manages allowlisted background jobs with stdout capture, JSONL tailing, and SSE streaming."""
+
+    def __init__(self, repo_root: Path, broadcaster: EventBroadcaster) -> None:
+        self.repo_root = repo_root
+        self.broadcaster = broadcaster
+        self._lock = threading.Lock()
+        self._jobs: dict[str, dict[str, Any]] = {}
+        self._procs: dict[str, subprocess.Popen[str]] = {}
+
+    def snapshot(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            return {k: dict(v) for k, v in self._jobs.items()}
+
+    def active_job(self) -> dict[str, Any] | None:
+        with self._lock:
+            for info in self._jobs.values():
+                if info.get("active"):
+                    return dict(info)
+        return None
+
+    def start_job(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        tool = str(payload.get("tool") or "").strip()
+        if tool not in ALLOWED_TOOLS:
+            return 400, {
+                "ok": False,
+                "error": f"Disallowed tool: {tool!r}",
+                "errors": [{"code": "disallowed_tool", "message": f"Tool {tool!r} is not in allowlist."}],
+            }
+
+        allow_concurrent = bool(payload.get("allow_concurrent", False))
+        with self._lock:
+            if not allow_concurrent and tool in HEAVY_TOOLS:
+                for running in self._jobs.values():
+                    if running.get("active") and running.get("tool") in HEAVY_TOOLS:
+                        return 409, {
+                            "ok": False,
+                            "error": f"Training job `{running['run_id']}` is already running. Stop it before starting another.",
+                            "active_run_id": running["run_id"],
+                        }
+
+        # Generate safe run_id
+        raw_rid = str(payload.get("run_id") or "").strip()
+        if raw_rid:
+            safe_rid = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw_rid)[:64]
+        else:
+            ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+            safe_rid = f"{ts}_{tool}"
+        run_dir = self.repo_root / "runs" / safe_rid
+        if run_dir.exists():
+            safe_rid = f"{safe_rid}_{int(time.time() * 1000) % 10000}"
+            run_dir = self.repo_root / "runs" / safe_rid
+
+        metrics_rel = f"runs/{safe_rid}/metrics.jsonl"
+        est = estimate_job(
+            self.repo_root,
+            payload,
+            metrics_log_path=metrics_rel,
+            strict_inputs=True,
+        )
+        if not est["ok"]:
+            return 400, {
+                "ok": False,
+                "error": est["errors"][0]["message"] if est["errors"] else "Validation failed",
+                "errors": est["errors"],
+            }
+
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (self.repo_root / "working_models").mkdir(parents=True, exist_ok=True)
+        metrics_abs = self.repo_root / metrics_rel
+        log_abs = run_dir / "stdout.log"
+
+        proc_env = os.environ.copy()
+        proc_env.update(est["env"])
+        proc_env["BG_METRICS_LOG"] = str(metrics_abs)
+        proc_env["BG_RUN_ID"] = safe_rid
+        proc_env["PYTHONUNBUFFERED"] = "1"
+
+        try:
+            proc = subprocess.Popen(
+                est["argv"],
+                cwd=str(self.repo_root),
+                env=proc_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            return 500, {"ok": False, "error": f"Failed to launch process: {exc}"}
+
+        started_iso = datetime.now(timezone.utc).isoformat()
+        track = "cubeless_prob5" if (tool == "train_prob5" or payload.get("game_mode") in ("cubeless-money", "cubeless_prob5")) else "cubeful-money"
+        meta = {
+            "run_id": safe_rid,
+            "tool": tool,
+            "status": "running",
+            "active": True,
+            "pid": proc.pid,
+            "stage_id": payload.get("stage_id"),
+            "track": track,
+            "started_at": started_iso,
+            "started_epoch": time.time(),
+            "ended_at": None,
+            "exit_code": None,
+            "command": est["command"],
+            "argv": est["argv"],
+            "env": est["env"],
+            "arch_label": f"{len(est['hidden_sizes'])}L [{','.join(str(x) for x in est['hidden_sizes'])}]",
+            "base_ckpt": payload.get("base_ckpt"),
+            "save_path": payload.get("save_path"),
+            "device": payload.get("device"),
+            "oneply": bool(payload.get("oneply", False)),
+            "metrics_path": str(metrics_abs),
+            "log_path": str(log_abs),
+            "resumed_from": payload.get("resumed_from"),
+            "original_payload": dict(payload),
+        }
+        (run_dir / "job_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+        with self._lock:
+            self._jobs[safe_rid] = meta
+            self._procs[safe_rid] = proc
+
+        self.broadcaster.publish("job_status", {
+            "run_id": safe_rid,
+            "status": "running",
+            "pid": proc.pid,
+            "exit_code": None,
+            "tool": tool,
+            "stage_id": payload.get("stage_id"),
+            "resumed_from": payload.get("resumed_from"),
+            "graceful": False,
+            "ts": started_iso,
+        })
+
+        threading.Thread(
+            target=self._watch_process,
+            args=(safe_rid, proc, log_abs),
+            daemon=True,
+        ).start()
+        threading.Thread(
+            target=self._tail_metrics,
+            args=(safe_rid, metrics_abs),
+            daemon=True,
+        ).start()
+
+        return 201, {
+            "ok": True,
+            "run_id": safe_rid,
+            "pid": proc.pid,
+            "command": est["command"],
+            "argv": est["argv"],
+            "env": est["env"],
+            "metrics_path": metrics_rel,
+            "log_path": f"runs/{safe_rid}/stdout.log",
+            "status": "running",
+        }
+
+    def stop_job(
+        self,
+        run_id: str,
+        *,
+        force: bool = False,
+        timeout_s: float = GRACEFUL_STOP_TIMEOUT_S,
+    ) -> tuple[int, dict[str, Any]]:
+        """Graceful Save & Pause (`SIGTERM` with 20s flush watchdog) or immediate `SIGKILL` (`force=True`)."""
+        with self._lock:
+            proc = self._procs.get(run_id)
+            info = self._jobs.get(run_id)
+        if not info or not proc:
+            return 404, {"ok": False, "error": f"Active job {run_id!r} not found"}
+        if not info.get("active"):
+            return 200, {"ok": True, "run_id": run_id, "status": info.get("status", "stopped"), "forced": force}
+
+        sig = signal.SIGKILL if force else signal.SIGTERM
+        with self._lock:
+            info["stop_requested"] = True
+            info["force_killed"] = bool(force)
+            info["status"] = "killed" if force else "stopping"
+            if not force:
+                info["graceful_stop_timeout_s"] = timeout_s
+
+        try:
+            pgid = os.getpgid(proc.pid)
+            os.killpg(pgid, sig)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            proc.kill() if force else proc.terminate()
+
+        if not force:
+            # Non-blocking watchdog: give the trainer up to timeout_s to flush its interrupt checkpoint
+            def _escalation_watchdog() -> None:
+                deadline = time.monotonic() + max(0.5, float(timeout_s))
+                while time.monotonic() < deadline:
+                    if proc.poll() is not None:
+                        return
+                    time.sleep(0.2)
+                if proc.poll() is None:
+                    with self._lock:
+                        info["force_killed"] = True
+                    try:
+                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
+
+            threading.Thread(target=_escalation_watchdog, daemon=True).start()
+
+        self.broadcaster.publish("job_status", {
+            "run_id": run_id,
+            "status": "killed" if force else "stopping",
+            "pid": proc.pid,
+            "exit_code": None,
+            "tool": info.get("tool"),
+            "stage_id": info.get("stage_id"),
+            "resumed_from": info.get("resumed_from"),
+            "graceful": not force,
+            "timeout_s": 0 if force else timeout_s,
+            "ts": datetime.now(timezone.utc).isoformat(),
+        })
+        return 200, {
+            "ok": True,
+            "run_id": run_id,
+            "status": "killed" if force else "stopping",
+            "forced": force,
+            "timeout_s": 0 if force else timeout_s,
+        }
+
+    def resume_job(self, old_run_id: str, overrides: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
+        """One-click seamless resume of an interrupted/paused run preserving Adam+LR or partial bank."""
+        detail = read_run_detail(self.repo_root, old_run_id, self.snapshot())
+        if detail is None:
+            return 404, {"ok": False, "error": f"Run {old_run_id!r} not found"}
+
+        run = detail["run"]
+        if not run.get("resumable"):
+            return 400, {
+                "ok": False,
+                "error": f"Run {old_run_id!r} is not resumable (status={run.get('status')!r}, no resume state or checkpoint found).",
+            }
+
+        # Recover saved original_payload from job_meta.json if available
+        meta_path = self.repo_root / "runs" / old_run_id / "job_meta.json"
+        orig_payload: dict[str, Any] = {}
+        if meta_path.is_file():
+            try:
+                meta_obj = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(meta_obj.get("original_payload"), dict):
+                    orig_payload = dict(meta_obj["original_payload"])
+            except Exception:
+                pass
+
+        tool = run.get("tool") or orig_payload.get("tool")
+        resume_kind = run.get("resume_kind")
+        resume_state = run.get("resume_state_path")
+
+        payload: dict[str, Any] = {
+            **orig_payload,
+            "tool": tool,
+            "stage_id": run.get("stage_id") or orig_payload.get("stage_id"),
+            "game_mode": (
+                orig_payload.get("game_mode")
+                or ("cubeless-money" if run.get("track") == "cubeless_prob5" else "cubeful-money")
+            ),
+            "save_path": run.get("save_path") or orig_payload.get("save_path"),
+            "device": run.get("device") or orig_payload.get("device") or "mlx",
+            "oneply": bool(run.get("oneply") if run.get("oneply") is not None else orig_payload.get("oneply", False)),
+            "auto_resume": True,
+            "save_every_minutes": orig_payload.get("save_every_minutes", 15.0),
+            "resumed_from": old_run_id,
+        }
+        if resume_kind == "exact_state" and resume_state:
+            payload["resume_state_path"] = resume_state
+            payload.pop("expand", None)
+        elif resume_kind == "partial_bank":
+            payload["auto_resume"] = True
+            if not payload.get("save_path") and resume_state and resume_state.endswith(".partial.npz"):
+                payload["save_path"] = resume_state[:-len(".partial.npz")]
+        elif resume_kind == "checkpoint_only" and resume_state:
+            payload["base_ckpt"] = resume_state
+            payload["expand"] = False
+            payload.pop("resume_state_path", None)
+            if run.get("episodes_remaining") and int(run["episodes_remaining"]) > 0:
+                payload["episodes"] = int(run["episodes_remaining"])
+
+        if overrides and isinstance(overrides, dict):
+            for k in ("caffeinate", "save_every_minutes", "workers", "device", "allow_concurrent"):
+                if k in overrides:
+                    payload[k] = overrides[k]
+
+        status, res = self.start_job(payload)
+        if status == 201:
+            res["resumed_from"] = old_run_id
+            res["resume_kind"] = resume_kind
+            res["resume_state_path"] = resume_state
+        return status, res
+
+    def _watch_process(self, run_id: str, proc: subprocess.Popen[str], log_abs: Path) -> None:
+        try:
+            with log_abs.open("a", encoding="utf-8", buffering=1) as lf:
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    lf.write(line)
+                    text = line.rstrip("\r\n")
+                    self.broadcaster.publish("log", {
+                        "run_id": run_id,
+                        "line": text,
+                        "ts": datetime.now(timezone.utc).isoformat(),
+                    })
+        except Exception:
+            pass
+        rc = proc.wait()
+        ended_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            info = self._jobs.get(run_id)
+            if info:
+                was_stopped = bool(info.get("stop_requested")) or rc in (-signal.SIGTERM, 143)
+                # Detect clean interrupt save from metrics.jsonl or sidecar files
+                interrupted_clean = False
+                m_path = Path(info["metrics_path"]) if info.get("metrics_path") else None
+                if m_path and m_path.is_file():
+                    try:
+                        for raw in reversed(m_path.read_text(encoding="utf-8", errors="replace").splitlines()[-10:]):
+                            ev = json.loads(raw)
+                            if ev.get("event") == "run_end" and ev.get("status") == "interrupted":
+                                interrupted_clean = True
+                                break
+                    except Exception:
+                        pass
+                sp = info.get("save_path")
+                if not interrupted_clean and was_stopped and sp:
+                    if (self.repo_root / f"{sp}.resume.pt").is_file() or (self.repo_root / f"{sp}.partial.npz").is_file():
+                        interrupted_clean = True
+
+                if interrupted_clean:
+                    final_status = "interrupted"
+                elif was_stopped:
+                    final_status = "stopped"
+                else:
+                    final_status = "completed" if rc == 0 else "failed"
+
+                info["active"] = False
+                info["status"] = final_status
+                info["exit_code"] = rc
+                info["ended_at"] = ended_iso
+                meta_path = self.repo_root / "runs" / run_id / "job_meta.json"
+                try:
+                    meta_path.write_text(json.dumps(info, indent=2), encoding="utf-8")
+                except OSError:
+                    pass
+                tool = info.get("tool")
+                stage_id = info.get("stage_id")
+                resumed_from = info.get("resumed_from")
+            else:
+                final_status = "completed" if rc == 0 else "failed"
+                tool = None
+                stage_id = None
+                resumed_from = None
+
+        self.broadcaster.publish("job_status", {
+            "run_id": run_id,
+            "status": final_status,
+            "pid": proc.pid,
+            "exit_code": rc,
+            "tool": tool,
+            "stage_id": stage_id,
+            "resumed_from": resumed_from,
+            "graceful": False,
+            "ts": ended_iso,
+        })
+
+    def _tail_metrics(self, run_id: str, metrics_abs: Path) -> None:
+        offset = 0
+        while True:
+            with self._lock:
+                info = self._jobs.get(run_id)
+                active = bool(info and info.get("active"))
+            if metrics_abs.is_file():
+                try:
+                    with metrics_abs.open("r", encoding="utf-8", errors="replace") as mf:
+                        mf.seek(offset)
+                        while True:
+                            line = mf.readline()
+                            if not line:
+                                break
+                            offset = mf.tell()
+                            s = line.strip()
+                            if not s:
+                                continue
+                            try:
+                                ev = json.loads(s)
+                            except json.JSONDecodeError:
+                                continue
+                            self.broadcaster.publish("metric", {"run_id": run_id, "data": ev})
+                except OSError:
+                    pass
+            if not active:
+                break
+            time.sleep(0.2)
+
+    def shutdown(self) -> None:
+        with self._lock:
+            active_ids = [rid for rid, info in self._jobs.items() if info.get("active")]
+        for rid in active_ids:
+            self.stop_job(rid)

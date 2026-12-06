@@ -1,34 +1,41 @@
 #!/usr/bin/env python3
-"""Distil a student net from a teacher's 0-ply evaluations.
+"""Distil a student net from a teacher's 0-ply evaluations or precomputed ExIt targets.
 
-Rows come from position banks written by tools/collect_positions.py.
-The teacher (one of our own checkpoints, any net type the collector
-supports) labels every row at 0-ply and the student is fit to the labels:
-  prob5 teacher    label = sigmoid + prob5_postprocess of the 5 outputs,
-                   loss = per-output BCE (train_prob5's loss)
-  scalar teacher   label = equity or probability,
-                   loss = MSE (the trainer's td_mse_loss is 0.5*MSE)
-A bank is accepted only if the teacher could have played it (the
-collector's own rule) and its feature width matches.
+Rows come from position banks written by `tools/collect_positions.py` (`enc` +
+optional `tgt`) or native Rust ExIt banks written by `label_bank.rs` (`x`, `tgt`,
+optional `w`, `tag`, `meta`).
 
-Student: `--hidden` builds a fresh net with the teacher's input width,
-encoder, activation and output mode. `--init-from` copies the leading
-prefix of shape-matching hidden layers from a checkpoint of the
-student's class (the head stays fresh). `--resume` continues an
-existing student.
+Modes:
+  - Default (0-ply teacher distillation): `--teacher` labels every row at 0-ply
+    and the student is fit to the teacher's outputs.
+  - ExIt / precomputed targets (`--use-bank-targets`): trains directly on `tgt`
+    from the `.npz` bank(s), skipping the teacher forward pass. When `w` is
+    present in the bank(s), sample-weighted MSE / BCE is used automatically
+    (opt out with `--no-weights`).
 
-The output is a normal checkpoint (TDNetwork.save / ProbNetwork.save)
-that the trainers can --resume. Its train_params record argv, the md5s
-of teacher, banks and init/resume file, and the final validation
-scores. Never overwrites.
+Supports `--device mlx` (compiled MLX Metal GPU forward + weighted loss +
+backward + Adam via `mx.compile`), `--lr-schedule {linear,cosine}`,
+`--grad-clip`, and `--metrics-log PATH`.
+
+The output is a normal checkpoint (`TDNetwork.save` / `ProbNetwork.save`)
+that the trainers can `--resume`. Its `train_params` record provenance and
+final validation scores. Never overwrites.
 
 Usage:
   python tools/distill.py --teacher best_models/cubeless_prob5_512_512_256_256.pt \\
       --init-from best_models/cubeless_prob5_512_512_256_256.pt --hidden 512,512 \\
       --rows bank.npz --epochs 20 --lr 1e-3 --end-lr 1e-5 --out student.pt
+
+  python tools/distill.py --resume working_models/cf_5l.pt --rows exit_bank.npz \\
+      --use-bank-targets --lr-schedule cosine --device mlx --epochs 8 \\
+      --lr 2e-4 --end-lr 1e-5 --out working_models/cf_5l_exit.pt
 """
+from __future__ import annotations
+
 import argparse
 import hashlib
+import json
+import math
 import os
 import sys
 import time
@@ -36,6 +43,13 @@ import time
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
+
+from tools.metrics_log import (
+    InterruptGuard, MetricsLogger, apply_torch_optimizer_state,
+    build_network_from_meta, build_resume_payload, extract_torch_optimizer_state,
+    load_resume_state, remove_resume_state, resume_sidecar_path,
+    save_resume_state, validate_resume_model_meta,
+)
 
 LABEL_CHUNK = 65536
 
@@ -63,29 +77,31 @@ def _describe(net) -> str:
     return f"{type(net).__name__} hidden={net.hidden_sizes} {net.output_mode} {n:,} params"
 
 
-def check_student(teacher, student, what: str) -> None:
-    """The student must read the teacher's rows and mimic its outputs."""
+def check_student(ref_net, student, what: str) -> None:
+    """The student must read the reference net's rows and match its output spec."""
     for attr in ("input_size", "encoder_name", "output_mode"):
-        if getattr(student, attr) != getattr(teacher, attr):
-            raise SystemExit(f"{what}: {attr}={getattr(student, attr)!r}, "
-                             f"teacher has {getattr(teacher, attr)!r}")
+        if getattr(student, attr) != getattr(ref_net, attr):
+            raise SystemExit(
+                f"{what}: {attr}={getattr(student, attr)!r}, "
+                f"expected {getattr(ref_net, attr)!r}"
+            )
 
 
-def build_student(teacher, hidden, init_from):
-    """Fresh student of the teacher's kind; `init_from` copies the
+def build_student(ref_net, hidden, init_from):
+    """Fresh student of `ref_net`'s kind; `init_from` copies the
     leading prefix of shape-matching hidden layers (head fresh)."""
     from model import ProbNetwork, TDNetwork, load_model
-    if teacher.output_mode == "prob5":
-        stu = ProbNetwork(hidden_sizes=hidden, input_size=teacher.input_size,
-                          activation=teacher.activation,
-                          encoder_name=teacher.encoder_name,
-                          raw_logits=teacher.raw_logits)
+    if ref_net.output_mode == "prob5":
+        stu = ProbNetwork(hidden_sizes=hidden, input_size=ref_net.input_size,
+                          activation=ref_net.activation,
+                          encoder_name=ref_net.encoder_name,
+                          raw_logits=ref_net.raw_logits)
         key = lambda i: f"trunk.{2 * i}"
     else:
-        stu = TDNetwork(hidden_sizes=hidden, input_size=teacher.input_size,
-                        activation=teacher.activation,
-                        encoder_name=teacher.encoder_name,
-                        output_mode=teacher.output_mode)
+        stu = TDNetwork(hidden_sizes=hidden, input_size=ref_net.input_size,
+                        activation=ref_net.activation,
+                        encoder_name=ref_net.encoder_name,
+                        output_mode=ref_net.output_mode)
         key = lambda i: f"hidden_layers.{i}"
     n_copied = 0
     if init_from:
@@ -93,7 +109,7 @@ def build_student(teacher, hidden, init_from):
         if type(src) is not type(stu) or src.activation != stu.activation:
             raise SystemExit(f"--init-from {init_from}: must be a {type(stu).__name__} "
                              f"with {stu.activation} activation")
-        check_student(teacher, src, f"--init-from {init_from}")
+        check_student(ref_net, src, f"--init-from {init_from}")
         ss, ds = src.state_dict(), stu.state_dict()
         for i in range(len(hidden)):
             kw, kb = key(i) + ".weight", key(i) + ".bias"
@@ -112,31 +128,145 @@ def build_student(teacher, hidden, init_from):
     return stu
 
 
-def load_rows(paths, teacher, device):
-    """Concatenate the banks' rows onto `device`. Returns (X, md5s)."""
-    import numpy as np
-    import torch
+def _parse_bank_meta(d) -> dict:
+    """Decode optional `meta` field written by `label_bank.rs` (bytes, uint8, or str)."""
+    if "meta" not in d.files:
+        return {}
+    raw = d["meta"]
+    try:
+        if hasattr(raw, "dtype") and raw.dtype.kind == "u":
+            text = bytes(raw.tolist()).decode("utf-8")
+        elif hasattr(raw, "dtype") and raw.dtype.kind == "S":
+            text = bytes(raw.tobytes()).rstrip(b"\x00").decode("utf-8")
+        else:
+            text = str(raw.item() if hasattr(raw, "item") else raw)
+        obj = json.loads(text)
+        return obj if isinstance(obj, dict) else {}
+    except Exception:
+        return {}
+
+
+def _check_bank_mode(ref_net, p: str, d) -> str:
+    """Validate bank mode metadata against `ref_net` and return a display label."""
     from tools.collect_positions import check_game_mode
-    encs, md5s = [], []
-    for p in paths:
-        d = np.load(p)
-        e = d["enc"]
-        if e.ndim != 2 or e.shape[1] != teacher.input_size:
-            raise SystemExit(f"{p}: {e.shape[1] if e.ndim == 2 else '?'} features, "
-                             f"teacher wants {teacher.input_size}")
-        mode = str(d["game_mode"]) if "game_mode" in d.files else "?"
-        if mode != "?":
+    if "game_mode" in d.files:
+        mode = str(d["game_mode"])
+        if mode and mode != "?":
             try:
-                check_game_mode(teacher, mode)
+                check_game_mode(ref_net, mode)
             except SystemExit as err:
-                raise SystemExit(f"{p}: {mode} bank, but the teacher cannot play it ({err})")
-        print(f"rows     {p}: {len(e):,} ({mode}, acting {d['model']})", flush=True)
-        encs.append(torch.from_numpy(e.astype(np.float32, copy=False)).to(device))
-        md5s.append(_md5(p))
-    X = torch.cat(encs, 0) if len(encs) > 1 else encs[0]
+                raise SystemExit(f"{p}: {mode} bank, incompatible with net ({err})")
+        return mode
+    meta = _parse_bank_meta(d)
+    meta_mode = str(meta.get("mode", "")).strip().lower()
+    if meta_mode == "cubeful":
+        if ref_net.output_mode == "prob5" or not ref_net.encoder_name.startswith("cubeful_"):
+            raise SystemExit(f"{p}: cubeful ExIt bank requires a cubeful TDNetwork")
+        return "cubeful-money"
+    if meta_mode == "prob5":
+        if ref_net.output_mode != "prob5":
+            raise SystemExit(f"{p}: prob5 ExIt bank requires a ProbNetwork")
+        return "cubeless-prob5"
+    return meta_mode or "?"
+
+
+def load_rows_np(
+    paths,
+    ref_net,
+    *,
+    use_bank_targets: bool = False,
+    use_weights: bool = False,
+    no_weights: bool = False,
+):
+    """Load bank(s) into NumPy float32 arrays.
+
+    Supports both `tools/collect_positions.py` (`enc`, optional `tgt`) and
+    `label_bank.rs` (`x`, `tgt`, optional `w`, `tag`, `meta`).
+
+    Returns `(X_np, Y_np_or_None, W_np_or_None, md5s)`.
+    """
+    import numpy as np
+
+    is_p5 = ref_net.output_mode == "prob5"
+    encs, tgts, ws, md5s = [], [], [], []
+    has_any_w = False
+
+    for p in paths:
+        with np.load(p, allow_pickle=False) as d:
+            if "enc" in d.files:
+                e = np.asarray(d["enc"], dtype=np.float32)
+            elif "x" in d.files:
+                e = np.asarray(d["x"], dtype=np.float32)
+            else:
+                raise SystemExit(f"{p}: missing 'enc' or 'x' feature array")
+            if e.ndim != 2 or e.shape[1] != ref_net.input_size:
+                raise SystemExit(
+                    f"{p}: {e.shape[1] if e.ndim == 2 else '?'} features, "
+                    f"model wants {ref_net.input_size}"
+                )
+            if not np.isfinite(e).all():
+                raise SystemExit(f"{p}: non-finite values in feature matrix")
+
+            mode = _check_bank_mode(ref_net, p, d)
+            n_rows = len(e)
+
+            if use_bank_targets:
+                if "tgt" not in d.files:
+                    raise SystemExit(f"{p}: --use-bank-targets requires 'tgt' array in .npz")
+                t = np.asarray(d["tgt"], dtype=np.float32)
+                if is_p5:
+                    if t.ndim != 2 or t.shape != (n_rows, 5):
+                        raise SystemExit(
+                            f"{p}: prob5 bank targets must have shape ({n_rows}, 5), got {t.shape}"
+                        )
+                    if not np.isfinite(t).all():
+                        raise SystemExit(f"{p}: non-finite values in 'tgt'")
+                    t = np.clip(t, 0.0, 1.0)
+                else:
+                    if t.ndim == 2 and t.shape == (n_rows, 1):
+                        t = t.reshape(n_rows)
+                    if t.ndim != 1 or t.shape != (n_rows,):
+                        raise SystemExit(
+                            f"{p}: scalar bank targets must have shape ({n_rows},), got {t.shape}"
+                        )
+                    if not np.isfinite(t).all():
+                        raise SystemExit(f"{p}: non-finite values in 'tgt'")
+                tgts.append(t)
+
+            if not no_weights and "w" in d.files:
+                w = np.asarray(d["w"], dtype=np.float32).reshape(-1)
+                if w.shape != (n_rows,):
+                    raise SystemExit(f"{p}: sample weights 'w' shape {w.shape} != ({n_rows},)")
+                if not np.isfinite(w).all() or float(w.min()) < 0.0 or float(w.sum()) <= 0.0:
+                    raise SystemExit(f"{p}: sample weights 'w' must be finite, >= 0, with positive sum")
+                ws.append(w)
+                has_any_w = True
+            else:
+                ws.append(np.ones(n_rows, dtype=np.float32))
+
+            actor = str(d["model"]) if "model" in d.files else _parse_bank_meta(d).get("teacher", "bank")
+            w_tag = " +w" if (not no_weights and "w" in d.files) else ""
+            tgt_tag = " +tgt" if use_bank_targets else ""
+            print(f"rows     {p}: {n_rows:,} ({mode}, {actor}{tgt_tag}{w_tag})", flush=True)
+            encs.append(e)
+            md5s.append(_md5(p))
+
+    if use_weights and not has_any_w:
+        raise SystemExit("--use-weights was set, but none of the input .npz banks contain a 'w' array")
+
+    X = np.concatenate(encs, axis=0) if len(encs) > 1 else encs[0]
     if len(X) == 0:
         raise SystemExit("no rows")
-    return X, md5s
+    Y = (np.concatenate(tgts, axis=0) if len(tgts) > 1 else tgts[0]) if use_bank_targets else None
+    W = (np.concatenate(ws, axis=0) if len(ws) > 1 else ws[0]) if has_any_w else None
+    return X, Y, W, md5s
+
+
+def load_rows(paths, teacher, device):
+    """Backward-compatible helper returning `(X_tensor, md5s)`."""
+    import torch
+    X_np, _, _, md5s = load_rows_np(paths, teacher, use_bank_targets=False, no_weights=True)
+    return torch.from_numpy(X_np).to(device), md5s
 
 
 def teacher_labels(teacher, X, device):
@@ -154,145 +284,613 @@ def teacher_labels(teacher, X, device):
     return torch.cat(outs, 0)
 
 
-def main(argv=None):
+def _lr_at_step(lr0: float, lr1: float, step: int, total: int, schedule: str) -> float:
+    frac = step / max(total - 1, 1)
+    if schedule == "cosine":
+        return lr1 + 0.5 * (lr0 - lr1) * (1.0 + math.cos(math.pi * frac))
+    return lr0 + (lr1 - lr0) * frac
+
+
+def main(argv=None, *, _interrupt_guard=None):
     ap = argparse.ArgumentParser(
-        description="Distil a student net from a teacher's 0-ply labels on "
-                    "position banks from tools/collect_positions.py.")
-    ap.add_argument("--teacher", required=True, help="labelling net (.pt)")
-    g = ap.add_mutually_exclusive_group(required=True)
+        description="Distil a student net from a teacher's 0-ply labels or "
+                    "precomputed ExIt targets (.npz banks).")
+    ap.add_argument("--teacher", default=None,
+                    help="labelling net (.pt); optional with --use-bank-targets + --resume/--init-from")
+    g = ap.add_mutually_exclusive_group(required=False)
     g.add_argument("--hidden", help="fresh student, e.g. 512 or 512,512")
     g.add_argument("--resume", help="continue an existing student (.pt)")
     ap.add_argument("--init-from", default=None,
                     help="with --hidden: copy the leading shape-matching hidden layers "
                          "from this checkpoint")
     ap.add_argument("--rows", nargs="+", required=True, metavar="NPZ",
-                    help="position banks")
+                    help="position banks (.npz)")
+    ap.add_argument("--use-bank-targets", action="store_true",
+                    help="train directly on precomputed 'tgt' in .npz banks "
+                         "(skips teacher forward; compatible with label_bank.rs)")
+    ap.add_argument("--use-weights", action="store_true",
+                    help="require and apply per-row sample weights 'w' from .npz "
+                         "(by default 'w' is applied automatically whenever present)")
+    ap.add_argument("--no-weights", action="store_true",
+                    help="ignore per-row sample weights 'w' even when present in .npz")
     ap.add_argument("--epochs", type=int, default=20)
-    ap.add_argument("--lr", type=float, default=1e-3, help="Adam, linear to --end-lr")
-    ap.add_argument("--end-lr", type=float, default=1e-5)
+    ap.add_argument("--lr", type=float, default=1e-3, help="Adam starting LR")
+    ap.add_argument("--end-lr", type=float, default=1e-5, help="Adam ending LR")
+    ap.add_argument("--lr-schedule", choices=("linear", "cosine"), default="linear",
+                    help="per-step LR decay schedule (default: linear)")
+    ap.add_argument("--grad-clip", type=float, default=None,
+                    help="max gradient L2 norm (default: 1.0 with --use-bank-targets, "
+                         "else disabled; 0 disables)")
     ap.add_argument("--batch", type=int, default=2048)
     ap.add_argument("--val-frac", type=float, default=0.02,
                     help="held-out fraction for the validation report; 0 = none")
-    ap.add_argument("--device", default=None, help="default: cuda if available, else cpu")
+    ap.add_argument("--device", default=None,
+                    help="default: cuda if available, else cpu; pass 'mlx' for Apple Silicon MLX GPU")
     ap.add_argument("--rows-on-cpu", action="store_true",
                     help="keep the rows in host memory and copy each minibatch to --device "
                          "(for banks that do not fit in VRAM)")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--save-every-minutes", type=float, default=15.0, metavar="MIN",
+                    help="Time-based autosave interval in minutes (writes checkpoint + "
+                         ".resume.pt sidecar; 0 disables)")
+    ap.add_argument("--resume-state", default=None, metavar="PATH",
+                    help="Resume weights, Adam optimizer state, and exact LR/epoch "
+                         "schedule from a .resume.pt sidecar")
+    ap.add_argument("--auto-resume", action="store_true",
+                    help="Automatically resume from <out>.resume.pt if it exists")
+    ap.add_argument("--metrics-log", default=None,
+                    help="Path to write JSONL telemetry (or set BG_METRICS_LOG)")
     ap.add_argument("--out", required=True)
     a = ap.parse_args(argv)
+
     if a.epochs < 1 or a.batch < 1:
         raise SystemExit("--epochs and --batch must be >= 1")
     if not 0 <= a.val_frac < 1:
         raise SystemExit("--val-frac must be in [0, 1)")
     if a.init_from and not a.hidden:
         raise SystemExit("--init-from needs --hidden")
+    if a.use_weights and a.no_weights:
+        raise SystemExit("--use-weights and --no-weights are mutually exclusive")
+    if not a.use_bank_targets and not a.teacher:
+        raise SystemExit("--teacher is required unless --use-bank-targets is set")
+    if not (a.hidden or a.resume or a.resume_state):
+        raise SystemExit("one of --hidden, --resume, or --resume-state is required")
+    if a.use_bank_targets and not a.teacher and not (a.resume or a.init_from or a.resume_state):
+        raise SystemExit("--use-bank-targets without --teacher requires --resume, --init-from, or --resume-state")
     if os.path.exists(a.out):
         raise SystemExit(f"refusing to overwrite {a.out}")
+
     import numpy as np
     import torch
     import torch.nn.functional as F
     from model import load_model, prob5_postprocess, prob5_to_equity
+    from trainer import _unique_ckpt_path
 
-    dev = torch.device(a.device or ("cuda" if torch.cuda.is_available() else "cpu"))
-    xdev = torch.device("cpu") if a.rows_on_cpu else dev
+    raw_dev = a.device or ("cuda" if torch.cuda.is_available() else "cpu")
+    use_mlx = (str(raw_dev).lower() == "mlx")
+    dev = torch.device("cpu") if use_mlx else torch.device(raw_dev)
+    xdev = torch.device("cpu") if (a.rows_on_cpu or use_mlx) else dev
+
+    if a.grad_clip is None:
+        clip_val = 1.0 if a.use_bank_targets else None
+    else:
+        clip_val = float(a.grad_clip) if a.grad_clip > 0.0 else None
+
     torch.manual_seed(a.seed)
-    teacher = load_model(a.teacher).to(dev).eval()
-    is_p5 = teacher.output_mode == "prob5"
-    print(f"teacher  {a.teacher}: {_describe(teacher)}; device {dev}")
+
+    teacher = None
+    if a.teacher:
+        teacher = load_model(a.teacher).to(dev).eval()
+        ref_net = teacher
+        print(f"teacher  {a.teacher}: {_describe(teacher)}; device {raw_dev}")
+    elif a.resume:
+        ref_net = load_model(a.resume)
+        print(f"bank-tgt mode (no teacher); reference from --resume {a.resume}; device {raw_dev}")
+    elif a.init_from:
+        ref_net = load_model(a.init_from)
+        print(f"bank-tgt mode (no teacher); reference from --init-from {a.init_from}; device {raw_dev}")
+    else:
+        _pre_rs = load_resume_state(a.resume_state)
+        ref_net = build_network_from_meta(_pre_rs["model_meta"])
+        print(f"bank-tgt mode (no teacher); reference from --resume-state {a.resume_state}; device {raw_dev}")
+
+    is_p5 = ref_net.output_mode == "prob5"
     if a.resume:
         stu = load_model(a.resume)
-        check_student(teacher, stu, f"--resume {a.resume}")
+        check_student(ref_net, stu, f"--resume {a.resume}")
         print(f"student  {a.resume}: {_describe(stu)} (resumed)")
+    elif a.hidden:
+        stu = build_student(ref_net, parse_hidden(a.hidden), a.init_from)
     else:
-        stu = build_student(teacher, parse_hidden(a.hidden), a.init_from)
-    stu = stu.to(dev)
+        _pre_rs = load_resume_state(a.resume_state)
+        stu = build_network_from_meta(_pre_rs["model_meta"])
+        print(f"student  from --resume-state {a.resume_state}: {_describe(stu)}")
 
-    X, rows_md5 = load_rows(a.rows, teacher, xdev)
-    n = len(X)
-    t0 = time.time()
-    Y = teacher_labels(teacher, X, dev)
+    sidecar_path = resume_sidecar_path(a.out)
+    resume_state = None
+    resume_state_src = None
+    if a.resume_state:
+        resume_state_src = a.resume_state
+    elif a.auto_resume and os.path.isfile(sidecar_path):
+        resume_state_src = sidecar_path
+
+    start_epoch = 0
+    prior_elapsed_s = 0.0
+    if resume_state_src:
+        resume_state = load_resume_state(resume_state_src)
+        validate_resume_model_meta(stu, resume_state, resume_state_src)
+        stu.load_state_dict(resume_state["model_state_dict"])
+        _rs = resume_state.get("schedule") or {}
+        start_epoch = int(_rs.get("epoch_done", 0))
+        prior_elapsed_s = float(_rs.get("elapsed_s", 0.0))
+        print(
+            f"resumed  sidecar {resume_state_src}: epoch {start_epoch}/{a.epochs}, "
+            f"opt_step={(resume_state.get('optimizer_state') or {}).get('step', 0)}",
+            flush=True,
+        )
+
+    X_np, Y_np, W_np, rows_md5 = load_rows_np(
+        a.rows,
+        ref_net,
+        use_bank_targets=a.use_bank_targets,
+        use_weights=a.use_weights,
+        no_weights=a.no_weights,
+    )
+    use_w = W_np is not None
+    n = len(X_np)
+
+    t0 = time.perf_counter()
+    if a.use_bank_targets:
+        assert Y_np is not None
+    else:
+        X_for_lbl = torch.from_numpy(X_np).to(xdev)
+        Y_t = teacher_labels(teacher, X_for_lbl, dev)
+        Y_np = Y_t.detach().cpu().numpy()
+        del X_for_lbl, Y_t
+
     rng = np.random.default_rng(a.seed)
-    perm = torch.from_numpy(rng.permutation(n)).to(xdev)
+    perm_np = rng.permutation(n)
     nv = int(a.val_frac * n)
-    vi, ti = perm[:nv], perm[nv:]
-    if len(ti) == 0:
+    vi_np, ti_np = perm_np[:nv], perm_np[nv:]
+    if len(ti_np) == 0:
         raise SystemExit("no training rows left after the validation split")
-    print(f"labels   {n:,} rows in {time.time() - t0:.1f}s; train {len(ti):,} val {nv:,}",
-          flush=True)
-    unit = "mP" if teacher.output_mode == "probability" else "mEq"
-
-    def loss_fn(pred, y):
-        if is_p5:
-            if stu.raw_logits:
-                return F.binary_cross_entropy_with_logits(pred, y)
-            return F.binary_cross_entropy(pred, y)
-        return F.mse_loss(pred, y)
-
-    def evaluate():
-        """(val loss, mean |student - teacher| x 1000) on the held-out rows."""
-        if nv == 0:
-            return float("nan"), float("nan")
-        stu.eval()
-        ls = ae = 0.0
-        with torch.no_grad():
-            for i in range(0, nv, LABEL_CHUNK):
-                idx = vi[i:i + LABEL_CHUNK]
-                p, y = stu(X[idx].to(dev)), Y[idx]
-                ls += float(loss_fn(p, y)) * len(idx)
-                if is_p5:
-                    if stu.raw_logits:
-                        p = torch.sigmoid(p)
-                    p, y = prob5_to_equity(prob5_postprocess(p)), prob5_to_equity(y)
-                ae += float((p - y).abs().sum())
-        stu.train()
-        return ls / nv, 1000.0 * ae / nv
-
-    opt = torch.optim.Adam(stu.parameters(), lr=a.lr)
-    steps_per_epoch = (len(ti) + a.batch - 1) // a.batch
+    lbl_src = "bank targets" if a.use_bank_targets else "teacher 0-ply"
+    print(
+        f"labels   {n:,} rows ({lbl_src}, weights={'on' if use_w else 'off'}, "
+        f"sched={a.lr_schedule}, clip={clip_val}) in {time.perf_counter() - t0:.1f}s; "
+        f"train {len(ti_np):,} val {nv:,}",
+        flush=True,
+    )
+    unit = "mP" if ref_net.output_mode == "probability" else "mEq"
+    steps_per_epoch = (len(ti_np) + a.batch - 1) // a.batch
     total = steps_per_epoch * a.epochs
-    order_gen = torch.Generator().manual_seed(a.seed)
-    step = 0
-    lr = a.lr
-    val0, mae0 = evaluate()
-    print(f"epoch   0/{a.epochs}  val_loss={val0:.5f}  mae={mae0:.1f} {unit}", flush=True)
-    t0 = time.time()
-    for ep in range(1, a.epochs + 1):
-        order = ti[torch.randperm(len(ti), generator=order_gen).to(xdev)]
-        run = 0.0
-        for i in range(0, len(order), a.batch):
-            lr = a.lr + (a.end_lr - a.lr) * step / max(total - 1, 1)
-            for pg in opt.param_groups:
-                pg["lr"] = lr
-            idx = order[i:i + a.batch]
-            loss = loss_fn(stu(X[idx].to(dev)), Y[idx])
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
-            opt.step()
-            run += float(loss) * len(idx)
-            step += 1
-        val, mae = evaluate()
-        el = time.time() - t0
-        print(f"epoch {ep:3d}/{a.epochs}  lr={lr:.2e}  train={run / len(ti):.5f}  "
-              f"val_loss={val:.5f}  mae={mae:.1f} {unit}  {el:.0f}s "
-              f"(eta {el / ep * (a.epochs - ep):.0f}s)", flush=True)
 
     args_list = sys.argv[1:] if argv is None else list(argv)
-    tp = {"argv": " ".join(["tools/distill.py", *args_list]),
-          "teacher": os.path.basename(a.teacher), "teacher_md5": _md5(a.teacher),
-          "rows": [os.path.basename(p) for p in a.rows], "rows_md5": rows_md5,
-          "n_rows": n, "n_train": len(ti), "n_val": nv,
-          "epochs": a.epochs, "lr": a.lr, "end_lr": a.end_lr, "batch": a.batch,
-          "seed": a.seed, "val_loss": val, "val_mae": mae, "val_mae_unit": unit}
-    for k in ("init_from", "resume"):
-        if getattr(a, k):
-            tp[k] = os.path.basename(getattr(a, k))
-            tp[k + "_md5"] = _md5(getattr(a, k))
-    os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
-    if os.path.exists(a.out):
-        raise SystemExit(f"refusing to overwrite {a.out}")
-    stu.cpu().save(a.out, train_params=tp)
-    print(f"saved    {a.out}  val_loss={val:.5f}  mae={mae:.1f} {unit}")
-    return {"val_loss0": val0, "val_mae0": mae0, "val_loss": val, "val_mae": mae}
+    mlog = MetricsLogger(a.metrics_log, tool="distill")
+    mlog.run_start(
+        game_mode="cubeless-prob5" if is_p5 else (
+            "cubeful-money" if ref_net.encoder_name.startswith("cubeful_") else ref_net.output_mode
+        ),
+        output_mode=ref_net.output_mode,
+        hidden_sizes=list(stu.hidden_sizes),
+        input_size=stu.input_size,
+        encoder=stu.encoder_name,
+        device=raw_dev,
+        total_epochs=a.epochs,
+        train_rows=int(len(ti_np)),
+        val_rows=int(nv),
+        batch_size=a.batch,
+        lr=a.lr,
+        end_lr=a.end_lr,
+        lr_schedule=a.lr_schedule,
+        grad_clip=clip_val,
+        use_bank_targets=a.use_bank_targets,
+        use_weights=use_w,
+        base_ckpt=a.resume or a.init_from or a.teacher,
+        save_path=a.out,
+        resumed_from=resume_state_src,
+        resumed_epochs=start_epoch,
+        argv=["tools/distill.py", *args_list],
+    )
+
+    def _base_train_params(cur_val: float, cur_mae: float) -> dict:
+        tp_d = {
+            "argv": " ".join(["tools/distill.py", *args_list]),
+            "rows": [os.path.basename(p) for p in a.rows],
+            "rows_md5": rows_md5,
+            "n_rows": n,
+            "n_train": int(len(ti_np)),
+            "n_val": int(nv),
+            "epochs": a.epochs,
+            "lr": a.lr,
+            "end_lr": a.end_lr,
+            "lr_schedule": a.lr_schedule,
+            "grad_clip": clip_val,
+            "use_bank_targets": bool(a.use_bank_targets),
+            "use_weights": bool(use_w),
+            "device": raw_dev,
+            "batch": a.batch,
+            "seed": a.seed,
+            "val_loss": cur_val,
+            "val_mae": cur_mae,
+            "val_mae_unit": unit,
+        }
+        if a.teacher:
+            tp_d["teacher"] = os.path.basename(a.teacher)
+            tp_d["teacher_md5"] = _md5(a.teacher)
+        for k in ("init_from", "resume"):
+            if getattr(a, k):
+                tp_d[k] = os.path.basename(getattr(a, k))
+                tp_d[k + "_md5"] = _md5(getattr(a, k))
+        if resume_state_src:
+            tp_d["resumed_from_state"] = os.path.basename(resume_state_src)
+        return tp_d
+
+    t0_train = time.perf_counter()
+    order_gen = torch.Generator().manual_seed(a.seed)
+    for _ in range(start_epoch):
+        torch.randperm(len(ti_np), generator=order_gen)
+    val = mae = float("nan")
+    val0 = mae0 = float("nan")
+    interrupted = False
+    interrupt_ckpt = None
+    last_ep_done = start_epoch
+    autosave_interval_s = (
+        float(a.save_every_minutes) * 60.0
+        if (a.save_every_minutes and a.save_every_minutes > 0.0)
+        else 0.0
+    )
+
+    from contextlib import nullcontext
+    guard_ctx = nullcontext(_interrupt_guard) if _interrupt_guard is not None else InterruptGuard("distill")
+
+    try:
+        with guard_ctx as iguard:
+            if use_mlx:
+                from mlx_trainer import MlxDistillTrainer
+
+                W_all = W_np if use_w else np.ones(n, dtype=np.float32)
+                X_tr, Y_tr, W_tr = X_np[ti_np], Y_np[ti_np], W_all[ti_np]
+                X_val, Y_val, W_val = X_np[vi_np], Y_np[vi_np], W_all[vi_np]
+
+                mlx_tr = MlxDistillTrainer(
+                    stu,
+                    lr=a.lr,
+                    end_lr=a.end_lr,
+                    total_steps=total,
+                    lr_schedule=a.lr_schedule,
+                    grad_clip=clip_val,
+                )
+                if resume_state is not None and resume_state.get("optimizer_state"):
+                    mlx_tr.load_optimizer_state(resume_state["optimizer_state"])
+                print(f"  MLX GPU distill: ON (mx.compile, eval_every={mlx_tr.eval_every})", flush=True)
+                val0, mae0 = mlx_tr.evaluate(X_val, Y_val, W_val, chunk_size=LABEL_CHUNK)
+                val, mae = val0, mae0
+                print(f"epoch {start_epoch:3d}/{a.epochs}  val_loss={val0:.5f}  mae={mae0:.1f} {unit}", flush=True)
+                t0_train = time.perf_counter()
+                last_autosave_t = t0_train
+
+                def _save_mlx_sidecar(ckpt_p: str, ep_done: int, el_total: float) -> str:
+                    mlx_tr.sync_to_torch(stu)
+                    tp_snap = _base_train_params(val, mae)
+                    stu.cpu().save(ckpt_p, train_params=tp_snap)
+                    payload = build_resume_payload(
+                        tool="distill",
+                        net=stu,
+                        optimizer_state=mlx_tr.export_optimizer_state(),
+                        schedule={
+                            "epoch_done": int(ep_done),
+                            "total_epochs": int(a.epochs),
+                            "episodes_done": int(ep_done),
+                            "total_episodes": int(a.epochs),
+                            "step_done": int(ep_done * steps_per_epoch),
+                            "lr": float(a.lr),
+                            "end_lr": float(a.end_lr),
+                            "lr_schedule": a.lr_schedule,
+                            "batch_size": int(a.batch),
+                            "grad_clip": clip_val,
+                            "seed": int(a.seed),
+                            "elapsed_s": float(el_total),
+                        },
+                        paths={
+                            "save_path": a.out,
+                            "latest_ckpt": ckpt_p,
+                            "metrics_log": mlog.path,
+                            "run_id": mlog.run_id,
+                            "argv": ["tools/distill.py", *args_list],
+                        },
+                        train_params=tp_snap,
+                    )
+                    return save_resume_state(sidecar_path, payload)
+
+                for ep in range(start_epoch + 1, a.epochs + 1):
+                    order_np = torch.randperm(len(ti_np), generator=order_gen).numpy()
+                    train_loss = mlx_tr.train_epoch(X_tr, Y_tr, W_tr, order_np, a.batch)
+                    val, mae = mlx_tr.evaluate(X_val, Y_val, W_val, chunk_size=LABEL_CHUNK)
+                    cur_lr = mlx_tr.current_lr()
+                    last_ep_done = ep
+                    el = prior_elapsed_s + (time.perf_counter() - t0_train)
+                    eta = el / ep * (a.epochs - ep)
+                    print(
+                        f"epoch {ep:3d}/{a.epochs}  lr={cur_lr:.2e}  train={train_loss:.5f}  "
+                        f"val_loss={val:.5f}  mae={mae:.1f} {unit}  {el:.1f}s "
+                        f"(eta {eta:.0f}s)",
+                        flush=True,
+                    )
+                    mlog.epoch(
+                        epoch=ep,
+                        total_epochs=a.epochs,
+                        loss=float(train_loss),
+                        val_loss=float(val),
+                        val_mae=float(mae),
+                        val_mae_unit=unit,
+                        lr=float(cur_lr),
+                        elapsed_s=round(el, 3),
+                        eta_s=round(eta, 2),
+                        train_rows=int(len(ti_np)),
+                        val_rows=int(nv),
+                    )
+                    if iguard.requested and ep < a.epochs:
+                        interrupted = True
+                        os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
+                        _root, _ext = os.path.splitext(a.out)
+                        interrupt_ckpt = _unique_ckpt_path(f"{_root}_interrupt_ep{ep}{_ext or '.pt'}")
+                        saved_sc = _save_mlx_sidecar(interrupt_ckpt, ep, el)
+                        print(f"  -> interrupt checkpoint saved: {interrupt_ckpt} (resume state: {saved_sc})", flush=True)
+                        mlog.checkpoint(path=interrupt_ckpt, epoch=ep, episodes=ep, kind="interrupt", resume_state_path=saved_sc)
+                        break
+                    if (
+                        autosave_interval_s > 0.0
+                        and (time.perf_counter() - last_autosave_t) >= autosave_interval_s
+                        and ep < a.epochs
+                    ):
+                        os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
+                        _root, _ext = os.path.splitext(a.out)
+                        as_ckpt = _unique_ckpt_path(f"{_root}_autosave_ep{ep}{_ext or '.pt'}")
+                        saved_sc = _save_mlx_sidecar(as_ckpt, ep, el)
+                        print(f"  -> timed autosave: {as_ckpt} (resume state: {saved_sc})", flush=True)
+                        mlog.checkpoint(path=as_ckpt, epoch=ep, episodes=ep, kind="autosave", resume_state_path=saved_sc)
+                        last_autosave_t = time.perf_counter()
+
+                if not interrupted:
+                    mlx_tr.sync_to_torch(stu)
+            else:
+                stu = stu.to(dev)
+                X = torch.from_numpy(X_np).to(xdev)
+                Y = torch.from_numpy(Y_np).to(dev)
+                W = torch.from_numpy(W_np).to(dev) if use_w else None
+                vi = torch.from_numpy(vi_np).to(xdev)
+                ti = torch.from_numpy(ti_np).to(xdev)
+                vi_dev = vi.to(dev) if xdev != dev else vi
+
+                def loss_fn(pred, y, w=None):
+                    if is_p5:
+                        if stu.raw_logits:
+                            elem = F.binary_cross_entropy_with_logits(pred, y, reduction="none")
+                        else:
+                            elem = F.binary_cross_entropy(pred, y, reduction="none")
+                        per_row = elem.mean(dim=-1)
+                    else:
+                        per_row = (pred - y) ** 2
+                    if w is None:
+                        return per_row.mean()
+                    return (per_row * w).sum() / w.sum().clamp_min(1e-12)
+
+                def evaluate():
+                    """(val loss, mean |student - target| x 1000) on the held-out rows."""
+                    if nv == 0:
+                        return float("nan"), float("nan")
+                    stu.eval()
+                    ls = wt = ae = 0.0
+                    with torch.no_grad():
+                        for i in range(0, nv, LABEL_CHUNK):
+                            idx_x = vi[i:i + LABEL_CHUNK]
+                            idx_y = vi_dev[i:i + LABEL_CHUNK]
+                            p = stu(X[idx_x].to(dev))
+                            y = Y[idx_y]
+                            if W is not None:
+                                wb = W[idx_y]
+                                w_sum = float(wb.sum())
+                                ls += float(loss_fn(p, y, wb)) * w_sum
+                                wt += w_sum
+                            else:
+                                ls += float(loss_fn(p, y)) * len(idx_x)
+                                wt += len(idx_x)
+                            if is_p5:
+                                if stu.raw_logits:
+                                    p = torch.sigmoid(p)
+                                p, y = prob5_to_equity(prob5_postprocess(p)), prob5_to_equity(y)
+                            ae += float((p - y).abs().sum())
+                    stu.train()
+                    return ls / max(wt, 1e-12), 1000.0 * ae / nv
+
+                opt = torch.optim.Adam(stu.parameters(), lr=a.lr)
+                if resume_state is not None and resume_state.get("optimizer_state"):
+                    apply_torch_optimizer_state(opt, stu, resume_state["optimizer_state"])
+                step = (
+                    int((resume_state.get("schedule") or {}).get("step_done", start_epoch * steps_per_epoch))
+                    if resume_state is not None else 0
+                )
+                lr = _lr_at_step(a.lr, a.end_lr, step, total, a.lr_schedule)
+                val0, mae0 = evaluate()
+                val, mae = val0, mae0
+                print(f"epoch {start_epoch:3d}/{a.epochs}  val_loss={val0:.5f}  mae={mae0:.1f} {unit}", flush=True)
+                t0_train = time.perf_counter()
+                last_autosave_t = t0_train
+
+                def _save_torch_sidecar(ckpt_p: str, ep_done: int, step_done: int, el_total: float) -> str:
+                    tp_snap = _base_train_params(val, mae)
+                    stu_state_cpu = {k: v.detach().cpu().clone() for k, v in stu.state_dict().items()}
+                    # Save pure checkpoint on CPU without mutating live device placement.
+                    from model import ProbNetwork, TDNetwork
+                    if is_p5:
+                        snap = ProbNetwork(
+                            hidden_sizes=stu.hidden_sizes, input_size=stu.input_size,
+                            activation=stu.activation, encoder_name=stu.encoder_name,
+                            raw_logits=stu.raw_logits,
+                        )
+                    else:
+                        snap = TDNetwork(
+                            hidden_sizes=stu.hidden_sizes, input_size=stu.input_size,
+                            activation=stu.activation, encoder_name=stu.encoder_name,
+                            output_mode=stu.output_mode,
+                        )
+                    snap.load_state_dict(stu_state_cpu)
+                    snap.save(ckpt_p, train_params=tp_snap)
+                    payload = build_resume_payload(
+                        tool="distill",
+                        net=snap,
+                        optimizer_state=extract_torch_optimizer_state(opt, stu),
+                        schedule={
+                            "epoch_done": int(ep_done),
+                            "total_epochs": int(a.epochs),
+                            "episodes_done": int(ep_done),
+                            "total_episodes": int(a.epochs),
+                            "step_done": int(step_done),
+                            "lr": float(a.lr),
+                            "end_lr": float(a.end_lr),
+                            "lr_schedule": a.lr_schedule,
+                            "batch_size": int(a.batch),
+                            "grad_clip": clip_val,
+                            "seed": int(a.seed),
+                            "elapsed_s": float(el_total),
+                        },
+                        paths={
+                            "save_path": a.out,
+                            "latest_ckpt": ckpt_p,
+                            "metrics_log": mlog.path,
+                            "run_id": mlog.run_id,
+                            "argv": ["tools/distill.py", *args_list],
+                        },
+                        train_params=tp_snap,
+                    )
+                    return save_resume_state(sidecar_path, payload)
+
+                for ep in range(start_epoch + 1, a.epochs + 1):
+                    order = ti[torch.randperm(len(ti), generator=order_gen).to(xdev)]
+                    run = 0.0
+                    for i in range(0, len(order), a.batch):
+                        lr = _lr_at_step(a.lr, a.end_lr, step, total, a.lr_schedule)
+                        for pg in opt.param_groups:
+                            pg["lr"] = lr
+                        idx_x = order[i:i + a.batch]
+                        idx_y = idx_x.to(dev) if xdev != dev else idx_x
+                        wb = W[idx_y] if W is not None else None
+                        loss = loss_fn(stu(X[idx_x].to(dev)), Y[idx_y], wb)
+                        opt.zero_grad(set_to_none=True)
+                        loss.backward()
+                        if clip_val is not None:
+                            torch.nn.utils.clip_grad_norm_(stu.parameters(), clip_val)
+                        opt.step()
+                        run += float(loss.detach()) * len(idx_x)
+                        step += 1
+                    train_loss = run / len(ti)
+                    val, mae = evaluate()
+                    last_ep_done = ep
+                    el = prior_elapsed_s + (time.perf_counter() - t0_train)
+                    eta = el / ep * (a.epochs - ep)
+                    print(
+                        f"epoch {ep:3d}/{a.epochs}  lr={lr:.2e}  train={train_loss:.5f}  "
+                        f"val_loss={val:.5f}  mae={mae:.1f} {unit}  {el:.1f}s "
+                        f"(eta {eta:.0f}s)",
+                        flush=True,
+                    )
+                    mlog.epoch(
+                        epoch=ep,
+                        total_epochs=a.epochs,
+                        loss=float(train_loss),
+                        val_loss=float(val),
+                        val_mae=float(mae),
+                        val_mae_unit=unit,
+                        lr=float(lr),
+                        elapsed_s=round(el, 3),
+                        eta_s=round(eta, 2),
+                        train_rows=int(len(ti)),
+                        val_rows=int(nv),
+                    )
+                    if iguard.requested and ep < a.epochs:
+                        interrupted = True
+                        os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
+                        _root, _ext = os.path.splitext(a.out)
+                        interrupt_ckpt = _unique_ckpt_path(f"{_root}_interrupt_ep{ep}{_ext or '.pt'}")
+                        saved_sc = _save_torch_sidecar(interrupt_ckpt, ep, step, el)
+                        print(f"  -> interrupt checkpoint saved: {interrupt_ckpt} (resume state: {saved_sc})", flush=True)
+                        mlog.checkpoint(path=interrupt_ckpt, epoch=ep, episodes=ep, kind="interrupt", resume_state_path=saved_sc)
+                        break
+                    if (
+                        autosave_interval_s > 0.0
+                        and (time.perf_counter() - last_autosave_t) >= autosave_interval_s
+                        and ep < a.epochs
+                    ):
+                        os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
+                        _root, _ext = os.path.splitext(a.out)
+                        as_ckpt = _unique_ckpt_path(f"{_root}_autosave_ep{ep}{_ext or '.pt'}")
+                        saved_sc = _save_torch_sidecar(as_ckpt, ep, step, el)
+                        print(f"  -> timed autosave: {as_ckpt} (resume state: {saved_sc})", flush=True)
+                        mlog.checkpoint(path=as_ckpt, epoch=ep, episodes=ep, kind="autosave", resume_state_path=saved_sc)
+                        last_autosave_t = time.perf_counter()
+
+        if interrupted:
+            el_int = time.perf_counter() - t0_train
+            print(
+                f"Interrupted cleanly at epoch {last_ep_done}/{a.epochs}. "
+                f"Resume with --auto-resume or --resume-state {sidecar_path}",
+                flush=True,
+            )
+            mlog.run_end(
+                status="interrupted",
+                elapsed_s=round(el_int, 3),
+                epoch_done=last_ep_done,
+                episodes_done=last_ep_done,
+                resume_state_path=sidecar_path,
+                final_checkpoint=interrupt_ckpt,
+            )
+            return {
+                "interrupted": True,
+                "epoch_done": last_ep_done,
+                "val_loss0": val0,
+                "val_mae0": mae0,
+                "val_loss": val,
+                "val_mae": mae,
+                "interrupt_ckpt": interrupt_ckpt,
+                "resume_state_path": sidecar_path,
+            }
+
+        tp = _base_train_params(val, mae)
+        os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
+        final_out = _unique_ckpt_path(a.out)
+        stu.cpu().save(final_out, train_params=tp)
+        remove_resume_state(sidecar_path)
+        if resume_state_src and resume_state_src != sidecar_path:
+            remove_resume_state(resume_state_src)
+        if final_out != a.out:
+            print(f"NOTE: {a.out} appeared during training -- saved to {final_out} instead (never overwrite).")
+        print(f"saved    {final_out}  val_loss={val:.5f}  mae={mae:.1f} {unit}")
+        mlog.checkpoint(path=final_out, epoch=a.epochs, kind="final")
+        mlog.run_end(
+            status="ok",
+            elapsed_s=round(time.perf_counter() - t0_train, 3),
+            epochs=a.epochs,
+            val_loss=val,
+            val_mae=mae,
+            final_checkpoint=final_out,
+        )
+        return {
+            "val_loss0": val0,
+            "val_mae0": mae0,
+            "val_loss": val,
+            "val_mae": mae,
+            "saved_path": final_out,
+        }
+    except BaseException as e:
+        mlog.run_end(
+            status="error",
+            elapsed_s=round(time.perf_counter() - t0_train, 3),
+            error=str(e),
+        )
+        raise
+    finally:
+        mlog.close()
 
 
 if __name__ == "__main__":

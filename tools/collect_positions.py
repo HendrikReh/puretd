@@ -29,13 +29,18 @@ import multiprocessing as mp
 import os
 import random
 import sys
+import tempfile
 import time
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
+from c_api.puretd_py import BACKENDS as CAPI_BACKENDS, PLAY_BACKEND as DEFAULT_C_COLLECT_BACKEND
+from tools.metrics_log import MetricsLogger
+
 GAME_MODES = ("dmp", "cubeless-money", "cubeful-money", "cubeless-prob5")
+_C_COLLECT_ENCODERS = ("perspective196", "cubeful_perspective196")
 
 
 def derive_game_mode(net) -> str:
@@ -117,6 +122,115 @@ def _worker(args):
     return np.concatenate(encs, 0), np.concatenate(tgts, 0), n_disc, len(encs)
 
 
+def _c_collect_reason(net, game_mode: str, oneply: bool) -> str | None:
+    """Return None if C/NEON threaded collection supports this config, else a reason."""
+    if oneply:
+        return "--oneply (1-ply acting has no C collector twin)"
+    enc = getattr(net, "encoder_name", "perspective196")
+    if enc not in _C_COLLECT_ENCODERS:
+        return f"unsupported encoder {enc!r}"
+    if game_mode == "dmp" and getattr(net, "output_mode", "probability") != "probability":
+        return "dmp with equity-output net"
+    return None
+
+
+def _collect_via_c(
+    net,
+    game_mode: str,
+    games: int,
+    workers: int,
+    seed: int,
+    jacoby: bool,
+    backend: str,
+    mlog: MetricsLogger,
+    t0: float,
+):
+    """Collect `games` episodes via in-process ThreadedCollector + C/NEON."""
+    import numpy as np
+    import export_weights
+    import threaded_collect
+    from c_api.puretd_py import Engine
+    from trainer import DEFAULT_MAX_EPISODE_PLIES
+
+    is_p5 = game_mode == "cubeless-prob5"
+    tgt_shape = (0, 5) if is_p5 else (0,)
+    jac = bool(jacoby) if game_mode == "cubeful-money" else False
+
+    enc_chunks = []
+    tgt_chunks = []
+    n_disc = 0
+
+    with tempfile.TemporaryDirectory(prefix="bg_posbank_") as td:
+        bin_path = os.path.join(td, "model.bin")
+        export_weights.export_live(net, bin_path)
+
+        if workers <= 1:
+            eng = Engine(bin_path, backend)
+            try:
+                w_enc, w_tgt, w_disc = eng.collect(
+                    None, seed * 100_003, games,
+                    oneply=False, jacoby=jac, max_plies=DEFAULT_MAX_EPISODE_PLIES,
+                )
+            finally:
+                eng.close()
+            if len(w_enc) > 0:
+                enc_chunks.append(w_enc)
+                tgt_chunks.append(w_tgt)
+            n_disc += int(w_disc)
+            elapsed_s = time.perf_counter() - t0
+            mlog.progress(
+                items=games,
+                total_items=games,
+                items_per_sec=round(games / max(elapsed_s, 1e-9), 2),
+                elapsed_s=round(elapsed_s, 3),
+                eta_s=0.0,
+                discarded_overlong=n_disc,
+            )
+        else:
+            tc = threaded_collect.ThreadedCollector(workers, backend)
+            rng = random.Random(seed * 100_003)
+            wave_size = max(workers * 256, 2000)
+            done = 0
+            try:
+                while done < games:
+                    batch = min(wave_size, games - done)
+                    handle = tc.submit_round(
+                        bin_path,
+                        batch,
+                        rng,
+                        oneply=False,
+                        jacoby=jac,
+                        max_plies=DEFAULT_MAX_EPISODE_PLIES,
+                    )
+                    w_encs, w_tgts, w_disc, _ = handle.get()
+                    enc_chunks.extend(w_encs)
+                    tgt_chunks.extend(w_tgts)
+                    n_disc += int(w_disc)
+                    done += batch
+                    elapsed_s = time.perf_counter() - t0
+                    eta_s = elapsed_s / max(done, 1) * max(games - done, 0)
+                    mlog.progress(
+                        items=done,
+                        total_items=games,
+                        items_per_sec=round(done / max(elapsed_s, 1e-9), 2),
+                        elapsed_s=round(elapsed_s, 3),
+                        eta_s=round(eta_s, 2),
+                        discarded_overlong=n_disc,
+                    )
+            finally:
+                tc.close()
+
+    n_kept = games - n_disc
+    if not enc_chunks:
+        return (
+            np.empty((0, net.input_size), np.float32),
+            np.empty(tgt_shape, np.float32),
+            n_disc,
+            n_kept,
+        )
+    return np.concatenate(enc_chunks, 0), np.concatenate(tgt_chunks, 0), n_disc, n_kept
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Self-play position bank (npz) for distillation.")
     ap.add_argument("--model", required=True, help="acting model (.pt)")
@@ -133,12 +247,23 @@ def main(argv=None):
                          "scalar nets only")
     ap.add_argument("--targets", action="store_true",
                     help="also save the collector's TD targets as `tgt`")
+    ap.add_argument("--python-collect", action="store_true",
+                    help="force the Python multiprocessing collector instead of C/NEON threaded_collect")
+    ap.add_argument("--c-collect", action="store_true",
+                    help="require C/NEON threaded_collect (error if unavailable)")
+    ap.add_argument("--backend", choices=CAPI_BACKENDS, default=DEFAULT_C_COLLECT_BACKEND,
+                    help="libpuretd_<backend>.so for threaded C collection")
+    ap.add_argument("--metrics-log", default=None,
+                    help="Path to write JSONL telemetry (or set BG_METRICS_LOG)")
     ap.add_argument("--out", required=True)
     a = ap.parse_args(argv)
     import numpy as np
+    from c_api import puretd_py as P
     from gpu_context import physical_cores
     from model import load_model
 
+    if a.python_collect and a.c_collect:
+        raise SystemExit("ERROR: --python-collect and --c-collect are mutually exclusive")
     if os.path.exists(a.out):
         raise SystemExit(f"refusing to overwrite {a.out}")
     net = load_model(a.model)
@@ -149,27 +274,92 @@ def main(argv=None):
     workers = max(1, min(a.workers or physical_cores(), a.games))
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
 
-    per = [a.games // workers + (1 if i < a.games % workers else 0) for i in range(workers)]
-    jobs = [(i, n, a.model, game_mode, a.jacoby, a.oneply, a.seed)
-            for i, n in enumerate(per) if n]
-    t0 = time.time()
-    if len(jobs) == 1:
-        res = [_worker(jobs[0])]
-    else:
-        with mp.get_context("spawn").Pool(len(jobs)) as pool:
-            res = pool.map(_worker, jobs)
-    enc = np.concatenate([r[0] for r in res], 0)
-    tgt = np.concatenate([r[1] for r in res], 0)
-    n_disc = sum(r[2] for r in res)
-    n_games = sum(r[3] for r in res)
-    dt = time.time() - t0
-    extra = {"tgt": tgt} if a.targets else {}
-    np.savez(a.out, enc=enc, **extra, model=os.path.basename(a.model),
-             model_md5=_md5(a.model), game_mode=game_mode, jacoby=a.jacoby,
-             oneply=a.oneply, seed=a.seed, games=n_games, argv=" ".join(sys.argv))
-    print(f"{a.out}: {len(enc)} rows x {enc.shape[1]} ({game_mode}) from {n_games} games "
-          f"({n_disc} discarded) in {dt:.0f}s = {n_games/max(dt,1e-9):.1f} g/s, "
-          f"{len(enc)/max(n_games,1):.1f} rows/game")
+    # Route through threaded_collect + C/NEON by default when supported.
+    # Keep single-worker --targets on Python unless --c-collect is explicit so
+    # bit-exact float32 parity tests against Python's trainer collector hold.
+    use_c = False
+    if not a.python_collect:
+        reason = _c_collect_reason(net, game_mode, a.oneply)
+        if reason is None and not (not a.c_collect and a.workers == 1 and a.targets):
+            lib_why = P.ready_lib(a.backend)
+            if lib_why is None:
+                use_c = True
+            elif a.c_collect:
+                raise SystemExit(f"ERROR: --c-collect: {lib_why}")
+            else:
+                print(f"NOTE: C collector ({a.backend}) unavailable ({lib_why}); "
+                      f"falling back to Python collector.", flush=True)
+        elif a.c_collect and reason is not None:
+            raise SystemExit(f"ERROR: --c-collect unsupported: {reason}")
+
+    collector_backend = a.backend if use_c else "python"
+    mlog = MetricsLogger(a.metrics_log, tool="collect_positions")
+    mlog.run_start(
+        game_mode=game_mode,
+        output_mode=getattr(net, "output_mode", "unknown"),
+        hidden_sizes=list(net.hidden_sizes),
+        input_size=net.input_size,
+        encoder=net.encoder_name,
+        workers=workers,
+        oneply=a.oneply,
+        total_items=a.games,
+        collector_backend=collector_backend,
+        base_ckpt=a.model,
+        save_path=a.out,
+        argv=sys.argv if argv is None else ["tools/collect_positions.py", *argv],
+    )
+
+    t0 = time.perf_counter()
+    try:
+        if use_c:
+            enc, tgt, n_disc, n_games = _collect_via_c(
+                net, game_mode, a.games, workers, a.seed, a.jacoby,
+                a.backend, mlog, t0,
+            )
+        else:
+            per = [a.games // workers + (1 if i < a.games % workers else 0) for i in range(workers)]
+            jobs = [(i, n, a.model, game_mode, a.jacoby, a.oneply, a.seed)
+                    for i, n in enumerate(per) if n]
+            if len(jobs) == 1:
+                res = [_worker(jobs[0])]
+            else:
+                with mp.get_context("spawn").Pool(len(jobs)) as pool:
+                    res = pool.map(_worker, jobs)
+            enc = np.concatenate([r[0] for r in res], 0)
+            tgt = np.concatenate([r[1] for r in res], 0)
+            n_disc = sum(r[2] for r in res)
+            n_games = sum(r[3] for r in res)
+            elapsed_s = time.perf_counter() - t0
+            mlog.progress(
+                items=a.games,
+                total_items=a.games,
+                items_per_sec=round(a.games / max(elapsed_s, 1e-9), 2),
+                elapsed_s=round(elapsed_s, 3),
+                eta_s=0.0,
+                discarded_overlong=n_disc,
+            )
+        dt = time.perf_counter() - t0
+        extra = {"tgt": tgt} if a.targets else {}
+        np.savez(a.out, enc=enc, **extra, model=os.path.basename(a.model),
+                 model_md5=_md5(a.model), game_mode=game_mode, jacoby=a.jacoby,
+                 oneply=a.oneply, seed=a.seed, games=n_games, argv=" ".join(sys.argv))
+        print(f"{a.out}: {len(enc)} rows x {enc.shape[1]} ({game_mode}, {collector_backend}) "
+              f"from {n_games} games ({n_disc} discarded) in {dt:.1f}s = "
+              f"{n_games/max(dt,1e-9):.1f} g/s, {len(enc)/max(n_games,1):.1f} rows/game")
+        mlog.run_end(
+            status="ok",
+            elapsed_s=round(dt, 3),
+            items=n_games,
+            rows=int(len(enc)),
+            items_per_sec=round(n_games / max(dt, 1e-9), 2),
+            collector_backend=collector_backend,
+            final_checkpoint=a.out,
+        )
+    except BaseException as e:
+        mlog.run_end(status="error", elapsed_s=round(time.perf_counter() - t0, 3), error=str(e))
+        raise
+    finally:
+        mlog.close()
 
 
 if __name__ == "__main__":

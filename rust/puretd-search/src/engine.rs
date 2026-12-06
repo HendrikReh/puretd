@@ -7,7 +7,10 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use puretd_nn::{flip_prob5_f64, CubeContext, CubePerspective, EngineKind, EvalScratch, Model};
+use puretd_nn::{
+    flip_prob5_f64, prob5_postprocess, CubeContext, CubePerspective, EngineKind, EvalScratch,
+    Model, BASE_FEATURES_196,
+};
 use puretd_sys::{
     bgc_jan_cubeless_equity, bgc_jan_equity, encode_state, BoardState, NUM_FEATURES_196,
 };
@@ -16,7 +19,8 @@ use rayon::prelude::*;
 use crate::bearoff_api::{BearoffLookup, BearoffScratch, BearoffTier};
 use crate::cache::{CacheKey, CacheStats, CacheValue, TranspositionCache};
 use crate::expand::{
-    expand21_with_dedup, expand_roll_root, ExpandScratch, DICE_MULTIPLICITIES, DICE_WEIGHTS,
+    expand21_with_dedup, expand_roll_root, ExpandScratch, ReplyRef, DICE_MULTIPLICITIES,
+    DICE_WEIGHTS,
 };
 use crate::leaves::{
     clamp_cubeful_leaf, eval_prob5_net_single, flip_scalar, jan_pick_better_mover,
@@ -35,6 +39,117 @@ use crate::types::{
 /// Maximum supported expectimax depth (`0..=MAX_DEPTH` plies).
 pub const MAX_DEPTH: usize = 3;
 
+/// Distinct transposition-cache context tag for `value_1ply_prob5` / `value_2ply_prob5`
+/// 5-vector evaluations so they never collide with money/match scalar cache entries.
+const PROB5_VEC_CTX_TAG: u64 = 0x5052_4F42_3556_4543;
+
+#[inline]
+fn terminal_prob5_for_mover(gr: i32) -> [f64; 5] {
+    [
+        1.0,
+        if gr >= 2 { 1.0 } else { 0.0 },
+        if gr >= 3 { 1.0 } else { 0.0 },
+        0.0,
+        0.0,
+    ]
+}
+
+#[inline]
+fn terminal_prob5_on_roll(board: &BoardState) -> [f64; 5] {
+    let gr = board.game_result();
+    let winner = board.winner().expect("terminal board has winner");
+    if winner == board.turn {
+        terminal_prob5_for_mover(gr)
+    } else {
+        flip_prob5_f64(terminal_prob5_for_mover(gr))
+    }
+}
+
+#[inline]
+fn clamp_prob5_f64(raw: [f64; 5]) -> [f64; 5] {
+    let p0 = raw[0].clamp(0.0, 1.0);
+    let p1 = raw[1].clamp(0.0, 1.0).min(p0);
+    let lose = (1.0 - p0).clamp(0.0, 1.0);
+    let p3 = raw[3].clamp(0.0, 1.0).min(lose);
+    let p2 = raw[2].clamp(0.0, 1.0).min(p1);
+    let p4 = raw[4].clamp(0.0, 1.0).min(p3);
+    [p0, p1, p2, p3, p4]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_prob5_batch_vecs(
+    model: &Model,
+    boards: &[BoardState],
+    feats196: &[f32],
+    bearoff: Option<&dyn BearoffLookup>,
+    board_sanity: bool,
+    eval: &mut EvalScratch,
+    raw_out: &mut Vec<f32>,
+    probs_out: &mut Vec<[f64; 5]>,
+    handled_by_bo: &mut Vec<bool>,
+) {
+    let n = boards.len();
+    probs_out.clear();
+    handled_by_bo.clear();
+    if n == 0 {
+        return;
+    }
+    probs_out.resize(n, [0.0; 5]);
+
+    let mut need_nn = true;
+    if let Some(bo) = bearoff {
+        handled_by_bo.resize(n, false);
+        let mut all_handled = true;
+        for (i, b) in boards.iter().enumerate() {
+            if let Some(p0) = bo.ts_win_prob(b) {
+                probs_out[i] = clamp_prob5_f64([p0, 0.0, 0.0, 0.0, 0.0]);
+                handled_by_bo[i] = true;
+            } else if let Some(p) = bo.exact_probs5(b) {
+                probs_out[i] = clamp_prob5_f64(p);
+                handled_by_bo[i] = true;
+            } else {
+                all_handled = false;
+            }
+        }
+        need_nn = !all_handled;
+    }
+
+    if !need_nn {
+        return;
+    }
+
+    raw_out.resize(n * 5, 0.0);
+    model.forward_batch(feats196, BASE_FEATURES_196, n, raw_out, eval);
+
+    let check_bo = !handled_by_bo.is_empty();
+    for i in 0..n {
+        if check_bo && handled_by_bo[i] {
+            continue;
+        }
+        let base = i * 5;
+        let raw = [
+            raw_out[base],
+            raw_out[base + 1],
+            raw_out[base + 2],
+            raw_out[base + 3],
+            raw_out[base + 4],
+        ];
+        let sanity = if board_sanity {
+            Some(&feats196[i * BASE_FEATURES_196..(i + 1) * BASE_FEATURES_196])
+        } else {
+            None
+        };
+        let (clamped, _) = prob5_postprocess(raw, sanity);
+        probs_out[i] = [
+            clamped[0] as f64,
+            clamped[1] as f64,
+            clamped[2] as f64,
+            clamped[3] as f64,
+            clamped[4] as f64,
+        ];
+    }
+}
+
 /// Per-depth reusable scratch space for recursive `W`/`V` expansion (zero heap allocations
 /// after warm-up).
 pub struct DepthScratch {
@@ -47,6 +162,8 @@ pub struct DepthScratch {
     kept_children: Vec<(u32, u8)>,
     kept_vals: Vec<[f64; MAX_MONEY_CTXS]>,
     kept_secs: Vec<[f64; MAX_MONEY_CTXS]>,
+    prob5_vecs: Vec<[f64; 5]>,
+    prob5_bo_handled: Vec<bool>,
 }
 
 impl DepthScratch {
@@ -65,6 +182,8 @@ impl DepthScratch {
             kept_children: Vec::with_capacity(64),
             kept_vals: Vec::with_capacity(64),
             kept_secs: Vec::with_capacity(64),
+            prob5_vecs: Vec::with_capacity(1024),
+            prob5_bo_handled: Vec::with_capacity(1024),
         }
     }
 }
@@ -2251,6 +2370,307 @@ impl Engine {
         ))
     }
 
+    #[inline]
+    fn cache_get_prob5_vec(
+        &self,
+        board: &BoardState,
+        depth: u8,
+        fhash: u64,
+        chash: u64,
+    ) -> Option<[f64; 5]> {
+        if !self.cache.is_enabled() || depth == 0 {
+            return None;
+        }
+        let key = CacheKey::new(board, false, depth, PROB5_VEC_CTX_TAG, fhash, chash);
+        match self.cache.get(&key)? {
+            CacheValue::Prob5(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn cache_put_prob5_vec(
+        &self,
+        board: &BoardState,
+        depth: u8,
+        fhash: u64,
+        chash: u64,
+        probs: [f64; 5],
+    ) {
+        if !self.cache.is_enabled() || depth == 0 {
+            return;
+        }
+        let key = CacheKey::new(board, false, depth, PROB5_VEC_CTX_TAG, fhash, chash);
+        self.cache.put(&key, CacheValue::Prob5(probs));
+    }
+
+    fn eval_prob5_vec_1ply_inner(
+        &self,
+        board: &BoardState,
+        chash: u64,
+        eval: &mut EvalScratch,
+        depth_scratch: &mut DepthScratch,
+    ) -> [f64; 5] {
+        if board.is_game_over() {
+            return terminal_prob5_on_roll(board);
+        }
+        if !self.config.bearoff_leaves_only {
+            if let Some(bo) = self.bearoff_ref() {
+                if let Some(p0) = bo.ts_win_prob(board) {
+                    return clamp_prob5_f64([p0, 0.0, 0.0, 0.0, 0.0]);
+                }
+            }
+        }
+        if let Some(cached) = self.cache_get_prob5_vec(board, 1, 0, chash) {
+            return cached;
+        }
+
+        expand21_with_dedup(board, &mut depth_scratch.expand, true);
+        eval_prob5_batch_vecs(
+            &self.model,
+            &depth_scratch.expand.unique_boards,
+            &depth_scratch.expand.feats196,
+            self.bearoff_ref(),
+            self.config.board_sanity,
+            eval,
+            &mut depth_scratch.leaves.raw_out,
+            &mut depth_scratch.prob5_vecs,
+            &mut depth_scratch.prob5_bo_handled,
+        );
+
+        let mut acc = [0.0f64; 5];
+        for (r, &w) in DICE_WEIGHTS.iter().enumerate() {
+            let mut best_eq = f64::NEG_INFINITY;
+            let mut best_p = [0.0f64; 5];
+            for &rep in depth_scratch.expand.roll_replies(r) {
+                let p_mover = if rep.is_terminal() {
+                    terminal_prob5_for_mover(rep.terminal_gr as i32)
+                } else {
+                    flip_prob5_f64(depth_scratch.prob5_vecs[rep.unique_idx as usize])
+                };
+                let eq = bgc_jan_cubeless_equity(&p_mover);
+                if eq > best_eq {
+                    best_eq = eq;
+                    best_p = p_mover;
+                }
+            }
+            for c in 0..5 {
+                acc[c] += w * best_p[c];
+            }
+        }
+
+        let res = clamp_prob5_f64(acc);
+        self.cache_put_prob5_vec(board, 1, 0, chash, res);
+        res
+    }
+
+    /// 1-ply expected `[P(win), P(wg), P(wbg), P(lg), P(lbg)]` probability vector for a
+    /// post-cube position from `board.turn`'s view, using exact terminal / bearoff routing
+    /// and valid nested `[0, 1]` probability clamps.
+    pub fn value_1ply_prob5(
+        &self,
+        board: &BoardState,
+        scratch: &mut SearchScratch,
+    ) -> Result<[f64; 5], SearchError> {
+        if !matches!(self.mode, EngineMode::Prob5 | EngineMode::Prob5Jan) {
+            return Err(SearchError::IncompatibleModel(format!(
+                "value_1ply_prob5 requires Prob5 or Prob5Jan mode, got {:?}",
+                self.mode
+            )));
+        }
+        let chash = self.effective_config_hash(true);
+        ensure_depths(&mut scratch.depths, 1);
+        Ok(self.eval_prob5_vec_1ply_inner(board, chash, &mut scratch.eval, &mut scratch.depths[0]))
+    }
+
+    /// 2-ply expected `[P(win), P(wg), P(wbg), P(lg), P(lbg)]` probability vector for a
+    /// post-cube position from `board.turn`'s view, using exact terminal / bearoff
+    /// short-circuits, `self.config.level1_filter` screening, parallel leaf evaluation on
+    /// `self.pool`, and clamped nested probability semantics.
+    pub fn value_2ply_prob5(
+        &self,
+        board: &BoardState,
+        scratch: &mut SearchScratch,
+    ) -> Result<[f64; 5], SearchError> {
+        if !matches!(self.mode, EngineMode::Prob5 | EngineMode::Prob5Jan) {
+            return Err(SearchError::IncompatibleModel(format!(
+                "value_2ply_prob5 requires Prob5 or Prob5Jan mode, got {:?}",
+                self.mode
+            )));
+        }
+        if board.is_game_over() {
+            return Ok(terminal_prob5_on_roll(board));
+        }
+        if !self.config.bearoff_leaves_only {
+            if let Some(bo) = self.bearoff_ref() {
+                if let Some(p0) = bo.ts_win_prob(board) {
+                    return Ok(clamp_prob5_f64([p0, 0.0, 0.0, 0.0, 0.0]));
+                }
+            }
+        }
+
+        let chash = self.effective_config_hash(true);
+        let filter = self.config.level1_filter;
+        let fhash = filter_hash(2, &[filter]);
+        if let Some(cached) = self.cache_get_prob5_vec(board, 2, fhash, chash) {
+            return Ok(cached);
+        }
+
+        ensure_depths(&mut scratch.depths, 2);
+        let (d0_slice, d1_slice) = scratch.depths.split_at_mut(1);
+        let d0 = &mut d0_slice[0];
+        let d1 = &mut d1_slice[0];
+
+        expand21_with_dedup(board, &mut d1.expand, true);
+        eval_prob5_batch_vecs(
+            &self.model,
+            &d1.expand.unique_boards,
+            &d1.expand.feats196,
+            self.bearoff_ref(),
+            self.config.board_sanity,
+            &mut scratch.eval,
+            &mut d1.leaves.raw_out,
+            &mut d1.prob5_vecs,
+            &mut d1.prob5_bo_handled,
+        );
+
+        let n_unique = d1.expand.unique_boards.len();
+        let mut unique_slot = vec![u32::MAX; n_unique];
+        let mut kept_unique: Vec<u32> = Vec::with_capacity(64);
+        let mut roll_kept_replies: [Vec<ReplyRef>; 21] = std::array::from_fn(|_| Vec::new());
+
+        for (r, roll_out) in roll_kept_replies.iter_mut().enumerate() {
+            if d1.expand.roll_is_pass[r] {
+                let pass_u = d1
+                    .expand
+                    .forced_pass_unique_idx
+                    .expect("forced pass roll must record unique_idx");
+                if unique_slot[pass_u as usize] == u32::MAX {
+                    unique_slot[pass_u as usize] = kept_unique.len() as u32;
+                    kept_unique.push(pass_u);
+                }
+                roll_out.push(ReplyRef::non_terminal(pass_u));
+                continue;
+            }
+
+            let replies = d1.expand.roll_replies(r);
+            let nr = replies.len();
+            d1.roll_term.clear();
+            d1.roll_term.resize(nr, false);
+            d1.roll_scores.clear();
+            d1.roll_scores.resize(nr, 0.0);
+            for (j, &rep) in replies.iter().enumerate() {
+                if rep.is_terminal() {
+                    d1.roll_term[j] = true;
+                } else {
+                    let p_mover = flip_prob5_f64(d1.prob5_vecs[rep.unique_idx as usize]);
+                    d1.roll_scores[j] = bgc_jan_cubeless_equity(&p_mover);
+                }
+            }
+            d1.roll_keep[0].clear();
+            d1.roll_keep[0].resize(nr, false);
+            let _ = filter.apply(
+                &d1.roll_scores[..nr],
+                &d1.roll_term[..nr],
+                &mut d1.filter_order,
+                &mut d1.roll_keep[0][..nr],
+            );
+
+            for (j, &rep) in replies.iter().enumerate() {
+                if !d1.roll_keep[0][j] {
+                    continue;
+                }
+                if !rep.is_terminal() {
+                    let u = rep.unique_idx;
+                    if unique_slot[u as usize] == u32::MAX {
+                        unique_slot[u as usize] = kept_unique.len() as u32;
+                        kept_unique.push(u);
+                    }
+                }
+                roll_out.push(rep);
+            }
+        }
+
+        // Evaluate all unique kept children at 1-ply (parallel on `self.pool` when available).
+        let n_tasks = kept_unique.len();
+        let mut child_mover_probs = vec![[0.0f64; 5]; n_tasks];
+        if n_tasks > 0 {
+            if self.use_parallel_pool() && n_tasks > 1 {
+                let n_workers = self.threads().min(n_tasks).max(1);
+                let mut guard = ScratchGuard::checkout(&self.scratch_pool, &self.model, n_workers);
+                let next_idx = AtomicUsize::new(0);
+                let unique_boards = &d1.expand.unique_boards;
+                let worker_results: Vec<Vec<(usize, [f64; 5])>> = self.pool.install(|| {
+                    guard
+                        .scratches
+                        .par_iter_mut()
+                        .map(|ws| {
+                            ensure_depths(&mut ws.depths, 1);
+                            let mut local = Vec::with_capacity((n_tasks / n_workers) + 4);
+                            loop {
+                                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                                if idx >= n_tasks {
+                                    break;
+                                }
+                                let u = kept_unique[idx] as usize;
+                                let opp_p = self.eval_prob5_vec_1ply_inner(
+                                    &unique_boards[u],
+                                    chash,
+                                    &mut ws.eval,
+                                    &mut ws.depths[0],
+                                );
+                                local.push((idx, flip_prob5_f64(opp_p)));
+                            }
+                            local
+                        })
+                        .collect()
+                });
+                for local in worker_results {
+                    for (idx, p) in local {
+                        child_mover_probs[idx] = p;
+                    }
+                }
+            } else {
+                for (idx, &u) in kept_unique.iter().enumerate() {
+                    let opp_p = self.eval_prob5_vec_1ply_inner(
+                        &d1.expand.unique_boards[u as usize],
+                        chash,
+                        &mut scratch.eval,
+                        d0,
+                    );
+                    child_mover_probs[idx] = flip_prob5_f64(opp_p);
+                }
+            }
+        }
+
+        // Fixed 0..21 f64 reduction (0-ULP deterministic across thread counts).
+        let mut acc = [0.0f64; 5];
+        for (r, &w) in DICE_WEIGHTS.iter().enumerate() {
+            let mut best_eq = f64::NEG_INFINITY;
+            let mut best_p = [0.0f64; 5];
+            for &rep in &roll_kept_replies[r] {
+                let p_mover = if rep.is_terminal() {
+                    terminal_prob5_for_mover(rep.terminal_gr as i32)
+                } else {
+                    let slot = unique_slot[rep.unique_idx as usize] as usize;
+                    child_mover_probs[slot]
+                };
+                let eq = bgc_jan_cubeless_equity(&p_mover);
+                if eq > best_eq {
+                    best_eq = eq;
+                    best_p = p_mover;
+                }
+            }
+            for c in 0..5 {
+                acc[c] += w * best_p[c];
+            }
+        }
+
+        let res = clamp_prob5_f64(acc);
+        self.cache_put_prob5_vec(board, 2, fhash, chash, res);
+        Ok(res)
+    }
+
     /// 1-ply position evaluation from `board.turn`'s view (matching `bgc_value_1ply`).
     pub fn value_1ply(
         &self,
@@ -3641,11 +4061,131 @@ enum CandPlanState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use puretd_nn::{Activation, OutputMode};
 
     fn assert_send_sync<T: Send + Sync>() {}
 
     #[test]
     fn engine_is_send_and_sync() {
         assert_send_sync::<Engine>();
+    }
+
+    fn make_synthetic_prob5_model(seed: u64) -> Arc<Model> {
+        let mut s = seed;
+        let mut next_f32 = || -> f32 {
+            s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = s;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            let u = ((z >> 40) as f32) / ((1u32 << 24) as f32);
+            (u * 2.0 - 1.0) * 0.2
+        };
+        let hidden = vec![64usize, 32usize];
+        let dims = [196usize, 64, 32, 5];
+        let mut weights = Vec::new();
+        let mut biases = Vec::new();
+        for pair in dims.windows(2) {
+            weights.push((0..pair[1] * pair[0]).map(|_| next_f32()).collect());
+            biases.push((0..pair[1]).map(|_| next_f32()).collect());
+        }
+        Arc::new(
+            Model::from_parts(
+                "perspective196",
+                196,
+                Activation::Relu,
+                OutputMode::Prob5,
+                hidden,
+                &weights,
+                &biases,
+            )
+            .unwrap(),
+        )
+    }
+
+    fn assert_valid_prob5(p: [f64; 5]) {
+        for (i, &v) in p.iter().enumerate() {
+            assert!(
+                v.is_finite() && (0.0..=1.0).contains(&v),
+                "prob5[{i}]={v} out of [0, 1]"
+            );
+        }
+        assert!(p[1] <= p[0] + 1e-12, "p_wg ({}) > p_w ({})", p[1], p[0]);
+        assert!(p[2] <= p[1] + 1e-12, "p_wbg ({}) > p_wg ({})", p[2], p[1]);
+        assert!(
+            p[3] <= (1.0 - p[0]) + 1e-12,
+            "p_lg ({}) > 1 - p_w ({})",
+            p[3],
+            1.0 - p[0]
+        );
+        assert!(p[4] <= p[3] + 1e-12, "p_lbg ({}) > p_lg ({})", p[4], p[3]);
+    }
+
+    #[test]
+    fn value_2ply_prob5_bounds_equity_consistency_and_determinism() {
+        let model = make_synthetic_prob5_model(20261206);
+        let mut cfg = SearchConfig::default_for_mode(EngineMode::Prob5);
+        cfg.board_sanity = true;
+        cfg.level1_filter = MoveFilter::analysis_2ply_l1();
+        cfg.threads = 1;
+
+        let engine_1t = Engine::from_model(Arc::clone(&model), EngineMode::Prob5)
+            .unwrap()
+            .with_config(cfg)
+            .unwrap();
+
+        let mut cfg_mt = cfg;
+        cfg_mt.threads = 4;
+        let engine_4t = Engine::from_model(Arc::clone(&model), EngineMode::Prob5)
+            .unwrap()
+            .with_config(cfg_mt)
+            .unwrap();
+
+        let mut scratch_1t = engine_1t.new_scratch();
+        let mut scratch_4t = engine_4t.new_scratch();
+
+        // Opening position: check bounds, equity consistency against eval_post_cube(..., 2),
+        // and 0-ULP determinism between 1t and 4t.
+        let board = BoardState::initial();
+        let p2_1t = engine_1t.value_2ply_prob5(&board, &mut scratch_1t).unwrap();
+        let p2_4t = engine_4t.value_2ply_prob5(&board, &mut scratch_4t).unwrap();
+        assert_valid_prob5(p2_1t);
+        for c in 0..5 {
+            assert_eq!(
+                p2_1t[c].to_bits(),
+                p2_4t[c].to_bits(),
+                "1t vs 4t 0-ULP mismatch at channel {c}"
+            );
+        }
+
+        let eq_from_p5 = bgc_jan_cubeless_equity(&p2_1t);
+        let eq_scalar = engine_1t
+            .eval_post_cube(&board, None, 2, &mut scratch_1t)
+            .unwrap();
+        assert!(
+            (eq_from_p5 - eq_scalar).abs() < 1e-5,
+            "prob5 2-ply equity {eq_from_p5} diverged from scalar 2-ply {eq_scalar}"
+        );
+
+        // Also verify 1-ply consistency.
+        let p1 = engine_1t.value_1ply_prob5(&board, &mut scratch_1t).unwrap();
+        assert_valid_prob5(p1);
+        let eq1_p5 = bgc_jan_cubeless_equity(&p1);
+        let eq1_scalar = engine_1t
+            .eval_post_cube(&board, None, 1, &mut scratch_1t)
+            .unwrap();
+        assert!(
+            (eq1_p5 - eq1_scalar).abs() < 1e-5,
+            "prob5 1-ply equity {eq1_p5} diverged from scalar 1-ply {eq1_scalar}"
+        );
+
+        // Terminal position (WHITE won gammon, BLACK on roll).
+        let mut term = BoardState::default();
+        term.off[0] = 15;
+        term.points[6] = -15;
+        term.turn = 1; // BLACK (loser) on roll
+        let p_term = engine_1t.value_2ply_prob5(&term, &mut scratch_1t).unwrap();
+        assert_eq!(p_term, [0.0, 0.0, 0.0, 1.0, 0.0]);
+        assert!((bgc_jan_cubeless_equity(&p_term) - (-2.0)).abs() < 1e-12);
     }
 }

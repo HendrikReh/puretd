@@ -30,6 +30,7 @@ if "VECLIB_MAXIMUM_THREADS" not in os.environ:
     os.environ["VECLIB_MAXIMUM_THREADS"] = "1"
 
 import argparse
+import sys
 import time
 
 import torch
@@ -42,8 +43,12 @@ from train_cli import (
     build_mode, build_network, eval_vs_random, resolve_save_path,
 )
 from trainer import (DEFAULT_MAX_EPISODE_PLIES, CCollectUnavailable, Trainer,
-                     c_collect_fallbacks, c_collect_library,
+                     _unique_ckpt_path, c_collect_fallbacks, c_collect_library,
                      set_macos_qos_user_initiated)
+from tools.metrics_log import (
+    InterruptGuard, MetricsLogger, build_network_from_meta, load_resume_state,
+    remove_resume_state, resume_sidecar_path, validate_resume_model_meta,
+)
 set_macos_qos_user_initiated()
 
 
@@ -375,9 +380,20 @@ def main():
                               "Saves to {--save}_ep{episodes}.pt; final "
                               "save still goes to --save. 0 disables; "
                               "requires --save.")
+    g_batch.add_argument("--save-every-minutes", type=float, default=15.0, metavar="MIN",
+                         help="Time-based autosave interval in minutes when --save "
+                              "is set (writes checkpoint + .resume.pt sidecar; 0 disables).")
+    g_batch.add_argument("--resume-state", default=None, metavar="PATH",
+                         help="Resume weights, Adam optimizer state, and exact LR/episode "
+                              "schedule from a .resume.pt sidecar.")
+    g_batch.add_argument("--auto-resume", action="store_true",
+                         help="Automatically resume from <save>.resume.pt if it exists.")
 
     parser.add_argument("--log-every", type=int, default=1,
                         help="Print recent batch loss every N rounds (0 to disable).")
+    parser.add_argument("--metrics-log", default=None,
+                        help="Path to write JSONL training telemetry "
+                             "(or set BG_METRICS_LOG).")
     args = parser.parse_args()
 
     # --oneply-acting implies --oneply. Normalize BEFORE the collector
@@ -398,7 +414,16 @@ def main():
     if args.torch_seed is not None:
         torch.manual_seed(args.torch_seed)
 
-    net = build_network(args)
+    if args.resume_state and not any((
+        getattr(args, "resume", None),
+        getattr(args, "expand", None),
+        getattr(args, "expand_depth", None),
+        getattr(args, "hidden", None),
+    )):
+        _pre_rs = load_resume_state(args.resume_state)
+        net = build_network_from_meta(_pre_rs["model_meta"])
+    else:
+        net = build_network(args)
     agent_device = "cpu" if args.device == "mlx" else args.device
     agent = TDAgent(net, device=agent_device, oneply=args.oneply_acting,
                     boltzmann_temp=args.boltzmann_temp)
@@ -449,6 +474,34 @@ def main():
         resolve_save_path(args.save, args.game_mode, net.hidden_sizes)
         if args.save else None
     )
+    sidecar_path = resume_sidecar_path(resolved_save) if resolved_save else None
+    resume_state = None
+    resume_state_src = None
+    if args.resume_state:
+        resume_state_src = args.resume_state
+    elif args.auto_resume and sidecar_path and os.path.isfile(sidecar_path):
+        resume_state_src = sidecar_path
+
+    if resume_state_src:
+        resume_state = load_resume_state(resume_state_src)
+        validate_resume_model_meta(net, resume_state, resume_state_src)
+        net.load_state_dict(resume_state["model_state_dict"])
+        if resolved_save is None:
+            saved_p = (resume_state.get("paths") or {}).get("save_path")
+            if saved_p:
+                resolved_save = saved_p
+                sidecar_path = resume_sidecar_path(resolved_save)
+            else:
+                sidecar_path = resume_state_src
+        _rs = resume_state.get("schedule") or {}
+        print(
+            f"Resumed from sidecar {resume_state_src}: "
+            f"episodes={_rs.get('episodes_done', 0)}/{args.num_episodes}, "
+            f"round={_rs.get('round_idx', 0)}, "
+            f"opt_step={(resume_state.get('optimizer_state') or {}).get('step', 0)}",
+            flush=True,
+        )
+
     if args.save_every > 0 and not resolved_save:
         raise ValueError("--save-every requires --save")
 
@@ -461,48 +514,117 @@ def main():
         "num_episodes": args.num_episodes,
         "lr": args.lr,
         "end_lr": args.end_lr,
+        "grad_clip": args.grad_clip,
+        "batch_size": args.batch_size,
+        "episodes_per_round": args.episodes_per_round,
         "seed": args.seed,
         "oneply": args.oneply,
         "jacoby": args.jacoby,
+        "device": args.device,
         "c_collect": bool(args.c_collect),
     }
+    base_ckpt = getattr(args, "resume", None) or getattr(args, "expand", None) or getattr(args, "expand_depth", None)
+    if base_ckpt:
+        train_params["base_ckpt"] = os.path.basename(base_ckpt)
+    if resume_state_src:
+        train_params["resumed_from_state"] = os.path.basename(resume_state_src)
+
+    mlog = MetricsLogger(args.metrics_log, tool="train_batch")
+    mlog.run_start(
+        game_mode=args.game_mode,
+        output_mode=net.output_mode,
+        hidden_sizes=list(net.hidden_sizes),
+        input_size=net.input_size,
+        encoder=net.encoder_name,
+        device=args.device,
+        workers=args.workers,
+        oneply=args.oneply,
+        total_episodes=args.num_episodes,
+        episodes_per_round=args.episodes_per_round,
+        batch_size=args.batch_size,
+        lr=args.lr,
+        end_lr=args.end_lr,
+        grad_clip=args.grad_clip,
+        base_ckpt=base_ckpt,
+        save_path=resolved_save,
+        resumed_from=resume_state_src,
+        resumed_episodes=(resume_state.get("schedule") or {}).get("episodes_done", 0) if resume_state else 0,
+        argv=sys.argv,
+    )
 
     t0 = time.perf_counter()
+    final_path = None
     try:
-        losses = trainer.train(
-            mode,
-            num_episodes=args.num_episodes,
-            batch_size=args.batch_size,
-            episodes_per_round=args.episodes_per_round,
-            epochs_per_round=args.epochs_per_round,
-            seed=args.seed,
-            log_every=args.log_every,
-            workers=args.workers,
-            oneply=args.oneply,
-            oneply_acting=args.oneply_acting,
-            end_lr=args.end_lr,
-            warmup_cycles=args.warmup_cycles,
-            boltzmann_temp=args.boltzmann_temp,
-            bf16_collect=args.bf16_collect,
-            c_engine=args.c_engine,
-            save_path=resolved_save,
-            save_every=args.save_every,
-            pipeline_collect=args.pipeline_collect,
-            max_episode_plies=args.max_episode_plies,
-            vectorized_collect=args.vectorized_collect,
-            vectorized_batch=args.vectorized_batch,
-            vectorized_workers=args.vectorized_workers,
-            vectorized_shared_context=shared_ctx,
-            gpu_eval_servers=args.gpu_eval_servers,
-            vectorized_auto=getattr(args, "vectorized_auto", False),
-            train_params=train_params,
-            c_collect=args.c_collect,
-            c_collect_backend=args.c_collect_backend,
-            c_collect_auto=args.c_collect_auto,
-        )
+        with InterruptGuard("train_batch") as iguard:
+            losses = trainer.train(
+                mode,
+                num_episodes=args.num_episodes,
+                batch_size=args.batch_size,
+                episodes_per_round=args.episodes_per_round,
+                epochs_per_round=args.epochs_per_round,
+                seed=args.seed,
+                log_every=args.log_every,
+                workers=args.workers,
+                oneply=args.oneply,
+                oneply_acting=args.oneply_acting,
+                end_lr=args.end_lr,
+                warmup_cycles=args.warmup_cycles,
+                boltzmann_temp=args.boltzmann_temp,
+                bf16_collect=args.bf16_collect,
+                c_engine=args.c_engine,
+                save_path=resolved_save,
+                save_every=args.save_every,
+                pipeline_collect=args.pipeline_collect,
+                max_episode_plies=args.max_episode_plies,
+                vectorized_collect=args.vectorized_collect,
+                vectorized_batch=args.vectorized_batch,
+                vectorized_workers=args.vectorized_workers,
+                vectorized_shared_context=shared_ctx,
+                gpu_eval_servers=args.gpu_eval_servers,
+                vectorized_auto=getattr(args, "vectorized_auto", False),
+                train_params=train_params,
+                c_collect=args.c_collect,
+                c_collect_backend=args.c_collect_backend,
+                c_collect_auto=args.c_collect_auto,
+                metrics_logger=mlog,
+                save_every_minutes=args.save_every_minutes if resolved_save else 0.0,
+                resume_state=resume_state,
+                resume_state_path=sidecar_path,
+                interrupt_guard=iguard,
+                resume_argv=sys.argv,
+            )
     except CCollectUnavailable as e:
+        mlog.run_end(status="error", elapsed_s=round(time.perf_counter() - t0, 3), error=str(e))
+        mlog.close()
         raise SystemExit(f"ERROR: {e}")
+    except BaseException as e:
+        mlog.run_end(status="error", elapsed_s=round(time.perf_counter() - t0, 3), error=str(e))
+        mlog.close()
+        raise
+
     elapsed = time.perf_counter() - t0
+    train_status = getattr(trainer, "_last_train_status", {})
+    if train_status.get("interrupted"):
+        ep_done = int(train_status.get("episodes_done", 0))
+        rs_path = train_status.get("resume_state_path") or sidecar_path
+        int_ckpt = train_status.get("interrupt_ckpt")
+        print(
+            f"Interrupted cleanly at {ep_done}/{args.num_episodes} episodes "
+            f"(elapsed {elapsed:.1f}s)."
+            + (f" Resume with --auto-resume or --resume-state {rs_path}" if rs_path else ""),
+            flush=True,
+        )
+        mlog.run_end(
+            status="interrupted",
+            elapsed_s=round(elapsed, 3),
+            episodes=ep_done,
+            episodes_done=ep_done,
+            resume_state_path=rs_path,
+            final_checkpoint=int_ckpt,
+        )
+        mlog.close()
+        return
+
     eps_per_s = args.num_episodes / elapsed if elapsed > 0 else 0.0
     print(
         f"Done in {elapsed:.1f}s ({eps_per_s:.1f} ep/s, "
@@ -510,8 +632,30 @@ def main():
     )
 
     if resolved_save:
-        net.save(resolved_save, train_params=train_params)
-        print(f"Saved network to {resolved_save}")
+        final_path = _unique_ckpt_path(resolved_save)
+        net.save(final_path, train_params=train_params)
+        if final_path != resolved_save:
+            print(f"NOTE: {resolved_save} already exists -- final network "
+                  f"saved to {final_path} instead (never overwrite).")
+        else:
+            print(f"Saved network to {final_path}")
+        remove_resume_state(sidecar_path)
+        if resume_state_src and resume_state_src != sidecar_path:
+            remove_resume_state(resume_state_src)
+        mlog.checkpoint(
+            path=final_path,
+            episodes=args.num_episodes,
+            kind="final",
+        )
+
+    mlog.run_end(
+        status="ok",
+        elapsed_s=round(elapsed, 3),
+        episodes=args.num_episodes,
+        ep_per_sec=round(eps_per_s, 2),
+        final_checkpoint=final_path,
+    )
+    mlog.close()
 
     if args.eval_vs_random > 0:
         wr = eval_vs_random(agent, n_games=args.eval_vs_random)

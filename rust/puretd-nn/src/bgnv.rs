@@ -267,9 +267,6 @@ pub struct Layer {
     pub out_dim_padded: usize,
     /// Number of `PANEL_WIDTH`-wide output panels (`out_dim_padded / PANEL_WIDTH`).
     pub num_panels: usize,
-    /// Transposed full weight matrix `W_T[k * out_dim_padded + j]` (128-byte aligned).
-    /// Useful for full-width streaming (e.g. cube-column updates and small output layers).
-    pub w_t: AlignedF32Buf,
     /// Column-paneled weight matrix `W_panels[p * in_dim * PANEL_WIDTH + k * PANEL_WIDTH + j_in_panel]`
     /// (128-byte aligned). Each `(p, k)` slice is 32 `f32`s = 128 bytes = 1 Apple Silicon cache line.
     pub w_panels: AlignedF32Buf,
@@ -291,7 +288,6 @@ impl Layer {
         let num_panels = out_dim.div_ceil(PANEL_WIDTH);
         let out_dim_padded = num_panels * PANEL_WIDTH;
 
-        let mut w_t = AlignedF32Buf::zeroed(in_dim * out_dim_padded);
         let mut w_panels = AlignedF32Buf::zeroed(num_panels * in_dim * PANEL_WIDTH);
         let mut bias = AlignedF32Buf::zeroed(out_dim_padded);
 
@@ -311,7 +307,6 @@ impl Layer {
             let src_row = &w_rm[j * in_dim..(j + 1) * in_dim];
             let panel_base = p * in_dim * PANEL_WIDTH + jp;
             for (k, &val) in src_row.iter().enumerate() {
-                w_t[k * out_dim_padded + j] = val;
                 w_panels[panel_base + k * PANEL_WIDTH] = val;
                 if compact_stride > 0 {
                     w_compact[k * compact_stride + j] = val;
@@ -324,7 +319,6 @@ impl Layer {
             out_dim,
             out_dim_padded,
             num_panels,
-            w_t,
             w_panels,
             w_compact,
             compact_stride,

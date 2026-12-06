@@ -1,0 +1,995 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PureTD — Grandmaster Control Room</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- ======================================================================
+       Persistent Top Live Status Ribbon
+       ====================================================================== -->
+  <header class="top-ribbon">
+    <div class="ribbon-left">
+      <div class="brand">
+        <div class="brand-mark">TD</div>
+        <div>
+          <span class="brand-title">PureTD</span>
+          <span class="brand-sub">Grandmaster Control Room</span>
+        </div>
+      </div>
+
+      <div class="segmented" id="track-selector" role="tablist" aria-label="Active Training Track">
+        <button type="button" class="segmented-btn active" data-track="cubeful-money">Cubeful Money</button>
+        <button type="button" class="segmented-btn prob5" data-track="cubeless_prob5">Prob5 Match</button>
+      </div>
+    </div>
+
+    <div class="ribbon-center">
+      <div class="active-job-pill" id="active-job-pill">
+        <span class="status-dot" id="job-pill-dot"></span>
+        <span class="job-stage" id="job-pill-stage">Idle — No Active Job</span>
+        <span class="job-stat" id="job-pill-stat">Ready on M4 Pro</span>
+        <button type="button" class="btn btn-xs btn-amber" id="ribbon-stop-btn" style="display:none" title="Gracefully save interrupt checkpoint &amp; pause (SIGTERM)">Save &amp; Pause</button>
+        <button type="button" class="btn btn-xs btn-danger" id="ribbon-force-btn" style="display:none" title="Force kill immediately (SIGKILL)">Force Kill</button>
+      </div>
+    </div>
+
+    <div class="ribbon-right">
+      <div class="hw-pills" id="hw-pills">
+        <span class="hw-pill" id="pill-l2">L2 16MB</span>
+        <span class="hw-pill" id="pill-neon">NEON</span>
+        <span class="hw-pill" id="pill-mlx">MLX</span>
+      </div>
+      <div class="sse-badge" id="sse-badge" title="Server-Sent Events live stream status">
+        <span class="status-dot warn" id="sse-dot"></span>
+        <span id="sse-text">Connecting</span>
+      </div>
+    </div>
+  </header>
+
+  <!-- ======================================================================
+       6-Tab Primary Navigation Bar
+       ====================================================================== -->
+  <nav class="tab-bar" aria-label="Dashboard Sections">
+    <div class="tab-list" id="main-tabs">
+      <button type="button" class="tab-btn active" data-tab="command">Command Center</button>
+      <button type="button" class="tab-btn" data-tab="pipeline">Grandmaster Pipeline</button>
+      <button type="button" class="tab-btn" data-tab="composer">
+        Steering &amp; Composer
+        <span class="tab-badge" id="badge-advisor">0</span>
+      </button>
+      <button type="button" class="tab-btn" data-tab="models">
+        Models &amp; Pareto
+        <span class="tab-badge" id="badge-models">0</span>
+      </button>
+      <button type="button" class="tab-btn" data-tab="history">
+        Run History &amp; Lineage
+        <span class="tab-badge" id="badge-runs">0</span>
+      </button>
+      <button type="button" class="tab-btn" data-tab="system">System &amp; Gates</button>
+    </div>
+    <div class="tab-bar-right">
+      <span class="mono" id="repo-branch-pill">branch: —</span>
+      <button type="button" class="btn btn-xs btn-ghost" id="btn-refresh-all" title="Refresh all data">Refresh</button>
+    </div>
+  </nav>
+
+  <!-- ======================================================================
+       Main Workspace
+       ====================================================================== -->
+  <main class="workspace">
+
+    <!-- ====================================================================
+         TAB 1 — COMMAND CENTER (Live Status & Progress)
+         ==================================================================== -->
+    <section class="view-panel active stack-14" id="view-command">
+      <!-- Idle Quick-Start Hero Banner (auto-hidden while a job is running) -->
+      <div class="hero-banner" id="idle-hero">
+        <div class="hero-text">
+          <h2 id="idle-hero-title">Control Room Ready — Apple Silicon M4 Pro</h2>
+          <p id="idle-hero-desc">No training or labeling job is currently active. Inspect the latest completed run below or kick off the next Grandmaster phase immediately.</p>
+        </div>
+        <div class="row-gap">
+          <button type="button" class="btn btn-emerald" id="hero-resume-btn" style="display:none">Resume Latest Run</button>
+          <button type="button" class="btn btn-primary" id="hero-launch-phase0">Launch Phase 0</button>
+          <button type="button" class="btn btn-emerald" id="hero-launch-exit">Launch Rust ExIt Labeler</button>
+          <button type="button" class="btn" id="hero-open-composer">Open Composer</button>
+        </div>
+      </div>
+
+      <!-- Run Context Selector Strip -->
+      <div class="row-between">
+        <div class="row-gap">
+          <span class="section-label" style="margin:0">Telemetry Focus</span>
+          <select id="command-run-select" class="mono" style="width:auto;min-width:290px"></select>
+          <span class="badge" id="cmd-run-status-badge">—</span>
+          <span class="badge cyan" id="cmd-run-arch-badge" style="display:none"></span>
+          <span class="badge violet" id="cmd-resumed-from-badge" style="display:none"></span>
+        </div>
+        <div class="row-gap">
+          <span class="card-subtitle mono" id="cmd-run-meta"></span>
+          <button type="button" class="btn btn-sm btn-amber" id="cmd-stop-btn" style="display:none">Save &amp; Pause</button>
+          <button type="button" class="btn btn-sm btn-danger" id="cmd-force-btn" style="display:none">Force Kill</button>
+        </div>
+      </div>
+
+      <!-- Prominent One-Click Resume Banner (shown for resumable interrupted/stopped runs) -->
+      <div class="resume-banner" id="cmd-resume-banner" style="display:none">
+        <div class="resume-banner-meta">
+          <div class="resume-banner-title">
+            <span id="cmd-resume-title">Interrupted Run Ready to Resume</span>
+            <span class="badge emerald" id="cmd-resume-badge">Adam + LR preserved</span>
+          </div>
+          <div class="resume-banner-sub" id="cmd-resume-note">—</div>
+        </div>
+        <div class="row-gap">
+          <button type="button" class="btn btn-sm" id="cmd-resume-copy-btn">Copy Resume CLI</button>
+          <button type="button" class="btn btn-sm btn-emerald" id="cmd-resume-btn">Resume Run</button>
+        </div>
+      </div>
+
+      <!-- 5-Card KPI Strip -->
+      <div class="grid grid-5" id="kpi-strip">
+        <div class="kpi-card">
+          <div class="kpi-label"><span>Active Stage</span><span class="badge" id="kpi-tool-badge">—</span></div>
+          <div class="kpi-value" id="kpi-stage">—</div>
+          <div class="kpi-sub"><span id="kpi-device">device: —</span><span id="kpi-elapsed">00:00</span></div>
+        </div>
+
+        <div class="kpi-card">
+          <div class="kpi-label"><span>Progress</span><span class="mono" id="kpi-pct">0%</span></div>
+          <div class="kpi-value" id="kpi-episodes">—</div>
+          <div class="progress-track"><div class="progress-fill" id="kpi-progress-bar" style="width:0%"></div></div>
+          <div class="kpi-sub"><span id="kpi-round">Round —</span><span id="kpi-eta">ETA —</span></div>
+        </div>
+
+        <div class="kpi-card">
+          <div class="kpi-label"><span>Throughput</span><span class="badge cyan" id="kpi-backend">—</span></div>
+          <div class="kpi-value" id="kpi-eps">—</div>
+          <div class="kpi-sub"><span id="kpi-pool">Pool —</span><span id="kpi-gamelen">Avg len —</span></div>
+        </div>
+
+        <div class="kpi-card">
+          <div class="kpi-label"><span>Current Loss &amp; LR</span><span class="mono" id="kpi-val-loss"></span></div>
+          <div class="kpi-value" id="kpi-loss">—</div>
+          <div class="kpi-sub"><span>LR <strong class="mono" id="kpi-lr">—</strong></span><span id="kpi-overlong"></span></div>
+        </div>
+
+        <div class="kpi-card">
+          <div class="kpi-label"><span>Collect vs Train Split</span><span class="mono" id="kpi-bottleneck-label">—</span></div>
+          <div class="kpi-value" id="kpi-collect-pct">—</div>
+          <div class="bottleneck-bar">
+            <div class="bn-collect" id="bn-bar-collect" style="width:50%"></div>
+            <div class="bn-train" id="bn-bar-train" style="width:50%"></div>
+          </div>
+          <div class="kpi-sub"><span style="color:var(--cyan)" id="kpi-collect-s">NEON —</span><span style="color:var(--violet)" id="kpi-train-s">MLX —</span></div>
+        </div>
+      </div>
+
+      <!-- Main Charts + Steering Insights Sidebar -->
+      <div class="grid grid-main-side">
+        <div class="stack-14">
+          <!-- Loss & LR Dual-Axis Chart -->
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3 class="card-title">Loss &amp; Learning Rate</h3>
+                <div class="card-subtitle">Dual-axis real-time convergence curve with hover crosshair</div>
+              </div>
+              <div class="row-gap">
+                <div class="chart-legend">
+                  <span class="legend-item"><span class="legend-swatch" style="background:var(--cyan)"></span>Loss</span>
+                  <span class="legend-item"><span class="legend-swatch" style="background:var(--emerald)"></span>Val Loss</span>
+                  <span class="legend-item"><span class="legend-swatch" style="background:var(--amber)"></span>LR (right)</span>
+                </div>
+                <label class="checkbox-row" style="font-size:11.5px;color:var(--text-secondary)">
+                  <input type="checkbox" id="chk-loss-log" /> Log Y
+                </label>
+              </div>
+            </div>
+            <div class="card-body compact">
+              <div class="chart-wrap" id="chart-loss-lr"></div>
+            </div>
+          </div>
+
+          <!-- Throughput + Collect vs Train 2-col row -->
+          <div class="grid grid-2">
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">Throughput &amp; Pool Dynamics</h3>
+                  <div class="card-subtitle">Episodes/sec vs secondary metric</div>
+                </div>
+                <select id="throughput-secondary-mode" class="mono" style="width:auto;padding:3px 7px;font-size:11px">
+                  <option value="pool_size">Pool Size</option>
+                  <option value="avg_game_len">Avg Game Len</option>
+                </select>
+              </div>
+              <div class="card-body compact">
+                <div class="chart-wrap" id="chart-throughput"></div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">Collect vs Train Time</h3>
+                  <div class="card-subtitle">Per-round CPU NEON vs MLX GPU breakdown</div>
+                </div>
+                <div class="chart-legend">
+                  <span class="legend-item"><span class="legend-swatch" style="background:var(--cyan)"></span>Collect</span>
+                  <span class="legend-item"><span class="legend-swatch" style="background:var(--violet)"></span>Train</span>
+                </div>
+              </div>
+              <div class="card-body compact">
+                <div class="chart-wrap" id="chart-collect-train"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Live Streaming Terminal Log Viewer -->
+          <div class="card">
+            <div class="card-header">
+              <div class="row-gap">
+                <h3 class="card-title">Live Terminal Log</h3>
+                <span class="badge mono" id="log-line-count">0 lines</span>
+              </div>
+              <div class="row-gap">
+                <input type="text" id="log-filter-input" class="input mono" placeholder="Filter log lines…" style="width:190px;padding:4px 8px;font-size:11.5px" />
+                <label class="checkbox-row" style="font-size:11.5px;color:var(--text-secondary)">
+                  <input type="checkbox" id="log-autoscroll" checked /> Auto-scroll
+                </label>
+                <button type="button" class="btn btn-xs" id="btn-copy-log">Copy</button>
+              </div>
+            </div>
+            <div class="log-terminal" id="log-terminal">
+              <div class="log-line muted">Waiting for run output…</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right Sidebar: Top Steering Insights -->
+        <aside class="stack-14">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3 class="card-title">Top Steering Insights</h3>
+                <div class="card-subtitle">Live diagnostics &amp; next-move levers</div>
+              </div>
+              <button type="button" class="btn btn-xs btn-ghost" id="btn-goto-advisor">Full Advisor →</button>
+            </div>
+            <div class="card-body stack-10" id="command-insights-list">
+              <div class="card-subtitle">Analyzing runs and checkpoints…</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3 class="card-title">Run Checkpoints &amp; Evals</h3>
+              <span class="badge" id="cmd-ckpt-count">0</span>
+            </div>
+            <div class="card-body compact stack-10" id="command-artifacts-list">
+              <div class="card-subtitle">No checkpoints or inline evals recorded for this run yet.</div>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- ====================================================================
+         TAB 2 — GRANDMASTER PIPELINE (Interactive DAG)
+         ==================================================================== -->
+    <section class="view-panel stack-14" id="view-pipeline">
+      <!-- Track Targets Header Strip -->
+      <div class="card">
+        <div class="card-body compact row-between">
+          <div class="row-gap">
+            <span class="badge cyan" id="pipe-track-badge">Cubeful Money</span>
+            <span class="card-subtitle">Incumbent 4L: <strong class="mono" style="color:var(--text-primary)" id="pipe-inc-4l">—</strong></span>
+            <span class="card-subtitle">Incumbent 5L: <strong class="mono" style="color:var(--text-primary)" id="pipe-inc-5l">—</strong></span>
+          </div>
+          <div class="row-gap">
+            <span class="badge emerald">GM Target: <span id="pipe-gm-target">—</span></span>
+            <span class="badge violet">Super-GM Target: <span id="pipe-sgm-target">—</span></span>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid grid-dag-inspector">
+        <!-- Interactive DAG Canvas -->
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">4-Phase Grandmaster Training DAG</h3>
+              <div class="card-subtitle">Click any stage node to inspect gates, artifacts, M4 Pro estimates, or launch directly</div>
+            </div>
+            <div class="chart-legend">
+              <span class="legend-item"><span class="legend-swatch" style="background:var(--emerald)"></span>Completed</span>
+              <span class="legend-item"><span class="legend-swatch" style="background:var(--cyan)"></span>Running</span>
+              <span class="legend-item"><span class="legend-swatch" style="background:var(--amber)"></span>Gated</span>
+              <span class="legend-item"><span class="legend-swatch" style="background:#4b5e7c"></span>Ready</span>
+            </div>
+          </div>
+          <div class="dag-canvas" id="pipeline-dag-canvas"></div>
+        </div>
+
+        <!-- Stage Inspector -->
+        <div class="card" id="stage-inspector">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title" id="insp-title">Select a Pipeline Stage</h3>
+              <div class="card-subtitle" id="insp-phase">Click any node in the DAG</div>
+            </div>
+            <span class="badge" id="insp-status">—</span>
+          </div>
+          <div class="card-body stack-14" id="insp-body">
+            <p class="card-subtitle" style="margin:0">Inspect promotion gate thresholds, parent → child checkpoint lineage, and launch commands.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ====================================================================
+         TAB 3 — STEERING & RUN COMPOSER ("How to Steer Training")
+         ==================================================================== -->
+    <section class="view-panel stack-14" id="view-composer">
+      <div class="grid grid-composer">
+        <!-- Left Column: Steering Advisor Feed + VR H2H Power Calculator -->
+        <div class="stack-14">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3 class="card-title">Steering Advisor Feed</h3>
+                <div class="card-subtitle">Actionable diagnostics grounded in PureTD's measured M4 Pro physics</div>
+              </div>
+              <div class="row-gap" id="advisor-summary-pills"></div>
+            </div>
+            <div class="card-body stack-10" id="advisor-feed">
+              <div class="card-subtitle">Loading diagnostics…</div>
+            </div>
+            <div class="card-body compact" style="border-top:1px solid var(--border-subtle);background:var(--bg-inset)" id="advisor-guardrails"></div>
+          </div>
+
+          <!-- VR H2H Statistical Power Calculator -->
+          <div class="card" id="power-card">
+            <div class="card-header">
+              <div>
+                <h3 class="card-title">VR H2H Statistical Power Calculator</h3>
+                <div class="card-subtitle">Exact paired games, 95% CI width, 80% MDE &amp; M4 Pro wall-clock</div>
+              </div>
+              <span class="badge cyan" id="pwr-tier-badge">—</span>
+            </div>
+            <div class="card-body stack-10">
+              <div class="form-grid">
+                <div class="field">
+                  <label for="pwr-matchup">Matchup Profile</label>
+                  <select id="pwr-matchup">
+                    <option value="cubeful_0p">Cubeful 0-ply H2H (σ=145 mEq)</option>
+                    <option value="prob5_0p">Prob5 0-ply H2H (σ=60 mEq)</option>
+                    <option value="cubeful_vs_gnubg0">Cubeful vs gnubg 0-ply</option>
+                    <option value="prob5_vs_gnubg0">Prob5 vs gnubg 0-ply</option>
+                    <option value="cubeful_2v1">Cubeful 2-ply vs 1-ply (Rust)</option>
+                    <option value="prob5_2v1">Prob5 2-ply vs 1-ply (Rust)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="pwr-pairs">Or Direct Paired Games</label>
+                  <input type="number" id="pwr-pairs" class="input mono" min="500" max="500000" step="500" placeholder="Auto from CI" />
+                </div>
+                <div class="field span-2">
+                  <label for="pwr-target-ci">Target 95% CI Half-Width (mEq) <span class="mono" id="pwr-ci-readout">±2.0</span></label>
+                  <input type="range" id="pwr-target-ci" min="0.5" max="8.0" step="0.25" value="2.0" />
+                </div>
+                <div class="field span-2">
+                  <label for="pwr-side1">Side 1 Checkpoint</label>
+                  <select id="pwr-side1" class="mono"></select>
+                </div>
+                <div class="field span-2">
+                  <label for="pwr-side2">Side 2 Baseline</label>
+                  <select id="pwr-side2" class="mono"></select>
+                </div>
+              </div>
+
+              <!-- Live Power Result Strip -->
+              <div class="grid grid-4" style="gap:8px">
+                <div class="env-tile">
+                  <div class="kpi-label">Games (Pairs)</div>
+                  <div class="mono" style="font-size:15px;font-weight:650" id="pwr-out-games">—</div>
+                </div>
+                <div class="env-tile">
+                  <div class="kpi-label">95% CI / 80% MDE</div>
+                  <div class="mono" style="font-size:14px;font-weight:650;color:var(--emerald)" id="pwr-out-ci">—</div>
+                </div>
+                <div class="env-tile">
+                  <div class="kpi-label">M4 NEON (14w)</div>
+                  <div class="mono" style="font-size:14px;font-weight:650;color:var(--cyan)" id="pwr-out-neon">—</div>
+                </div>
+                <div class="env-tile">
+                  <div class="kpi-label">M4 Rust (10w×1t)</div>
+                  <div class="mono" style="font-size:14px;font-weight:650;color:var(--violet)" id="pwr-out-rust">—</div>
+                </div>
+              </div>
+
+              <div class="cli-box" id="pwr-cmd-box">—</div>
+              <div class="row-between">
+                <button type="button" class="btn btn-sm" id="pwr-copy-btn">Copy Command</button>
+                <div class="row-gap">
+                  <button type="button" class="btn btn-sm btn-primary" id="pwr-launch-neon">Launch NEON Eval</button>
+                  <button type="button" class="btn btn-sm" id="pwr-launch-rust">Launch Rust Eval</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right Column: Interactive Command & LR Composer -->
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">Interactive Command &amp; LR Composer</h3>
+              <div class="card-subtitle">Live M4 Pro L2 cache meter, wall-clock estimator &amp; safety linter</div>
+            </div>
+            <div class="row-gap">
+              <button type="button" class="btn btn-xs" id="comp-reset-btn">Reset Defaults</button>
+            </div>
+          </div>
+          <div class="card-body stack-14">
+            <!-- Core Tool + Architecture Selection -->
+            <div class="form-grid-3">
+              <div class="field">
+                <label for="comp-tool">Tool (Allowlisted)</label>
+                <select id="comp-tool" class="mono">
+                  <option value="train_batch">train_batch (Cubeful/TD)</option>
+                  <option value="train_prob5">train_prob5 (Prob5 Match)</option>
+                  <option value="distill">distill (DAgger / ExIt SL)</option>
+                  <option value="label_bank">label_bank (Rust 2-Ply/VR ExIt)</option>
+                  <option value="average_checkpoints">average_checkpoints (SWA)</option>
+                  <option value="variance">variance (VR H2H Eval)</option>
+                  <option value="collect_positions">collect_positions</option>
+                  <option value="export_bgnv">export_bgnv (Rust Export)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="comp-game-mode">Game Mode</label>
+                <select id="comp-game-mode" class="mono">
+                  <option value="cubeful-money">cubeful-money</option>
+                  <option value="cubeless-money">cubeless-money</option>
+                  <option value="dmp">dmp</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="comp-arch-preset">Architecture Preset</label>
+                <select id="comp-arch-preset">
+                  <option value="512,512,256,256">4L Fast [512,512,256,256]</option>
+                  <option value="768,768,256,256,256">5L Peak [768,768,256,256,256]</option>
+                  <option value="768,768,512,256,256">5L-Wide [768,768,512,256,256] (11.4MB L2)</option>
+                  <option value="768,512,256,256,256,256">6L Deep [768,512,256,256,256,256]</option>
+                  <option value="1024,1024,512,256,256">5L-XL [1024,1024,512,256,256] (L2 spill)</option>
+                  <option value="custom">Custom hidden sizes…</option>
+                </select>
+              </div>
+
+              <div class="field">
+                <label for="comp-hidden">Hidden Layers (CSV)</label>
+                <input type="text" id="comp-hidden" class="input mono" value="512,512,256,256" />
+              </div>
+              <div class="field span-2">
+                <label for="comp-base-ckpt">Base / Resume Checkpoint</label>
+                <select id="comp-base-ckpt" class="mono"></select>
+              </div>
+            </div>
+
+            <!-- Dynamic Tool-Specific Fields: Training (train_batch / train_prob5) -->
+            <div id="comp-sec-train" class="form-grid-3">
+              <div class="field">
+                <label for="comp-episodes">Total Episodes</label>
+                <input type="number" id="comp-episodes" class="input mono" value="10000000" step="1000000" min="1000" />
+              </div>
+              <div class="field">
+                <label for="comp-ep-round">Episodes / Round</label>
+                <input type="number" id="comp-ep-round" class="input mono" value="20000" step="2000" min="100" />
+              </div>
+              <div class="field">
+                <label for="comp-batch-size">Batch Size</label>
+                <input type="number" id="comp-batch-size" class="input mono" value="2048" step="256" min="64" />
+              </div>
+              <div class="field">
+                <label for="comp-lr">Start LR</label>
+                <input type="text" id="comp-lr" class="input mono" value="1e-5" />
+              </div>
+              <div class="field">
+                <label for="comp-end-lr">End LR</label>
+                <input type="text" id="comp-end-lr" class="input mono" value="3e-7" />
+              </div>
+              <div class="field">
+                <label for="comp-grad-clip">Grad Clip (0 = off)</label>
+                <input type="number" id="comp-grad-clip" class="input mono" value="1.0" step="0.5" min="0" />
+              </div>
+              <div class="field">
+                <label for="comp-save-every">Save Every (eps)</label>
+                <input type="number" id="comp-save-every" class="input mono" value="1000000" step="500000" min="0" />
+              </div>
+              <div class="field">
+                <label for="comp-workers">Collector Workers</label>
+                <input type="number" id="comp-workers" class="input mono" value="10" min="1" max="14" />
+              </div>
+              <div class="field">
+                <label for="comp-device">Compute Device</label>
+                <select id="comp-device" class="mono">
+                  <option value="mlx">mlx (Metal GPU)</option>
+                  <option value="cpu">cpu</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="comp-boltzmann">Boltzmann Temp (0 = greedy)</label>
+                <input type="number" id="comp-boltzmann" class="input mono" value="0" step="0.01" min="0" />
+              </div>
+              <div class="field">
+                <label for="comp-warmup">Warmup Cycles</label>
+                <input type="number" id="comp-warmup" class="input mono" value="0" min="0" />
+              </div>
+              <div class="field" style="justify-content:flex-end;gap:5px">
+                <label class="checkbox-row"><input type="checkbox" id="comp-oneply" checked /> <code>--oneply</code> (1-ply targets)</label>
+                <label class="checkbox-row"><input type="checkbox" id="comp-pipeline-collect" checked /> <code>--pipeline-collect</code></label>
+                <label class="checkbox-row"><input type="checkbox" id="comp-expand" /> <code>--expand</code> (Net2Net widen)</label>
+              </div>
+            </div>
+
+            <!-- Dynamic Section: Distillation (distill) -->
+            <div id="comp-sec-distill" class="form-grid-3" style="display:none">
+              <div class="field span-2">
+                <label for="comp-teacher-ckpt">Teacher Checkpoint (when not using bank targets)</label>
+                <select id="comp-teacher-ckpt" class="mono"></select>
+              </div>
+              <div class="field">
+                <label for="comp-epochs">Epochs</label>
+                <input type="number" id="comp-epochs" class="input mono" value="20" min="1" />
+              </div>
+              <div class="field span-2">
+                <label for="comp-bank-path">Position / Label Bank (.npz)</label>
+                <input type="text" id="comp-bank-path" class="input mono" value="working_models/exit_r1_bank.npz" />
+              </div>
+              <div class="field">
+                <label for="comp-lr-schedule">LR Schedule</label>
+                <select id="comp-lr-schedule" class="mono">
+                  <option value="cosine">cosine</option>
+                  <option value="linear">linear</option>
+                </select>
+              </div>
+              <div class="field span-3">
+                <label class="checkbox-row"><input type="checkbox" id="comp-use-bank-targets" /> <code>--use-bank-targets</code> (train directly on Rust ExIt precomputed targets &amp; sample weights)</label>
+              </div>
+            </div>
+
+            <!-- Dynamic Section: Rust ExIt Labeler (label_bank) -->
+            <div id="comp-sec-label" class="form-grid-3" style="display:none">
+              <div class="field">
+                <label for="comp-hard-pos">Hard Contact/Cube Positions</label>
+                <input type="number" id="comp-hard-pos" class="input mono" value="30000" step="5000" min="100" />
+              </div>
+              <div class="field">
+                <label for="comp-broad-pos">Broad Self-Play Positions</label>
+                <input type="number" id="comp-broad-pos" class="input mono" value="400000" step="50000" min="100" />
+              </div>
+              <div class="field">
+                <label for="comp-hard-weight">Hard Position Sample Weight</label>
+                <input type="number" id="comp-hard-weight" class="input mono" value="4.0" step="0.5" min="1" />
+              </div>
+              <div class="field">
+                <label for="comp-rollout-trials">VR Rollout Trials</label>
+                <input type="number" id="comp-rollout-trials" class="input mono" value="144" step="36" min="36" />
+              </div>
+              <div class="field">
+                <label for="comp-rollout-trunc">Rollout Truncate Depth</label>
+                <input type="number" id="comp-rollout-trunc" class="input mono" value="8" min="2" max="20" />
+              </div>
+              <div class="field">
+                <label for="comp-rollout-vr-plies">Rollout VR Plies</label>
+                <input type="number" id="comp-rollout-vr-plies" class="input mono" value="6" min="0" max="20" />
+              </div>
+            </div>
+
+            <!-- Dynamic Section: SWA Checkpoint Averager -->
+            <div id="comp-sec-swa" class="form-grid" style="display:none">
+              <div class="field span-2">
+                <label for="comp-swa-ckpts">Checkpoints to Average (one path per line)</label>
+                <textarea id="comp-swa-ckpts" class="mono" rows="3" placeholder="working_models/ckpt_1.pt&#10;working_models/ckpt_2.pt"></textarea>
+              </div>
+            </div>
+
+            <!-- Dynamic Section: Variance Eval -->
+            <div id="comp-sec-variance" class="form-grid-3" style="display:none">
+              <div class="field">
+                <label for="comp-var-side1">Side 1 Model</label>
+                <select id="comp-var-side1" class="mono"></select>
+              </div>
+              <div class="field">
+                <label for="comp-var-side2">Side 2 Baseline</label>
+                <select id="comp-var-side2" class="mono"></select>
+              </div>
+              <div class="field">
+                <label for="comp-var-pairs">Paired Games</label>
+                <input type="number" id="comp-var-pairs" class="input mono" value="5000" step="1000" min="100" />
+              </div>
+              <div class="field">
+                <label for="comp-var-backend">Eval Backend</label>
+                <select id="comp-var-backend" class="mono">
+                  <option value="neon">neon (C-API 14w)</option>
+                  <option value="rust">rust (puretd_rs 10w×1t)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="comp-var-plies1">Side 1 Plies</label>
+                <input type="number" id="comp-var-plies1" class="input mono" value="0" min="0" max="2" />
+              </div>
+              <div class="field">
+                <label for="comp-var-plies2">Side 2 Plies</label>
+                <input type="number" id="comp-var-plies2" class="input mono" value="0" min="0" max="2" />
+              </div>
+            </div>
+
+            <!-- Output Save Path, Autosave, Auto-Resume & Caffeinate -->
+            <div class="form-grid-3">
+              <div class="field">
+                <label for="comp-save-path">Output Save Path (never overwrites)</label>
+                <input type="text" id="comp-save-path" class="input mono" value="working_models/gm_run.pt" />
+              </div>
+              <div class="field">
+                <label for="comp-save-every-min">Autosave Every (min, 0=off)</label>
+                <input type="number" id="comp-save-every-min" class="input mono" value="15" min="0" step="1" />
+              </div>
+              <div class="field" style="justify-content:flex-end;gap:5px">
+                <label class="checkbox-row"><input type="checkbox" id="comp-auto-resume" checked /> <strong>Auto-Resume</strong> (<code>--auto-resume</code>)</label>
+                <label class="checkbox-row"><input type="checkbox" id="comp-caffeinate" checked /> Wrap with <code>caffeinate -i</code></label>
+              </div>
+            </div>
+
+            <!-- LIVE M4 PRO 16 MB L2 CACHE BAR -->
+            <div class="l2-meter">
+              <div class="row-between">
+                <div>
+                  <strong style="font-size:12px">M4 Pro 16 MB L2 Cache Footprint (10P-Core Live Working Set)</strong>
+                  <span class="card-subtitle mono" id="est-params-text" style="margin-left:8px">— params</span>
+                </div>
+                <span class="badge emerald" id="est-l2-badge">— MB / 16.0 MB</span>
+              </div>
+              <div class="l2-bar-track">
+                <div class="l2-bar-fill fit" id="est-l2-fill" style="width:20%"></div>
+                <div class="l2-knee-marker" style="left:80%" title="16 MB M4 Pro L2 Budget (scale max 20 MB)"></div>
+              </div>
+              <div class="row-between card-subtitle mono">
+                <span id="est-chunk-info">CHUNK_ROWS=72 adaptive</span>
+                <span>16.0 MB L2 Knee ↑</span>
+                <span id="est-wallclock-info">Est. —</span>
+              </div>
+            </div>
+
+            <!-- Estimate Summary Strip -->
+            <div class="grid grid-3" style="gap:8px">
+              <div class="env-tile">
+                <div class="kpi-label">Est. Throughput</div>
+                <div class="mono" style="font-size:15px;font-weight:650;color:var(--cyan)" id="est-eps-val">—</div>
+              </div>
+              <div class="env-tile">
+                <div class="kpi-label">Est. Wall-Clock</div>
+                <div class="mono" style="font-size:15px;font-weight:650;color:var(--emerald)" id="est-wall-val">—</div>
+              </div>
+              <div class="env-tile">
+                <div class="kpi-label">Dominant Bottleneck</div>
+                <div class="mono" style="font-size:13px;font-weight:600;color:var(--text-primary)" id="est-bottleneck-val">—</div>
+              </div>
+            </div>
+
+            <!-- Real-Time Safety Linter Warnings & Errors -->
+            <div class="stack-10" id="est-linter-box"></div>
+
+            <!-- CLI Preview & Launch CTA -->
+            <div>
+              <div class="section-label">Generated CLI Command (Allowlisted Argv)</div>
+              <div class="cli-box" id="est-cli-preview">Configuring estimate…</div>
+            </div>
+
+            <div class="row-between">
+              <button type="button" class="btn" id="comp-copy-cmd">Copy CLI Command</button>
+              <button type="button" class="btn btn-emerald" id="comp-launch-btn">Launch Job</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ====================================================================
+         TAB 4 — MODEL COMPARISON & PARETO FRONTIER
+         ==================================================================== -->
+    <section class="view-panel stack-14" id="view-models">
+      <!-- Top Row: Pareto Frontier Scatter + Side-by-Side Diff Panel -->
+      <div class="grid grid-main-side">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">Strength vs Cost Pareto Frontier</h3>
+              <div class="card-subtitle">mEq vs gnubg 0-ply (Y) against M4 Pro inference cost (X) · Click any dot to compare</div>
+            </div>
+            <div class="row-gap">
+              <div class="segmented" id="pareto-x-toggle">
+                <button type="button" class="segmented-btn active" data-x="est_2ply_ms">2-Ply Latency (ms)</button>
+                <button type="button" class="segmented-btn" data-x="params">Params</button>
+              </div>
+            </div>
+          </div>
+          <div class="card-body compact">
+            <div class="row-between" style="margin-bottom:6px">
+              <div class="chart-legend">
+                <span class="legend-item"><span class="legend-swatch round" style="background:var(--cyan)"></span>Cubeful Money</span>
+                <span class="legend-item"><span class="legend-swatch round" style="background:var(--violet)"></span>Prob5 Match</span>
+                <span class="legend-item"><span class="legend-swatch round" style="background:var(--emerald)"></span>Cubeless / Other</span>
+                <span class="legend-item"><span class="legend-swatch" style="background:var(--amber)"></span>16 MB L2 Knee</span>
+              </div>
+              <span class="card-subtitle mono" id="pareto-count-label"></span>
+            </div>
+            <div class="chart-wrap pareto" id="pareto-chart"></div>
+          </div>
+        </div>
+
+        <!-- Side-by-Side 2-Model Diff Panel -->
+        <div class="card" id="model-diff-panel">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">Side-by-Side 2-Model Diff</h3>
+              <div class="card-subtitle">Compare architecture, L2 footprint, strength &amp; launch VR H2H</div>
+            </div>
+          </div>
+          <div class="card-body stack-10">
+            <div class="form-grid">
+              <div class="field">
+                <label for="diff-select-a" style="color:var(--cyan)">Model A (Candidate)</label>
+                <select id="diff-select-a" class="mono"></select>
+              </div>
+              <div class="field">
+                <label for="diff-select-b" style="color:var(--violet)">Model B (Baseline)</label>
+                <select id="diff-select-b" class="mono"></select>
+              </div>
+            </div>
+
+            <div id="diff-results-area" class="stack-10">
+              <div class="card-subtitle">Select two checkpoints to inspect deltas.</div>
+            </div>
+
+            <div class="row-gap" style="justify-content:flex-end">
+              <button type="button" class="btn btn-sm btn-primary" id="btn-diff-tier1">Tier-1 H2H (10k games, ~1m)</button>
+              <button type="button" class="btn btn-sm btn-emerald" id="btn-diff-tier2">Tier-2 H2H (50k games)</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Full Model Leaderboard Table -->
+      <div class="card">
+        <div class="card-header">
+          <div class="row-gap">
+            <h3 class="card-title">Model Leaderboard</h3>
+            <span class="badge" id="models-shown-badge">0 models</span>
+          </div>
+          <div class="row-gap">
+            <input type="text" id="models-search" class="input mono" placeholder="Search name, arch, md5…" style="width:220px;padding:4px 8px;font-size:12px" />
+            <select id="models-track-filter" class="mono" style="width:auto;padding:4px 8px;font-size:12px">
+              <option value="all">All Tracks</option>
+              <option value="cubeful-money">Cubeful Money</option>
+              <option value="cubeless_prob5">Prob5 Match</option>
+              <option value="other">Cubeless / DMP</option>
+            </select>
+            <select id="models-cat-filter" class="mono" style="width:auto;padding:4px 8px;font-size:12px">
+              <option value="all">All Categories</option>
+              <option value="production">Production</option>
+              <option value="experimental">Experimental</option>
+              <option value="working">Working</option>
+            </select>
+          </div>
+        </div>
+        <div class="table-scroll" style="max-height:460px">
+          <table class="data-table" id="models-table">
+            <thead>
+              <tr>
+                <th class="sortable" data-sort="name">Model</th>
+                <th class="sortable" data-sort="arch_label">Arch</th>
+                <th class="sortable right" data-sort="params">Params</th>
+                <th class="sortable right" data-sort="l2_mb_10t">L2 Fit (10t)</th>
+                <th class="sortable right" data-sort="est_2ply_ms">2-Ply ms</th>
+                <th class="sortable right" data-sort="vs_gnubg0_meq">vs gnubg 0-ply</th>
+                <th class="sortable right" data-sort="vs_prod_meq">vs Prod</th>
+                <th class="sortable right" data-sort="xg_pr_0ply">XG++ PR</th>
+                <th>MD5</th>
+                <th class="right">Compare</th>
+              </tr>
+            </thead>
+            <tbody id="models-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ====================================================================
+         TAB 5 — RUN HISTORY & LINEAGE
+         ==================================================================== -->
+    <section class="view-panel stack-14" id="view-history">
+      <!-- Multi-Run Overlay Chart -->
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h3 class="card-title">Multi-Run Overlay Chart</h3>
+            <div class="card-subtitle">Check 2–4 runs in the table below to overlay curves on one normalized axis</div>
+          </div>
+          <div class="row-gap">
+            <div class="chart-legend" id="overlay-legend"></div>
+            <select id="overlay-metric-select" class="mono" style="width:auto;padding:4px 8px;font-size:11.5px">
+              <option value="loss">Loss</option>
+              <option value="ep_per_sec">Throughput (ep/s)</option>
+              <option value="lr">Learning Rate</option>
+            </select>
+            <label class="checkbox-row" style="font-size:11.5px;color:var(--text-secondary)">
+              <input type="checkbox" id="overlay-norm-x" checked /> Normalize X (0–100%)
+            </label>
+          </div>
+        </div>
+        <div class="card-body compact">
+          <div class="chart-wrap tall" id="overlay-chart"></div>
+        </div>
+      </div>
+
+      <!-- Historical & Active Runs Table -->
+      <div class="card">
+        <div class="card-header">
+          <div class="row-gap">
+            <h3 class="card-title">Run History</h3>
+            <span class="badge" id="history-count-badge">0 runs</span>
+          </div>
+          <div class="row-gap">
+            <select id="history-tool-filter" class="mono" style="width:auto;padding:4px 8px;font-size:12px">
+              <option value="all">All Tools</option>
+              <option value="train_batch">train_batch</option>
+              <option value="train_prob5">train_prob5</option>
+              <option value="distill">distill</option>
+              <option value="label_bank">label_bank</option>
+              <option value="variance">variance</option>
+              <option value="average_checkpoints">average_checkpoints</option>
+            </select>
+            <select id="history-status-filter" class="mono" style="width:auto;padding:4px 8px;font-size:12px">
+              <option value="all">All Statuses</option>
+              <option value="running">Running</option>
+              <option value="interrupted">Interrupted</option>
+              <option value="completed">Completed</option>
+              <option value="stopped">Stopped</option>
+              <option value="failed">Failed</option>
+            </select>
+          </div>
+        </div>
+        <div class="table-scroll" style="max-height:340px">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th style="width:42px">Plot</th>
+                <th>Run ID</th>
+                <th>Tool / Stage</th>
+                <th>Status</th>
+                <th>Arch</th>
+                <th class="right">Progress</th>
+                <th class="right">Throughput</th>
+                <th class="right">Final Loss</th>
+                <th class="right">Elapsed</th>
+                <th class="right">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="runs-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Checkpoint Lineage Tree -->
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h3 class="card-title">Checkpoint Lineage Tree</h3>
+            <div class="card-subtitle">Visual ancestry graph: parent → expanded / distilled / polished / SWA → child</div>
+          </div>
+          <select id="lineage-track-filter" class="mono" style="width:auto;padding:4px 8px;font-size:12px">
+            <option value="all">All Tracks</option>
+            <option value="cubeful-money">Cubeful Money</option>
+            <option value="cubeless_prob5">Prob5 Match</option>
+          </select>
+        </div>
+        <div class="dag-canvas" id="lineage-chart" style="min-height:240px"></div>
+      </div>
+    </section>
+
+    <!-- ====================================================================
+         TAB 6 — SYSTEM & GATES
+         ==================================================================== -->
+    <section class="view-panel stack-14" id="view-system">
+      <!-- Host Hardware Summary -->
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h3 class="card-title">Apple Silicon M4 Pro Environment Health</h3>
+            <div class="card-subtitle" id="sys-host-meta">Inspecting local runtime binaries and disk budget…</div>
+          </div>
+          <div class="row-gap">
+            <span class="badge cyan" id="sys-cpu-badge">— cores</span>
+            <span class="badge emerald" id="sys-disk-badge">— GB free</span>
+            <span class="badge" id="sys-l2-badge">L2 Budget 16.0 MB</span>
+          </div>
+        </div>
+        <div class="card-body">
+          <div class="grid grid-4" id="sys-checks-grid"></div>
+        </div>
+      </div>
+
+      <!-- Tier 1 / Tier 2 / Tier 3 Grandmaster Certification Gates -->
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h3 class="card-title">Grandmaster Certification Gates (Tier 1 / Tier 2 / Tier 3)</h3>
+            <div class="card-subtitle">Statistical promotion gates required before promoting weights to production / NeonDojo</div>
+          </div>
+        </div>
+        <div class="card-body">
+          <div class="grid grid-3" id="sys-gates-grid"></div>
+        </div>
+      </div>
+
+      <!-- Reference Benchmarks Table -->
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h3 class="card-title">Reference Benchmarks &amp; Baselines</h3>
+            <div class="card-subtitle">Pinned playing-strength landmarks from PureTD's measured evaluation corpus</div>
+          </div>
+        </div>
+        <div class="table-scroll">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Benchmark / Model</th>
+                <th>Track / Scope</th>
+                <th class="right">vs gnubg 0-ply</th>
+                <th class="right">vs gnubg 1-ply</th>
+                <th class="right">XG++ PR</th>
+                <th>Notes</th>
+              </tr>
+            </thead>
+            <tbody id="sys-benchmarks-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ======================================================================
+       Confirmation Modal (for Run Stage Now / Launch / Stop)
+       ====================================================================== -->
+  <div class="modal-backdrop" id="confirm-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-card">
+      <div class="card-header">
+        <h3 class="card-title" id="modal-title">Confirm Action</h3>
+        <button type="button" class="btn btn-xs btn-ghost" id="modal-close-btn">✕</button>
+      </div>
+      <div class="card-body stack-10">
+        <p id="modal-message" style="margin:0;color:var(--text-secondary)"></p>
+        <div class="cli-box" id="modal-cli" style="display:none"></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn" id="modal-cancel-btn">Cancel</button>
+        <button type="button" class="btn btn-emerald" id="modal-confirm-btn">Confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Floating Tooltip & Toast Stack -->
+  <div id="chart-tooltip" class="chart-tooltip"></div>
+  <div id="toast-stack" class="toast-stack"></div>
+
+  <script src="/static/charts.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

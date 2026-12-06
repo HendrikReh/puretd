@@ -809,6 +809,12 @@ class Trainer:
         c_collect: bool = False,
         c_collect_backend: str = DEFAULT_C_COLLECT_BACKEND,
         c_collect_auto: bool = False,
+        metrics_logger=None,
+        save_every_minutes: float = 0.0,
+        resume_state: Optional[dict] = None,
+        resume_state_path: Optional[str] = None,
+        interrupt_guard=None,
+        resume_argv: Optional[Sequence[str]] = None,
     ) -> List[float]:
         """Round-based batch TD(0). A round collects
         `episodes_per_round` episodes, then trains `epochs_per_round`
@@ -1446,16 +1452,33 @@ class Trainer:
             round_seeds[r_idx] = h.seeds
             return h
 
+        num_rounds = math.ceil(num_episodes / episodes_per_round)
+        start_round_idx = 0
+        episodes_played = 0
+        prior_elapsed_s = 0.0
+        if resume_state is not None:
+            _rsched = resume_state.get("schedule") or {}
+            start_round_idx = int(_rsched.get("round_idx", 0))
+            episodes_played = int(_rsched.get("episodes_done", 0))
+            prior_elapsed_s = float(_rsched.get("elapsed_s", 0.0))
+            if next_save is not None:
+                while next_save <= episodes_played:
+                    next_save += save_every
+
         pending = None
         pending_round_size = 0
-        if use_pipeline:
-            pending_round_size = min(episodes_per_round, num_episodes)
-            if thread_collector is not None:
-                pending = _submit_threaded(pending_round_size, 0)
-            else:
-                pending = pool.map_async(
-                    _collect_worker, _build_worker_args(pending_round_size, 0),
-                )
+        if use_pipeline and start_round_idx < num_rounds:
+            pending_round_size = min(
+                episodes_per_round, max(num_episodes - episodes_played, 0),
+            )
+            if pending_round_size > 0:
+                if thread_collector is not None:
+                    pending = _submit_threaded(pending_round_size, start_round_idx)
+                else:
+                    pending = pool.map_async(
+                        _collect_worker,
+                        _build_worker_args(pending_round_size, start_round_idx),
+                    )
 
         def _collect_round(round_size, round_idx, pending):
             """One round's collection -> (enc_chunks, tgt_chunks,
@@ -1600,6 +1623,15 @@ class Trainer:
             print(f"  MLX GPU master: ON (mx.compile, "
                   f"eval_every={mlx_trainer.eval_every})", flush=True)
 
+        if resume_state is not None and resume_state.get("optimizer_state"):
+            if mlx_trainer is not None:
+                mlx_trainer.load_optimizer_state(resume_state["optimizer_state"])
+            else:
+                from tools.metrics_log import apply_torch_optimizer_state
+                apply_torch_optimizer_state(
+                    self.optimizer, self.agent.network, resume_state["optimizer_state"]
+                )
+
         # BG_TRAIN_CUDA_GRAPH (unset or 1 = on, the default; 0 = off):
         # replay full batches of the train step from a CUDA graph
         # (cuda_graph_step.py). Bitwise equal to train_step_dev; implies
@@ -1624,10 +1656,71 @@ class Trainer:
                 print(f"  NOTE: {GRAPH_ENV} ignored ({why}); eager train "
                       f"step.", flush=True)
 
+        self._last_train_status = {
+            "interrupted": False,
+            "episodes_done": episodes_played,
+            "round_idx": start_round_idx,
+            "interrupt_ckpt": None,
+            "resume_state_path": resume_state_path,
+        }
+
+        def _write_resume_sidecar(latest_ckpt: Optional[str], next_round_idx: int,
+                                  eps_done: int, total_elapsed_s: float) -> Optional[str]:
+            if not resume_state_path:
+                return None
+            from tools.metrics_log import (
+                build_resume_payload, extract_torch_optimizer_state, save_resume_state,
+            )
+            if mlx_trainer is not None:
+                opt_st = mlx_trainer.export_optimizer_state()
+            else:
+                opt_st = extract_torch_optimizer_state(self.optimizer, self.agent.network)
+            payload = build_resume_payload(
+                tool="train_batch",
+                net=self.agent.network,
+                optimizer_state=opt_st,
+                schedule={
+                    "episodes_done": int(eps_done),
+                    "total_episodes": int(num_episodes),
+                    "round_idx": int(next_round_idx),
+                    "lr": float(start_lr),
+                    "end_lr": float(end_lr) if end_lr is not None else None,
+                    "warmup_cycles": int(warmup_cycles),
+                    "episodes_per_round": int(episodes_per_round),
+                    "batch_size": int(batch_size),
+                    "oneply": bool(oneply),
+                    "grad_clip": float(self.grad_clip) if self.grad_clip is not None else None,
+                    "seed": seed,
+                    "elapsed_s": float(total_elapsed_s),
+                },
+                paths={
+                    "save_path": save_path,
+                    "latest_ckpt": latest_ckpt,
+                    "metrics_log": getattr(metrics_logger, "path", None),
+                    "run_id": getattr(metrics_logger, "run_id", None),
+                    "argv": list(resume_argv) if resume_argv is not None else list(sys.argv),
+                },
+                train_params=train_params,
+            )
+            return save_resume_state(resume_state_path, payload)
+
         try:
-            num_rounds = math.ceil(num_episodes / episodes_per_round)
-            episodes_played = 0
-            for round_idx in range(num_rounds):
+            collector_backend = (
+                c_collect_backend if c_active
+                else ("cuda_vectorized" if vec_active else "python")
+            )
+            if metrics_out is not None:
+                metrics_out["collector_backend"] = collector_backend
+            if train_params is not None:
+                train_params["collector_backend"] = collector_backend
+            t0_rounds = time.perf_counter()
+            last_autosave_t = t0_rounds
+            autosave_interval_s = (
+                float(save_every_minutes) * 60.0
+                if (save_path and save_every_minutes and save_every_minutes > 0.0)
+                else 0.0
+            )
+            for round_idx in range(start_round_idx, num_rounds):
                 round_size = min(
                     episodes_per_round, num_episodes - episodes_played,
                 )
@@ -1718,6 +1811,63 @@ class Trainer:
                             f"no usable samples this round",
                             flush=True,
                         )
+                    if metrics_logger is not None:
+                        elapsed_s = prior_elapsed_s + (time.perf_counter() - t0_rounds)
+                        eta_s = (
+                            elapsed_s / max(episodes_played, 1)
+                            * max(num_episodes - episodes_played, 0)
+                        )
+                        metrics_logger.round(
+                            round=round_idx + 1,
+                            total_rounds=num_rounds,
+                            episodes=episodes_played,
+                            total_episodes=num_episodes,
+                            pool_size=0,
+                            avg_game_len=0.0,
+                            loss=None,
+                            val_loss=None,
+                            lr=current_lr,
+                            collect_s=round(_collect_dt, 4),
+                            train_s=0.0,
+                            ep_per_sec=round(episodes_played / max(elapsed_s, 1e-9), 2),
+                            discarded_overlong=int(n_discarded),
+                            collector_backend=collector_backend,
+                            elapsed_s=round(elapsed_s, 3),
+                            eta_s=round(eta_s, 2),
+                        )
+                    if interrupt_guard is not None and interrupt_guard.requested:
+                        int_ckpt = None
+                        elapsed_total = prior_elapsed_s + (time.perf_counter() - t0_rounds)
+                        if save_path:
+                            root, ext = os.path.splitext(save_path)
+                            int_ckpt = _unique_ckpt_path(
+                                f"{root}_interrupt_ep{episodes_played}{ext or '.pt'}"
+                            )
+                            self.agent.network.save(int_ckpt, train_params=train_params)
+                            saved_sidecar = _write_resume_sidecar(
+                                int_ckpt, round_idx + 1, episodes_played, elapsed_total,
+                            )
+                            print(
+                                f"  -> interrupt checkpoint saved: {int_ckpt}"
+                                + (f" (resume state: {saved_sidecar})" if saved_sidecar else ""),
+                                flush=True,
+                            )
+                            if metrics_logger is not None:
+                                metrics_logger.checkpoint(
+                                    path=int_ckpt,
+                                    episodes=episodes_played,
+                                    round=round_idx + 1,
+                                    kind="interrupt",
+                                    resume_state_path=saved_sidecar,
+                                )
+                        self._last_train_status = {
+                            "interrupted": True,
+                            "episodes_done": episodes_played,
+                            "round_idx": round_idx + 1,
+                            "interrupt_ckpt": int_ckpt,
+                            "resume_state_path": resume_state_path,
+                        }
+                        break
                     continue
 
                 # BG_POOL_ON_DEVICE=1 (experimental): keep the pool on the
@@ -1774,6 +1924,7 @@ class Trainer:
                         torch.cuda.synchronize(_dev)
                 ph["h2d"] = time.perf_counter() - _t_train_start
                 ph["perm"] = ph["steps"] = 0.0
+                n_losses_before = len(losses)
                 for _epoch in range(epochs_per_round):
                     _t = time.perf_counter()
                     perm = np.arange(n)
@@ -1816,9 +1967,39 @@ class Trainer:
                 if mlx_trainer is not None:
                     mlx_trainer.sync_to_torch(self.agent.network)
 
+                _train_dt = time.perf_counter() - _t_train_start
                 if metrics_out is not None:
-                    metrics_out.setdefault("train_times", []).append(
-                        time.perf_counter() - _t_train_start
+                    metrics_out.setdefault("train_times", []).append(_train_dt)
+
+                if metrics_logger is not None:
+                    round_batch_losses = losses[n_losses_before:]
+                    round_avg_loss = (
+                        sum(round_batch_losses) / len(round_batch_losses)
+                        if round_batch_losses else None
+                    )
+                    elapsed_s = prior_elapsed_s + (time.perf_counter() - t0_rounds)
+                    eta_s = (
+                        elapsed_s / max(episodes_played, 1)
+                        * max(num_episodes - episodes_played, 0)
+                    )
+                    kept_eps = max(round_size - n_discarded, 1)
+                    metrics_logger.round(
+                        round=round_idx + 1,
+                        total_rounds=num_rounds,
+                        episodes=episodes_played,
+                        total_episodes=num_episodes,
+                        pool_size=int(n),
+                        avg_game_len=round(n / kept_eps, 2),
+                        loss=round_avg_loss,
+                        val_loss=None,
+                        lr=current_lr,
+                        collect_s=round(_collect_dt, 4),
+                        train_s=round(_train_dt, 4),
+                        ep_per_sec=round(episodes_played / max(elapsed_s, 1e-9), 2),
+                        discarded_overlong=int(n_discarded),
+                        collector_backend=collector_backend,
+                        elapsed_s=round(elapsed_s, 3),
+                        eta_s=round(eta_s, 2),
                     )
 
                 if log_every and (round_idx + 1) % log_every == 0:
@@ -1853,15 +2034,101 @@ class Trainer:
                         metrics_out.setdefault("round_phases", []).append(
                             dict(ph))
 
+                saved_this_round = False
                 if next_save is not None and episodes_played >= next_save:
                     root, ext = os.path.splitext(save_path)
                     ckpt_path = _unique_ckpt_path(
                         f"{root}_ep{episodes_played}{ext or '.pt'}")
                     self.agent.network.save(
                         ckpt_path, train_params=train_params)
+                    elapsed_total = prior_elapsed_s + (time.perf_counter() - t0_rounds)
+                    saved_sidecar = _write_resume_sidecar(
+                        ckpt_path, round_idx + 1, episodes_played, elapsed_total,
+                    )
                     print(f"  -> checkpoint saved: {ckpt_path}", flush=True)
+                    if metrics_logger is not None:
+                        metrics_logger.checkpoint(
+                            path=ckpt_path,
+                            episodes=episodes_played,
+                            round=round_idx + 1,
+                            kind="periodic",
+                            resume_state_path=saved_sidecar,
+                        )
+                    last_autosave_t = time.perf_counter()
+                    saved_this_round = True
                     while next_save <= episodes_played:
                         next_save += save_every
+
+                if (
+                    not saved_this_round
+                    and autosave_interval_s > 0.0
+                    and (time.perf_counter() - last_autosave_t) >= autosave_interval_s
+                    and episodes_played < num_episodes
+                ):
+                    root, ext = os.path.splitext(save_path)
+                    ckpt_path = _unique_ckpt_path(
+                        f"{root}_autosave_ep{episodes_played}{ext or '.pt'}")
+                    self.agent.network.save(ckpt_path, train_params=train_params)
+                    elapsed_total = prior_elapsed_s + (time.perf_counter() - t0_rounds)
+                    saved_sidecar = _write_resume_sidecar(
+                        ckpt_path, round_idx + 1, episodes_played, elapsed_total,
+                    )
+                    print(
+                        f"  -> timed autosave: {ckpt_path}"
+                        + (f" (resume state: {saved_sidecar})" if saved_sidecar else ""),
+                        flush=True,
+                    )
+                    if metrics_logger is not None:
+                        metrics_logger.checkpoint(
+                            path=ckpt_path,
+                            episodes=episodes_played,
+                            round=round_idx + 1,
+                            kind="autosave",
+                            resume_state_path=saved_sidecar,
+                        )
+                    last_autosave_t = time.perf_counter()
+
+                self._last_train_status["episodes_done"] = episodes_played
+                self._last_train_status["round_idx"] = round_idx + 1
+
+                if (
+                    interrupt_guard is not None
+                    and interrupt_guard.requested
+                    and episodes_played < num_episodes
+                ):
+                    int_ckpt = None
+                    saved_sidecar = None
+                    elapsed_total = prior_elapsed_s + (time.perf_counter() - t0_rounds)
+                    if save_path:
+                        root, ext = os.path.splitext(save_path)
+                        int_ckpt = _unique_ckpt_path(
+                            f"{root}_interrupt_ep{episodes_played}{ext or '.pt'}"
+                        )
+                        self.agent.network.save(int_ckpt, train_params=train_params)
+                        saved_sidecar = _write_resume_sidecar(
+                            int_ckpt, round_idx + 1, episodes_played, elapsed_total,
+                        )
+                        print(
+                            f"  -> interrupt checkpoint saved: {int_ckpt}"
+                            + (f" (resume state: {saved_sidecar})" if saved_sidecar else ""),
+                            flush=True,
+                        )
+                        if metrics_logger is not None:
+                            metrics_logger.checkpoint(
+                                path=int_ckpt,
+                                episodes=episodes_played,
+                                round=round_idx + 1,
+                                kind="interrupt",
+                                resume_state_path=saved_sidecar,
+                            )
+                    self._last_train_status = {
+                        "interrupted": True,
+                        "episodes_done": episodes_played,
+                        "round_idx": round_idx + 1,
+                        "interrupt_ckpt": int_ckpt,
+                        "resume_state_path": saved_sidecar or resume_state_path,
+                    }
+                    break
 
         finally:
             if thread_collector is not None:
