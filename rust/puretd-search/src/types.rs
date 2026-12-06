@@ -352,6 +352,27 @@ impl MoveFilter {
         }
     }
 
+    /// Preset for 3-ply cube level-1 (`d = 3`) screening (`min 1, max 3, thresh 0.06`).
+    #[inline]
+    pub const fn analysis_3ply_cube_l1() -> Self {
+        Self {
+            min_keep: 1,
+            max_keep: 3,
+            thresh: 0.06,
+        }
+    }
+
+    /// Preset for 3-ply cube level-2 (`d = 2` inside `d = 3`) screening
+    /// (`min 1, max 2, thresh 0.04`).
+    #[inline]
+    pub const fn analysis_3ply_cube_l2() -> Self {
+        Self {
+            min_keep: 1,
+            max_keep: 2,
+            thresh: 0.04,
+        }
+    }
+
     /// Fixed top-`k` non-terminal move filter (matching `bg_nply.c` / `TDAgent` `twoply_k`).
     #[inline]
     pub const fn top_k(k: u8) -> Self {
@@ -487,15 +508,30 @@ pub enum AnalysisPreset {
     Play2Ply,
     /// Full-width exact 2-ply search (`ALL` at root and L1).
     Exact,
+    /// Threshold-gated 3-ply cube analysis (`L1: min 1, max 3, thresh 0.06`;
+    /// `L2: min 1, max 2, thresh 0.04`; Phase 6 falsification gate winner for cube play).
+    /// Checker analysis caps at `Analysis2Ply` (3-ply checker play failed the Phase 6 gate).
+    Analysis3PlyCube,
 }
 
 impl AnalysisPreset {
-    /// Maximum search depth (`plies`) for this preset.
+    /// Maximum search depth (`plies`) for this preset (cube analysis; see
+    /// [`Self::checker_max_depth`] for checker play).
     #[inline]
     pub const fn max_depth(self) -> u8 {
         match self {
             Self::Analysis1Ply => 1,
             Self::Analysis2Ply | Self::Play2Ply | Self::Exact => 2,
+            Self::Analysis3PlyCube => 3,
+        }
+    }
+
+    /// Maximum checker-play search depth (`plies`) for this preset.
+    #[inline]
+    pub const fn checker_max_depth(self) -> u8 {
+        match self {
+            Self::Analysis3PlyCube => 2,
+            _ => self.max_depth(),
         }
     }
 
@@ -504,19 +540,39 @@ impl AnalysisPreset {
     pub const fn root_filter(self) -> MoveFilter {
         match self {
             Self::Analysis1Ply => MoveFilter::analysis_1ply(),
-            Self::Analysis2Ply => MoveFilter::analysis_2ply_root(),
+            Self::Analysis2Ply | Self::Analysis3PlyCube => MoveFilter::analysis_2ply_root(),
             Self::Play2Ply => MoveFilter::play_2ply_root(),
             Self::Exact => MoveFilter::ALL,
         }
     }
 
-    /// Level-1 (`d = 2`) move filter for this preset.
+    /// Level-1 (`d = 2` for 2-ply; `d = 3` for 3-ply) move filter for this preset.
     #[inline]
     pub const fn level1_filter(self) -> MoveFilter {
         match self {
             Self::Analysis1Ply | Self::Exact => MoveFilter::ALL,
             Self::Analysis2Ply => MoveFilter::analysis_2ply_l1(),
             Self::Play2Ply => MoveFilter::play_2ply_l1(),
+            Self::Analysis3PlyCube => MoveFilter::analysis_3ply_cube_l1(),
+        }
+    }
+
+    /// Optional Level-2 (`d = 2` inside `d = 3`) move filter for this preset.
+    #[inline]
+    pub const fn level2_filter(self) -> Option<MoveFilter> {
+        match self {
+            Self::Analysis3PlyCube => Some(MoveFilter::analysis_3ply_cube_l2()),
+            _ => None,
+        }
+    }
+
+    /// Inner `[d2_filter, d3_filter]` pair for [`filter_hash`] and multi-ply recursion.
+    #[inline]
+    pub const fn inner_filters(self) -> [MoveFilter; 2] {
+        let l1 = self.level1_filter();
+        match self.level2_filter() {
+            Some(l2) => [l2, l1],
+            None => [l1, l1],
         }
     }
 }
@@ -636,8 +692,11 @@ impl EngineMode {
 pub struct SearchConfig {
     /// Root 0-ply move filter applied before 1-ply/deep expansion.
     pub root_filter: MoveFilter,
-    /// Level-1 (`d = 2`) move filter applied to non-terminal replies inside `W(pos, 2)`.
+    /// Level-1 (`d = 2` for 2-ply, `d = 3` for 3-ply) move filter applied to opponent's first reply.
     pub level1_filter: MoveFilter,
+    /// Optional Level-2 (`d = 2` inside a 3-ply search) move filter. When `None`, falls back to
+    /// `level1_filter`.
+    pub level2_filter: Option<MoveFilter>,
     /// Controls whether cube decisions are folded (`Full` default; `None` for dead-cube mode).
     pub cube_levels: CubeLevels,
     /// When `true`, `d >= 2` internal cubeful folds use `max(v_nd, min(2 * v_take, 1.0))`
@@ -684,6 +743,7 @@ impl Default for SearchConfig {
         Self {
             root_filter: MoveFilter::ALL,
             level1_filter: MoveFilter::ALL,
+            level2_filter: None,
             cube_levels: CubeLevels::Full,
             parity_internal_fold: false,
             bearoff_leaves_only: false,
@@ -708,6 +768,19 @@ impl SearchConfig {
         Self {
             board_sanity: matches!(mode, EngineMode::Prob5Jan),
             ..Self::default()
+        }
+    }
+
+    /// Preset configuration for Phase 6 cube-only 3-ply analysis (`L1 = 1..3 / 0.06`,
+    /// `L2 = 1..2 / 0.04`, `clamp_cubeful_leaves = true`).
+    #[inline]
+    pub fn analysis_3ply_cube(mode: EngineMode) -> Self {
+        Self {
+            root_filter: MoveFilter::analysis_2ply_root(),
+            level1_filter: MoveFilter::analysis_3ply_cube_l1(),
+            level2_filter: Some(MoveFilter::analysis_3ply_cube_l2()),
+            clamp_cubeful_leaves: true,
+            ..Self::default_for_mode(mode)
         }
     }
 
@@ -750,6 +823,14 @@ impl SearchConfig {
                 "level1_filter.thresh must be >= 0.0, got {}",
                 self.level1_filter.thresh
             )));
+        }
+        if let Some(l2) = self.level2_filter {
+            if l2.thresh.is_nan() || l2.thresh < 0.0 {
+                return Err(SearchError::InvalidArguments(format!(
+                    "level2_filter.thresh must be >= 0.0, got {}",
+                    l2.thresh
+                )));
+            }
         }
         if self.parity_select1_root && mode == EngineMode::Prob5Jan && !self.root_filter.is_all() {
             return Err(SearchError::InvalidArguments(

@@ -622,10 +622,18 @@ impl Engine {
                 None,
                 None,
             ),
-            AnalysisPreset::Analysis2Ply => {
-                // Match streaming Analysis2Ply bit-identically by screening Pass 2 on Pass 1 MWCs.
+            AnalysisPreset::Analysis2Ply | AnalysisPreset::Analysis3PlyCube => {
+                // Match streaming Analysis2Ply bit-identically by screening Pass 2 on Pass 1 MWCs
+                // (Phase 6 falsification gate dropped 3-ply checker search).
                 let cancel = CancelToken::new();
-                self.analyze_match_moves_streaming(board, dice, ctx, preset, &cancel, |_| {})
+                self.analyze_match_moves_streaming(
+                    board,
+                    dice,
+                    ctx,
+                    AnalysisPreset::Analysis2Ply,
+                    &cancel,
+                    |_| {},
+                )
             }
         }
     }
@@ -710,8 +718,17 @@ impl Engine {
                 });
                 Ok(moves2)
             }
-            AnalysisPreset::Analysis2Ply | AnalysisPreset::Exact => {
-                let d1_filter = if preset == AnalysisPreset::Exact {
+            AnalysisPreset::Analysis2Ply
+            | AnalysisPreset::Exact
+            | AnalysisPreset::Analysis3PlyCube => {
+                // Phase 6 falsification gate dropped 3-ply checker search: Analysis3PlyCube
+                // runs Analysis2Ply for match checker play.
+                let eff_preset = if preset == AnalysisPreset::Analysis3PlyCube {
+                    AnalysisPreset::Analysis2Ply
+                } else {
+                    preset
+                };
+                let d1_filter = if eff_preset == AnalysisPreset::Exact {
                     MoveFilter::ALL
                 } else {
                     MoveFilter::analysis_1ply()
@@ -750,8 +767,8 @@ impl Engine {
                     dice,
                     ctx,
                     2,
-                    preset.root_filter(),
-                    preset.level1_filter(),
+                    eff_preset.root_filter(),
+                    eff_preset.level1_filter(),
                     Some((&prior_mwc, &prior_probs, &prior_depth)),
                     Some(cancel),
                 )?;
@@ -773,22 +790,24 @@ impl Engine {
         ctx: MatchContext,
         preset: AnalysisPreset,
     ) -> Result<MatchCubeDecision, SearchError> {
-        self.analyze_match_cube_impl(board, ctx, preset.max_depth(), preset.level1_filter(), None)
+        self.analyze_match_cube_impl(board, ctx, preset.max_depth(), preset.inner_filters(), None)
     }
 
     /// Analyze a match-play doubling-cube decision at an explicit depth `plies` (`0..=MAX_DEPTH`)
-    /// using `self.config().level1_filter`.
+    /// using `self.config().level1_filter` (and `self.config().level2_filter` at `plies == 3`).
     pub fn analyze_match_cube_at_depth(
         &self,
         board: &BoardState,
         ctx: MatchContext,
         plies: u8,
     ) -> Result<MatchCubeDecision, SearchError> {
-        self.analyze_match_cube_impl(board, ctx, plies, self.config().level1_filter, None)
+        let inner = self.match_inner_filters_for(plies, self.config().level1_filter);
+        self.analyze_match_cube_impl(board, ctx, plies, inner, None)
     }
 
     /// Iterative-deepening streaming match cube analysis (`1-ply` then `2-ply` for `Analysis2Ply`
-    /// and `Exact`; single pass for `Analysis1Ply` and `Play2Ply`).
+    /// and `Exact`; `1-ply` -> `2-ply` -> `3-ply` for `Analysis3PlyCube`; single pass for
+    /// `Analysis1Ply` and `Play2Ply`).
     ///
     /// `on_depth` is invoked strictly on the calling thread between passes; respects `cancel`.
     pub fn analyze_match_cube_streaming<F>(
@@ -808,8 +827,13 @@ impl Engine {
 
         match preset {
             AnalysisPreset::Analysis1Ply => {
-                let d1 =
-                    self.analyze_match_cube_impl(board, ctx, 1, MoveFilter::ALL, Some(cancel))?;
+                let d1 = self.analyze_match_cube_impl(
+                    board,
+                    ctx,
+                    1,
+                    [MoveFilter::ALL; 2],
+                    Some(cancel),
+                )?;
                 check_cancel(Some(cancel))?;
                 on_depth(MatchDepthUpdate {
                     depth: 1,
@@ -823,7 +847,7 @@ impl Engine {
                     board,
                     ctx,
                     2,
-                    preset.level1_filter(),
+                    preset.inner_filters(),
                     Some(cancel),
                 )?;
                 check_cancel(Some(cancel))?;
@@ -835,8 +859,13 @@ impl Engine {
                 Ok(d2)
             }
             AnalysisPreset::Analysis2Ply | AnalysisPreset::Exact => {
-                let d1 =
-                    self.analyze_match_cube_impl(board, ctx, 1, MoveFilter::ALL, Some(cancel))?;
+                let d1 = self.analyze_match_cube_impl(
+                    board,
+                    ctx,
+                    1,
+                    [MoveFilter::ALL; 2],
+                    Some(cancel),
+                )?;
                 check_cancel(Some(cancel))?;
                 on_depth(MatchDepthUpdate {
                     depth: 1,
@@ -848,7 +877,7 @@ impl Engine {
                     board,
                     ctx,
                     2,
-                    preset.level1_filter(),
+                    preset.inner_filters(),
                     Some(cancel),
                 )?;
                 check_cancel(Some(cancel))?;
@@ -859,10 +888,66 @@ impl Engine {
                 });
                 Ok(d2)
             }
+            AnalysisPreset::Analysis3PlyCube => {
+                let d1 = self.analyze_match_cube_impl(
+                    board,
+                    ctx,
+                    1,
+                    [MoveFilter::ALL; 2],
+                    Some(cancel),
+                )?;
+                check_cancel(Some(cancel))?;
+                on_depth(MatchDepthUpdate {
+                    depth: 1,
+                    moves: Vec::new(),
+                    cube: Some(d1),
+                });
+                check_cancel(Some(cancel))?;
+                let d2 = self.analyze_match_cube_impl(
+                    board,
+                    ctx,
+                    2,
+                    AnalysisPreset::Analysis2Ply.inner_filters(),
+                    Some(cancel),
+                )?;
+                check_cancel(Some(cancel))?;
+                on_depth(MatchDepthUpdate {
+                    depth: 2,
+                    moves: Vec::new(),
+                    cube: Some(d2),
+                });
+                check_cancel(Some(cancel))?;
+                let d3 = self.analyze_match_cube_impl(
+                    board,
+                    ctx,
+                    3,
+                    preset.inner_filters(),
+                    Some(cancel),
+                )?;
+                check_cancel(Some(cancel))?;
+                on_depth(MatchDepthUpdate {
+                    depth: 3,
+                    moves: Vec::new(),
+                    cube: Some(d3),
+                });
+                Ok(d3)
+            }
         }
     }
 
     // ── Core Match W / V Recursion ───────────────────────────────────
+
+    #[inline]
+    fn match_inner_filters_for(&self, plies: u8, level1_filter: MoveFilter) -> [MoveFilter; 2] {
+        if plies >= 3 {
+            [
+                self.config().level2_filter.unwrap_or(level1_filter),
+                level1_filter,
+            ]
+        } else {
+            [level1_filter, level1_filter]
+        }
+    }
 
     fn eval_match_pre_cube_entry(
         &self,
@@ -934,6 +1019,19 @@ impl Engine {
         cancel: Option<&CancelToken>,
         scratch: &mut MatchWorkerScratch,
     ) -> Result<[f64; MAX_MATCH_CTXS], SearchError> {
+        let inner_filters = self.match_inner_filters_for(plies, level1_filter);
+        self.eval_match_post_cube_entry_filters(board, ctxs, plies, inner_filters, cancel, scratch)
+    }
+
+    fn eval_match_post_cube_entry_filters(
+        &self,
+        board: &BoardState,
+        ctxs: &[MatchContext],
+        plies: u8,
+        inner_filters: [MoveFilter; 2],
+        cancel: Option<&CancelToken>,
+        scratch: &mut MatchWorkerScratch,
+    ) -> Result<[f64; MAX_MATCH_CTXS], SearchError> {
         check_cancel(cancel)?;
         if plies >= 2 && self.use_parallel_pool() {
             if board.is_game_over() {
@@ -945,13 +1043,13 @@ impl Engine {
                 board,
                 ctxs,
                 plies,
-                level1_filter,
+                inner_filters,
                 &mut tasks,
                 &mut scratch.eval,
                 &mut scratch.depths[0],
             )?;
             if !tasks.is_empty() {
-                let results = self.execute_match_flat_tasks(&tasks, level1_filter, cancel)?;
+                let results = self.execute_match_flat_tasks(&tasks, inner_filters, cancel)?;
                 self.finalize_match_l1_plan(&mut plan, &results, true);
             } else if plan.n_miss > 0 {
                 // All 21 rolls were purely terminal.
@@ -965,7 +1063,7 @@ impl Engine {
             board,
             ctxs,
             plies,
-            level1_filter,
+            inner_filters,
             cancel,
             &mut scratch.eval,
             &mut scratch.depths,
@@ -1018,7 +1116,7 @@ impl Engine {
         board: &BoardState,
         req_ctxs: &[MatchContext],
         plies: u8,
-        level1_filter: MoveFilter,
+        inner_filters: [MoveFilter; 2],
         cancel: Option<&CancelToken>,
         eval: &mut EvalScratch,
         depths: &mut [MatchDepthScratch],
@@ -1058,7 +1156,7 @@ impl Engine {
             board,
             &closure.w_ctxs[..closure.w_len],
             plies,
-            level1_filter,
+            inner_filters,
             cancel,
             eval,
             depths,
@@ -1082,7 +1180,7 @@ impl Engine {
         board: &BoardState,
         ctxs: &[MatchContext],
         plies: u8,
-        level1_filter: MoveFilter,
+        inner_filters: [MoveFilter; 2],
         cancel: Option<&CancelToken>,
         eval: &mut EvalScratch,
         depths: &mut [MatchDepthScratch],
@@ -1113,7 +1211,12 @@ impl Engine {
         }
 
         let chash = self.match_config_hash();
-        let fhash = filter_hash(plies, &[level1_filter]);
+        let fhash = filter_hash(plies, &inner_filters);
+        let active_filter = if plies >= 3 {
+            inner_filters[1]
+        } else {
+            inner_filters[0]
+        };
 
         let mut out = [0.0f64; MAX_MATCH_CTXS];
         let mut miss_orig = [0usize; MAX_MATCH_CTXS];
@@ -1240,7 +1343,7 @@ impl Engine {
                             &pass_board,
                             &opp_ctxs[..n_miss],
                             plies - 1,
-                            level1_filter,
+                            inner_filters,
                             cancel,
                             eval,
                             lower_depths,
@@ -1279,7 +1382,7 @@ impl Engine {
                 }
                 cur.roll_keep[m].clear();
                 cur.roll_keep[m].resize(nr, false);
-                let _ = level1_filter.apply(
+                let _ = active_filter.apply(
                     &cur.roll_scores[..nr],
                     &cur.roll_term[..nr],
                     &mut cur.filter_order,
@@ -1322,7 +1425,7 @@ impl Engine {
                     &child_board,
                     &sub_ctxs[..sub_n],
                     plies - 1,
-                    level1_filter,
+                    inner_filters,
                     cancel,
                     eval,
                     lower_depths,
@@ -1382,7 +1485,7 @@ impl Engine {
         board: &BoardState,
         ctxs: &[MatchContext],
         plies: u8,
-        level1_filter: MoveFilter,
+        inner_filters: [MoveFilter; 2],
         tasks: &mut Vec<MatchFlatChildTask>,
         eval: &mut EvalScratch,
         cur: &mut MatchDepthScratch,
@@ -1390,7 +1493,12 @@ impl Engine {
         let met = self.met();
         let x = self.config().janowski_x;
         let chash = self.match_config_hash();
-        let fhash = filter_hash(plies, &[level1_filter]);
+        let fhash = filter_hash(plies, &inner_filters);
+        let active_filter = if plies >= 3 {
+            inner_filters[1]
+        } else {
+            inner_filters[0]
+        };
 
         let mut plan = MatchL1Plan {
             board: *board,
@@ -1516,7 +1624,7 @@ impl Engine {
                 }
                 cur.roll_keep[m].clear();
                 cur.roll_keep[m].resize(nr, false);
-                let _ = level1_filter.apply(
+                let _ = active_filter.apply(
                     &cur.roll_scores[..nr],
                     &cur.roll_term[..nr],
                     &mut cur.filter_order,
@@ -1571,7 +1679,7 @@ impl Engine {
     fn execute_match_flat_tasks(
         &self,
         tasks: &[MatchFlatChildTask],
-        level1_filter: MoveFilter,
+        inner_filters: [MoveFilter; 2],
         cancel: Option<&CancelToken>,
     ) -> Result<Vec<MatchFlatTaskResult>, SearchError> {
         check_cancel(cancel)?;
@@ -1605,7 +1713,7 @@ impl Engine {
                                 &task.board,
                                 &task.sub_ctxs[..sub_n],
                                 task.depth_child,
-                                level1_filter,
+                                inner_filters,
                                 cancel,
                                 &mut scratch.eval,
                                 &mut scratch.depths,
@@ -1850,13 +1958,14 @@ impl Engine {
             if !eval_cands.is_empty() {
                 if !self.use_parallel_pool() || (plies == 1 && eval_cands.len() == 1) {
                     let (lower_depths, _) = root_ws.depths.split_at_mut(root_slot);
+                    let inner_filters = self.match_inner_filters_for(plies, level1_filter);
                     for &(cand_i, rs) in &eval_cands {
                         check_cancel(cancel)?;
                         let opp_vals = self.eval_match_pre_cube_multi_seq(
                             &rs,
                             &[opp_ctx],
                             plies,
-                            level1_filter,
+                            inner_filters,
                             cancel,
                             &mut root_ws.eval,
                             lower_depths,
@@ -1946,7 +2055,7 @@ impl Engine {
                             &rs,
                             &[opp_ctx],
                             1,
-                            MoveFilter::ALL,
+                            [MoveFilter::ALL; 2],
                             cancel,
                             &mut scratch.eval,
                             &mut scratch.depths,
@@ -1977,6 +2086,7 @@ impl Engine {
         root_ws: &mut MatchWorkerScratch,
     ) -> Result<Vec<f64>, SearchError> {
         check_cancel(cancel)?;
+        let inner_filters = self.match_inner_filters_for(plies, level1_filter);
         let n = cands.len();
         let fold_cube = self.match_fold_enabled();
         let met = self.met();
@@ -2007,7 +2117,7 @@ impl Engine {
                                     opp_ctx,
                                     plies,
                                     fold_cube,
-                                    level1_filter,
+                                    inner_filters,
                                     &mut wscratch.eval,
                                     &mut wscratch.depths[0],
                                 )?;
@@ -2033,7 +2143,7 @@ impl Engine {
                 opp_ctx,
                 plies,
                 fold_cube,
-                level1_filter,
+                inner_filters,
                 &mut root_ws.eval,
                 &mut root_ws.depths[0],
             )?);
@@ -2059,7 +2169,7 @@ impl Engine {
         }
 
         // Execute ALL child tasks across all candidates in ONE flat parallel pass.
-        let task_results = self.execute_match_flat_tasks(&all_tasks, level1_filter, cancel)?;
+        let task_results = self.execute_match_flat_tasks(&all_tasks, inner_filters, cancel)?;
 
         // Deterministic per-candidate reduction + W -> V fold.
         let mut out = Vec::with_capacity(n);
@@ -2093,7 +2203,7 @@ impl Engine {
         opp_ctx: MatchContext,
         plies: u8,
         fold_cube: bool,
-        level1_filter: MoveFilter,
+        inner_filters: [MoveFilter; 2],
         eval: &mut EvalScratch,
         cur: &mut MatchDepthScratch,
     ) -> Result<(MatchCandPlanState, Vec<MatchFlatChildTask>), SearchError> {
@@ -2121,7 +2231,7 @@ impl Engine {
             rs,
             &closure.w_ctxs[..closure.w_len],
             plies,
-            level1_filter,
+            inner_filters,
             &mut local_tasks,
             eval,
             cur,
@@ -2143,7 +2253,7 @@ impl Engine {
         board: &BoardState,
         ctx: MatchContext,
         plies: u8,
-        level1_filter: MoveFilter,
+        inner_filters: [MoveFilter; 2],
         cancel: Option<&CancelToken>,
     ) -> Result<MatchCubeDecision, SearchError> {
         self.require_match_mode()?;
@@ -2159,8 +2269,14 @@ impl Engine {
         let ws = &mut guard.scratches[0];
 
         if !ctx.can_offer() {
-            let w =
-                self.eval_match_post_cube_entry(board, &[ctx], plies, level1_filter, cancel, ws)?;
+            let w = self.eval_match_post_cube_entry_filters(
+                board,
+                &[ctx],
+                plies,
+                inner_filters,
+                cancel,
+                ws,
+            )?;
             return Ok(MatchCubeDecision {
                 offer_double: false,
                 take: false,
@@ -2172,7 +2288,14 @@ impl Engine {
         }
 
         let ctxs = [ctx, ctx.after_take()];
-        let w = self.eval_match_post_cube_entry(board, &ctxs, plies, level1_filter, cancel, ws)?;
+        let w = self.eval_match_post_cube_entry_filters(
+            board,
+            &ctxs,
+            plies,
+            inner_filters,
+            cancel,
+            ws,
+        )?;
         let v_nd_mwc = w[0];
         let v_dt_mwc = w[1];
         let (offer_double, take) = match_cube_decision(v_nd_mwc, v_dt_mwc, v_dp_mwc, true);

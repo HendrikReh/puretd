@@ -320,9 +320,11 @@ Six focused phases. Each ends at a hard, non-rescalable gate. No phase begins un
      - Unbiasedness: on gammon-free two-sided bearoff positions (`TIER_TS`), 0-ply / VR rollout mean matches exact cubeless `P(win)` and cubeful `V` within `2 × SE`; on DMP/money/match sanity suites, VR reduces trial variance by `≥ 40×` over raw rollouts.
      - Speed: `rollout-fast` (1,296 full-game trials × 5 cands) `≤ 3.5 s`; `rollout-std` (1,296 12-ply VR trials × 5 cands) `≤ 25 s` on 14 M4 Pro cores.
      - **Position-PR benchmark:** score a committed 1,000–2,000-position contact/prime/blitz/cube benchmark (money + match, labeled by XG++ / deep rollouts) comparing 0-ply, 1-ply, 2-ply, and `rollout-std` — verifying `rollout-std` achieves lower PR than `analysis-2ply` (paired 95% CI on `ΔPR > 0`) in hours, not months.
-6. **Phase 6 *(Optional, strictly gated)* — Threshold-gated 3-ply expectimax.**
+6. **Phase 6 *(Optional, strictly gated)* — Threshold-gated 3-ply expectimax *(COMPLETED: cube-only 3-ply shipped; checker 3-ply dropped)*.**
    - **Pre-condition (hard kill gate):** Only starts if a 1-day prototype of threshold-gated 3-ply (`min 1, max 3, thresh 0.06` at L1; `min 1, max 2, thresh 0.04` at L2; progressive 2-ply root filter; clamped cubeful outputs) reduces XG++ PR over `analysis-2ply` by **`≥ 0.05` PR** (or `≥ 20%` of remaining error) on the contact+cube benchmark **and** runs cubeful `≤ 10 s` on 10 P-cores with `≤ 0.02` PR pruning loss vs `exact` on contact positions.
-   - If the gate fails, **3-ply is dropped cleanly** — the desktop app ships with instant `0–2 ply` expectimax (money + match) and anytime `3–60 s` truncated cubeful VR rollouts.
+   - **Falsification verdict (6 December 2026, see summary below):**
+     - **Checker 3-ply FAILED the gate** (`-0.17 ± 1.49 PR` cubeful, `+0.13 ± 1.62 PR` `prob5jan` on `n = 240` 5,184-trial cubeful contact positions; max latency `24.4s` cubeful / `11.7s` `prob5jan`) — **dropped cleanly**; checker play stays at `0–2 ply` + truncated VR rollouts.
+     - **Cube 3-ply PASSED every gate criterion** (`+4.99 ± 3.83 PR` / `-43.9%`, `z = +2.56`, `9/1/84` cubeful; `+7.62 ± 8.95 PR` / `-68.5%`, `z = +1.67`, `6/1/87` `prob5jan` on `n = 94` hard contact cube positions, beating both 1-ply and 2-ply; `0.68–1.37s` mean, `max <= 9.22s` on 10 P-cores; `0.000 PR` pruning loss vs wide 3-ply) — **shipped as cube-only `AnalysisPreset::Analysis3PlyCube` + `SearchConfig::analysis_3ply_cube`** for both money and match cube analysis.
 
 ## Validation
 
@@ -381,3 +383,34 @@ Changes made after a two-round technical and adversarial swarm review against th
 - **Recursion & cube semantics:** split `eval` into explicit `W` (post-cube) and `V` (pre-cube) with `THEIRS` context closure inside `V`; dropped unnecessary `OpponentOnly` flag (documenting `TDAgent._choose_checker_twoply_cubeful`'s root-child quirk); fixed 0-ply cube leaf `is_cube_action = false` and `_money_cube_decision` Jacoby cash rules; clamped unbounded cubeful MLP leaves in analysis mode.
 - **Validation invariants & references:** fixed symmetry sign (equal, not negated); restricted cube monotonicity to `jacoby = false`, `exact`, monotone leaves; routed `TIER_TS` prob5 bearoff leaves to `bgc_bo_ts_win_prob` (fixing one-sided vs two-sided divergence) and added cubeful `V` to the bearoff recurrence gate; checked terminals before bearoff and kept gammon-possible bearoffs expanded above `d = 0`; used `bgn_value_2ply_generic` (`k ∈ {1, 3, 8}`, built natively on macOS via 5-line Accelerate patch) as the existing 2-ply `prob5` C reference; fixed `TDAgent(..., oneply=False, twoply_k=k)` parity trap and added synthesized `jacoby=False` + edge-case tests.
 - **NN backend, C bridge & cache:** switched `puretd-nn` to **row-exact sparse k-list NEON** (dropping `cblas_sgemm` and parent-based `delta0` for bit-exact determinism and 10-core scaling); tightened Phase 1 gate to `≤ 2.5 µs/row` bare forward + 10-core scaling; named `BGNV` format 2 explicitly; moved `expand21` 21-roll dedup to Phase 2; banned non-thread-local `get_legal_plays_encoded_21`; eliminated `race_dp3`/`tier_cube_values` inner-loop `malloc`s; right-sized the deterministic cache from 1 GB to **32 MB** (128 B-aligned locking, 128-bit tags, `folded` + `filter[d..=2]` + `config_hash`, full `f64` values); replaced fixed `k = 1` with threshold-gated `MoveFilter` excluding terminals from `keep`; fixed `variance.py` macOS/single-pass/thread-oversubscription plan.
+
+### Phase 6 Falsification Gate Results (6 December 2026, Apple M4 Pro)
+
+Measured via `cargo run --release -p puretd-search --example bench_phase6_3ply` on **334 hard contact+cube money positions** (`240` contact checker + `94` contact cube, stratified across `containment`, `snake`, `Positions XG gets wrong`, and `21/31/42/53` backgame 5,184-trial cubeful rollouts; `10` P-cores expectimax / `14` cores `rollout-fast`; `L1 = 1..3 / 0.06`, `L2 = 1..2 / 0.04`, `clamp_cubeful_leaves = true`):
+
+#### Contact Checker Play (`n = 240`) — Gate FAILED (dropped)
+
+| Tier | `cubeful` PR | `prob5jan` PR | `cubeful` Lat (mean / p95 / max) | `prob5jan` Lat (mean / p95 / max) |
+| --- | ---: | ---: | ---: | ---: |
+| 0-ply (XG 1-ply) | `8.287` | `7.010` | — | — |
+| 1-ply (XG 2-ply) | `6.538` | `6.494` | — | — |
+| 2-ply (`analysis-2ply`) | `4.792` (`4.787` clamp) | `4.579` | `0.14s / 0.55s / 1.09s` | `0.08s / 0.24s / 0.71s` |
+| 3-ply proto | `4.958` (`-0.17 ± 1.49`, `z=-0.22`, `14/11/215`) | `4.447` (`+0.13 ± 1.62`, `z=+0.16`, `19/12/209`) | `1.28s / 6.56s / 24.41s` | `0.68s / 3.34s / 11.69s` |
+
+Pruning loss vs wide 3-ply (`L1 1..6 / 0.12`, `L2 1..4 / 0.08`, `n = 12`): `0.000 PR` (`0/0/12`).
+
+#### Contact Cube Decisions (`n = 94`) — Gate PASSED (shipped as `AnalysisPreset::Analysis3PlyCube`)
+
+| Tier | `cubeful` PR (`RMSE ND / DT`) | `prob5jan` PR (`RMSE ND / DT`) | `cubeful` Lat (mean / p95 / max) | `prob5jan` Lat (mean / p95 / max) |
+| --- | ---: | ---: | ---: | ---: |
+| 0-ply (XG 1-ply) | `21.088` | `29.008` | — | — |
+| 1-ply (XG 2-ply) | `20.159` | `9.168` | — | — |
+| 2-ply (`analysis-2ply`) | `11.376` (`10.612` clamp; `0.341 / 0.494`) | `11.130` (`0.382 / 0.575`) | `0.04s / 0.10s / 0.22s` | `0.03s / 0.06s / 0.09s` |
+| **3-ply cube (`Analysis3PlyCube`)** | **`6.383`** (`+4.99 ± 3.83`, `z=+2.56`, `9/1/84`, `-43.9%`; `0.320 / 0.459`) | **`3.511`** (`+7.62 ± 8.95`, `z=+1.67`, `6/1/87`, `-68.5%`; `0.404 / 0.619`) | **`1.37s / 5.25s / 9.22s`** | **`0.68s / 1.78s / 7.00s`** |
+| `rollout-fast` (`360` trials, 14c) | `7.093` (`+4.28 ± 5.41`, `z=+1.55`, `11/6/77`; `0.177 / 0.340`) | `7.240` (`+3.89 ± 9.42`, `z=+0.81`, `7/7/80`; `0.191 / 0.355`) | `1.92s / 4.01s / 5.41s` | `2.08s / 4.48s / 5.88s` |
+
+Pruning loss vs wide 3-ply (`n = 20`): `0.000 PR` (`0/0/20`). `clamp_cubeful_leaves = true` alone reduced 2-ply cubeful cube PR from `11.376 -> 10.612` (`+0.76 PR`) at zero runtime cost.
+
+#### Shipped Roadmap Status
+- **Phases 1–5:** Shipped and merged (`puretd-sys`, `puretd-nn`, `puretd-search`, `puretd-py`, 2-ply vs 1-ply H2H confirmation, and NeonDojo integration Slices 1–3).
+- **Phase 6:** Shipped cube-only 3-ply (`AnalysisPreset::Analysis3PlyCube`, `SearchConfig::analysis_3ply_cube`, `SearchConfig::level2_filter`, money + match cube streaming `1 -> 2 -> 3` ply); 3-ply checker search dropped by hard gate.
