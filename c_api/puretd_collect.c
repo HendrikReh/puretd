@@ -43,6 +43,8 @@
 #include <math.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 /* Episode outcomes. */
 #define EP_KEPT 0
@@ -66,6 +68,19 @@ static long put_row(sink *k, const BoardState *s, int persp, int ica) {
     PROF_T0(t0);
     float *row = k->enc + (size_t)k->n * k->in_size;
     k->en->base->encode(s, row);
+    if (k->en->cube->ncube) cube_cols(row + k->en->base->n, persp, ica);
+    for (int j = 0; j < k->out_dim; j++) k->tgt[(size_t)k->n * k->out_dim + j] = NAN;
+    PROF_ADD(t0, BGC_PT_ENCODE, 1);
+    return k->n++;
+}
+
+/* Appends a sample row reusing an already-encoded base feature vector
+   (e.g., from bgc_offer_double's row 0) and patching only the cube columns. */
+static long put_row_base(sink *k, const float *base, int persp, int ica) {
+    if (k->n >= k->cap) return -1;
+    PROF_T0(t0);
+    float *row = k->enc + (size_t)k->n * k->in_size;
+    memcpy(row, base, (size_t)k->en->base->n * sizeof(float));
     if (k->en->cube->ncube) cube_cols(row + k->en->base->n, persp, ica);
     for (int j = 0; j < k->out_dim; j++) k->tgt[(size_t)k->n * k->out_dim + j] = NAN;
     PROF_ADD(t0, BGC_PT_ENCODE, 1);
@@ -231,6 +246,7 @@ static int episode_cubeful(bgc_engine *e, const bgc_collect_opts *o, bgc_rng *rn
            V[0], v_double_take = 2 * V[1], the same _money_cube_decision,
            take iff v_double_take <= 1), so one bgc_offer_double(plies 0)
            serves both. */
+        const float *base_row = NULL;
         if (!opening && can_offer(cube.owner, player)) {
             int pre = cube_persp(cube.owner, player);
             bgc_cube_eval ce;
@@ -246,8 +262,14 @@ static int episode_cubeful(bgc_engine *e, const bgc_collect_opts *o, bgc_rng *rn
                 take = bgc_respond_to_double(e, &s, &cube, 0, &ce);   /* v_dt <= 1 */
                 if (take < 0) return EP_ERROR;
             }
+            /* bgc_offer_double(plies=0) already base-encoded `s` into batch
+               row 0; reuse those base features for both the cube and checker
+               sample rows instead of re-encoding `s` three more times. */
+            bgc_batch bt;
+            bgc_i_batch(e, &bt);
+            base_row = bt.x;
             {
-                long r = put_row(k, &s, pre, 1);
+                long r = put_row_base(k, base_row, pre, 1);
                 if (r < 0) return EP_FULL;
                 /* no double: v_no_double; double/take: v_double_take;
                    double/pass: +1 */
@@ -264,7 +286,9 @@ static int episode_cubeful(bgc_engine *e, const bgc_collect_opts *o, bgc_rng *rn
         }
 
         /* Checker phase: encode(state, post_persp, ica 0). */
-        long r = put_row(k, &s, cube_persp(cube.owner, player), 0);
+        long r = base_row
+            ? put_row_base(k, base_row, cube_persp(cube.owner, player), 0)
+            : put_row(k, &s, cube_persp(cube.owner, player), 0);
         if (r < 0) return EP_FULL;
         if (o->oneply) {
             /* value_oneply_checker_cubeful(state, match_state); 0-ply play. */
@@ -344,6 +368,567 @@ long bgc_collect(bgc_engine *e, const bgc_collect_opts *o, unsigned long long se
             nd++;
         }
     }
+    if (n_discarded) *n_discarded = nd;
+    PROF_LEAVE(k.n);
+    return k.n;
+}
+
+/* ── Cross-game lockstep batched 0-ply collector ─────────────────── */
+
+#define BGC_BATCH_MAX_SLOTS 256
+
+typedef struct {
+    float *enc;
+    float *tgt;
+    long n;
+    long cap;
+    int status; /* 0=unused, 1=kept, 2=discarded */
+} ep_buf;
+
+typedef struct {
+    int active;
+    int ep_idx;
+    bgc_rng rng;
+    BoardState s;
+    bgc_cube cube;
+    int d1, d2;
+    int plies;
+    int opening;
+    int cube_row;        /* Phase A row in e->x (-1 if no cube phase) */
+    int pre_persp;       /* Phase A pre-decision cube perspective */
+    long checker_sample; /* index in buf where Phase B writes target */
+    int n_cands;         /* Phase B legal play count (0 = forced pass) */
+    int cand_off;        /* offset in cand_states/cand_row/cand_gr (or row index for pass) */
+    ep_buf *buf;
+} game_slot;
+
+struct bgc_bcollect {
+    int in_size;
+    int out_dim;
+    game_slot *slots;
+    int cap_slots;
+    ep_buf **ring;
+    int ring_cap;
+    ep_buf **pool;
+    int pool_n;
+    int pool_cap;
+    ep_buf **free_list;
+    int free_n;
+    int free_cap;
+    BoardState *cand_states;
+    int *cand_row;
+    int *cand_gr;
+    int cand_cap;
+};
+
+void bgc_i_bcollect_free(struct bgc_bcollect *bc) {
+    if (!bc) return;
+    for (int i = 0; i < bc->pool_n; i++) {
+        if (bc->pool[i]) {
+            free(bc->pool[i]->enc);
+            free(bc->pool[i]->tgt);
+            free(bc->pool[i]);
+        }
+    }
+    free(bc->pool);
+    free(bc->free_list);
+    free(bc->ring);
+    free(bc->slots);
+    free(bc->cand_states);
+    free(bc->cand_row);
+    free(bc->cand_gr);
+    free(bc);
+}
+
+static int bc_ensure_setup(struct bgc_bcollect *bc, int K, int W) {
+    if (K > bc->cap_slots) {
+        game_slot *s = realloc(bc->slots, (size_t)K * sizeof(game_slot));
+        if (!s) return -1;
+        bc->slots = s;
+        bc->cap_slots = K;
+    }
+    if (W > bc->ring_cap) {
+        ep_buf **r = realloc(bc->ring, (size_t)W * sizeof(ep_buf *));
+        if (!r) return -1;
+        bc->ring = r;
+        bc->ring_cap = W;
+    }
+    return 0;
+}
+
+static int bc_ensure_cands(struct bgc_bcollect *bc, int need) {
+    if (need <= bc->cand_cap) return 0;
+    int cap = bc->cand_cap ? bc->cand_cap : 4096;
+    while (cap < need) cap *= 2;
+    BoardState *st = realloc(bc->cand_states, (size_t)cap * sizeof(BoardState));
+    if (!st) return -1;
+    bc->cand_states = st;
+    int *row = realloc(bc->cand_row, (size_t)cap * sizeof(int));
+    if (!row) return -1;
+    bc->cand_row = row;
+    int *gr = realloc(bc->cand_gr, (size_t)cap * sizeof(int));
+    if (!gr) return -1;
+    bc->cand_gr = gr;
+    bc->cand_cap = cap;
+    return 0;
+}
+
+static ep_buf *bc_acquire_buf(struct bgc_bcollect *bc) {
+    if (bc->free_n > 0) {
+        ep_buf *b = bc->free_list[--bc->free_n];
+        b->n = 0;
+        b->status = 0;
+        return b;
+    }
+    ep_buf *b = calloc(1, sizeof(*b));
+    if (!b) return NULL;
+    const long init_cap = 256;
+    b->enc = malloc((size_t)init_cap * (size_t)bc->in_size * sizeof(float));
+    b->tgt = malloc((size_t)init_cap * (size_t)bc->out_dim * sizeof(float));
+    if (!b->enc || !b->tgt) {
+        free(b->enc);
+        free(b->tgt);
+        free(b);
+        return NULL;
+    }
+    b->cap = init_cap;
+    if (bc->pool_n >= bc->pool_cap) {
+        int ncap = bc->pool_cap ? bc->pool_cap * 2 : 64;
+        ep_buf **np = realloc(bc->pool, (size_t)ncap * sizeof(ep_buf *));
+        if (!np) {
+            free(b->enc);
+            free(b->tgt);
+            free(b);
+            return NULL;
+        }
+        bc->pool = np;
+        bc->pool_cap = ncap;
+    }
+    if (bc->pool_n + 1 > bc->free_cap) {
+        int ncap = bc->free_cap ? bc->free_cap * 2 : 64;
+        ep_buf **nf = realloc(bc->free_list, (size_t)ncap * sizeof(ep_buf *));
+        if (!nf) {
+            free(b->enc);
+            free(b->tgt);
+            free(b);
+            return NULL;
+        }
+        bc->free_list = nf;
+        bc->free_cap = ncap;
+    }
+    bc->pool[bc->pool_n++] = b;
+    return b;
+}
+
+static void bc_release_buf(struct bgc_bcollect *bc, ep_buf *b) {
+    if (!b) return;
+    b->n = 0;
+    b->status = 0;
+    bc->free_list[bc->free_n++] = b;
+}
+
+static int ep_buf_grow(ep_buf *b, int in_size, int out_dim) {
+    long ncap = b->cap ? b->cap * 2 : 256;
+    float *ne = realloc(b->enc, (size_t)ncap * (size_t)in_size * sizeof(float));
+    if (!ne) return -1;
+    b->enc = ne;
+    float *nt = realloc(b->tgt, (size_t)ncap * (size_t)out_dim * sizeof(float));
+    if (!nt) return -1;
+    b->tgt = nt;
+    b->cap = ncap;
+    return 0;
+}
+
+static long ep_buf_put_row(ep_buf *b, int in_size, int out_dim, const bgc_encoder *en,
+                           const BoardState *s, int persp, int ica) {
+    if (b->n >= b->cap && ep_buf_grow(b, in_size, out_dim) != 0) return -1;
+    PROF_T0(t0);
+    float *row = b->enc + (size_t)b->n * (size_t)in_size;
+    en->base->encode(s, row);
+    if (en->cube->ncube) cube_cols(row + en->base->n, persp, ica);
+    for (int j = 0; j < out_dim; j++) b->tgt[(size_t)b->n * (size_t)out_dim + j] = NAN;
+    PROF_ADD(t0, BGC_PT_ENCODE, 1);
+    return b->n++;
+}
+
+static long ep_buf_put_row_base(ep_buf *b, int in_size, int out_dim, const bgc_encoder *en,
+                                const float *base, int persp, int ica) {
+    if (b->n >= b->cap && ep_buf_grow(b, in_size, out_dim) != 0) return -1;
+    PROF_T0(t0);
+    float *row = b->enc + (size_t)b->n * (size_t)in_size;
+    memcpy(row, base, (size_t)en->base->n * sizeof(float));
+    if (en->cube->ncube) cube_cols(row + en->base->n, persp, ica);
+    for (int j = 0; j < out_dim; j++) b->tgt[(size_t)b->n * (size_t)out_dim + j] = NAN;
+    PROF_ADD(t0, BGC_PT_ENCODE, 1);
+    return b->n++;
+}
+
+static int flush_ready(struct bgc_bcollect *bc, int *flush_ep, int W,
+                       sink *k, int *n_discarded) {
+    while (1) {
+        int ridx = (*flush_ep) % W;
+        ep_buf *b = bc->ring[ridx];
+        if (!b) return 0;
+        bc->ring[ridx] = NULL;
+        if (b->status == 1) {
+            if (k->n + b->n > k->cap) {
+                bc_release_buf(bc, b);
+                return EP_FULL;
+            }
+            if (b->n > 0) {
+                memcpy(k->enc + (size_t)k->n * (size_t)k->in_size, b->enc,
+                       (size_t)b->n * (size_t)k->in_size * sizeof(float));
+                memcpy(k->tgt + (size_t)k->n * (size_t)k->out_dim, b->tgt,
+                       (size_t)b->n * (size_t)k->out_dim * sizeof(float));
+                k->n += b->n;
+            }
+        } else {
+            (*n_discarded)++;
+        }
+        bc_release_buf(bc, b);
+        (*flush_ep)++;
+    }
+}
+
+static int finish_slot(struct bgc_bcollect *bc, game_slot *slot, int ep_rc,
+                       int *n_active, int *flush_ep, int W, sink *k, int *n_discarded) {
+    ep_buf *b = slot->buf;
+    b->status = (ep_rc == EP_KEPT) ? 1 : 2;
+    bc->ring[slot->ep_idx % W] = b;
+    slot->buf = NULL;
+    slot->active = 0;
+    (*n_active)--;
+    return flush_ready(bc, flush_ep, W, k, n_discarded);
+}
+
+long bgc_collect_batched(bgc_engine *e, const bgc_collect_opts *o, unsigned long long seed,
+                         int n_episodes, int batch_games,
+                         float *enc, float *tgt, long cap, int *n_discarded) {
+    if (n_discarded) *n_discarded = 0;
+    if (!e || !o || n_episodes < 0 || cap < 0 || (cap > 0 && (!enc || !tgt))) return -1;
+    if (o->oneply || batch_games <= 0) {
+        return bgc_collect(e, o, seed, n_episodes, enc, tgt, cap, n_discarded);
+    }
+    int kind = bgc_kind(e);
+    if (kind != BGC_KIND_PROB && kind != BGC_KIND_EQUITY && kind != BGC_KIND_CUBEFUL
+        && kind != BGC_KIND_PROB5)
+        return -1;
+    if (kind == BGC_KIND_CUBEFUL && bgc_i_cubeful_bearoff(e)) return -1;
+    const bgc_encoder *en = bgc_i_encoder(e);
+    if (!en->collect) {
+        fprintf(stderr, "bgc_collect_batched: encoder %s: no C collector (encoder table: "
+                "collect 0); collect it in Python\n", en->name);
+        return BGC_COLLECT_UNSUPPORTED;
+    }
+    if (n_episodes == 0) return 0;
+
+    int K = batch_games;
+    if (K > BGC_BATCH_MAX_SLOTS) K = BGC_BATCH_MAX_SLOTS;
+    if (K > n_episodes) K = n_episodes;
+    int W = 2 * K;
+    if (W > n_episodes) W = n_episodes;
+    if (W < K) W = K;
+
+    const int in_size = bgc_input_size(e);
+    const int out_dim = kind == BGC_KIND_PROB5 ? 5 : 1;
+    const int nb = en->base->n;
+
+    struct bgc_bcollect **bc_slot = bgc_i_bcollect_slot(e);
+    struct bgc_bcollect *bc = *bc_slot;
+    if (!bc) {
+        bc = calloc(1, sizeof(*bc));
+        if (!bc) return -1;
+        bc->in_size = in_size;
+        bc->out_dim = out_dim;
+        *bc_slot = bc;
+    }
+    if (bc_ensure_setup(bc, K, W) != 0) return -1;
+
+    /* Reset workspace cleanly (handles replay after prior EP_FULL / error). */
+    bc->free_n = 0;
+    for (int i = 0; i < bc->pool_n; i++) {
+        bc->pool[i]->n = 0;
+        bc->pool[i]->status = 0;
+        bc->free_list[bc->free_n++] = bc->pool[i];
+    }
+    memset(bc->ring, 0, (size_t)W * sizeof(ep_buf *));
+    for (int g = 0; g < K; g++) {
+        bc->slots[g].active = 0;
+        bc->slots[g].buf = NULL;
+    }
+
+    PROF_ENTER(BGC_PC_COLLECT);
+    sink k = {enc, tgt, cap, 0, in_size, out_dim, en};
+    int next_ep = 0, flush_ep = 0, n_active = 0, nd = 0;
+    const int jacoby = o->jacoby ? 1 : 0;
+
+    while (flush_ep < n_episodes) {
+        /* 1. Launch new episodes into idle slots while within the ring window. */
+        if (next_ep < n_episodes && n_active < K && (next_ep - flush_ep) < W) {
+            for (int g = 0; g < K && next_ep < n_episodes && (next_ep - flush_ep) < W; g++) {
+                game_slot *slot = &bc->slots[g];
+                if (slot->active) continue;
+                ep_buf *b = bc_acquire_buf(bc);
+                if (!b) { PROF_LEAVE(0); return -1; }
+                slot->active = 1;
+                slot->ep_idx = next_ep;
+                slot->buf = b;
+                slot->plies = 0;
+                slot->opening = 1;
+                slot->cube.owner = 0;
+                slot->cube.value = 1;
+                slot->cube.jacoby = jacoby;
+                bgc_rng_seed(&slot->rng, seed + (unsigned long long)next_ep);
+                int ndice = 0;
+                bgc_i_opening_roll(&slot->rng, &slot->s, &slot->d1, &slot->d2, &ndice);
+                next_ep++;
+                n_active++;
+            }
+        }
+
+        if (n_active == 0) break;
+
+        /* 2. Check max_plies at start of turn for every active slot. */
+        for (int g = 0; g < K; g++) {
+            game_slot *slot = &bc->slots[g];
+            if (!slot->active) continue;
+            if (o->max_plies > 0 && slot->plies >= o->max_plies) {
+                int frc = finish_slot(bc, slot, EP_DISCARDED, &n_active, &flush_ep, W, &k, &nd);
+                if (frc < 0) { PROF_LEAVE(0); return frc; }
+                continue;
+            }
+            slot->plies++;
+        }
+
+        if (n_active == 0) continue;
+
+        /* 3. Phase A: batched cube evaluation (BGC_KIND_CUBEFUL only), then
+              emit checker sample rows for every remaining active slot. */
+        if (kind == BGC_KIND_CUBEFUL) {
+            if (bgc_i_ensure_rows(e, 2 * n_active) != 0) { PROF_LEAVE(0); return -1; }
+            bgc_batch bt;
+            bgc_i_batch(e, &bt);
+            int n_cube_rows = 0;
+            for (int g = 0; g < K; g++) {
+                game_slot *slot = &bc->slots[g];
+                if (!slot->active) continue;
+                if (!slot->opening && can_offer(slot->cube.owner, slot->s.turn)) {
+                    int pre = cube_persp(slot->cube.owner, slot->s.turn);
+                    int r_nd = n_cube_rows;
+                    bgc_i_encode_base(e, r_nd, &slot->s);
+                    memcpy(bt.x + (size_t)(r_nd + 1) * (size_t)bt.ldx,
+                           bt.x + (size_t)r_nd * (size_t)bt.ldx,
+                           (size_t)bt.ldx * sizeof(float));
+                    cube_cols(bt.x + (size_t)r_nd * (size_t)bt.ldx + nb, pre, 0);
+                    cube_cols(bt.x + (size_t)(r_nd + 1) * (size_t)bt.ldx + nb, PERSP_THEIRS, 0);
+                    slot->cube_row = r_nd;
+                    slot->pre_persp = pre;
+                    n_cube_rows += 2;
+                } else {
+                    slot->cube_row = -1;
+                }
+            }
+            if (n_cube_rows > 0) {
+                PROF_ENTER(BGC_PC_CUBE);
+                bgc_i_forward(e, 0, n_cube_rows);
+                PROF_LEAVE(n_cube_rows / 2);
+                bgc_i_batch(e, &bt);
+            }
+            for (int g = 0; g < K; g++) {
+                game_slot *slot = &bc->slots[g];
+                if (!slot->active) continue;
+                const float *base_row = NULL;
+                if (slot->cube_row >= 0) {
+                    const int r_nd = slot->cube_row;
+                    double v_nd = (double)bt.v[r_nd];
+                    double v_dt = 2.0 * (double)bt.v[r_nd + 1];
+                    int dbl = bgc_i_money_decision(v_nd, v_dt, slot->pre_persp, slot->cube.jacoby);
+                    int take = dbl ? (v_dt <= 1.0) : 0;
+                    base_row = bt.x + (size_t)r_nd * (size_t)bt.ldx;
+                    long cr = ep_buf_put_row_base(slot->buf, in_size, 1, en,
+                                                  base_row, slot->pre_persp, 1);
+                    if (cr < 0) { PROF_LEAVE(0); return -1; }
+                    slot->buf->tgt[cr] = !dbl ? (float)v_nd : take ? (float)v_dt : 1.0f;
+                    if (dbl && !take) {
+                        int frc = finish_slot(bc, slot, EP_KEPT, &n_active, &flush_ep, W, &k, &nd);
+                        if (frc < 0) { PROF_LEAVE(0); return frc; }
+                        continue;
+                    }
+                    if (dbl) {
+                        slot->cube.owner = (1 - slot->s.turn) + 1;
+                    }
+                }
+                int post_persp = cube_persp(slot->cube.owner, slot->s.turn);
+                long sr = base_row
+                    ? ep_buf_put_row_base(slot->buf, in_size, 1, en, base_row, post_persp, 0)
+                    : ep_buf_put_row(slot->buf, in_size, 1, en, &slot->s, post_persp, 0);
+                if (sr < 0) { PROF_LEAVE(0); return -1; }
+                slot->checker_sample = sr;
+            }
+        } else {
+            for (int g = 0; g < K; g++) {
+                game_slot *slot = &bc->slots[g];
+                if (!slot->active) continue;
+                long sr = ep_buf_put_row(slot->buf, in_size, out_dim, en, &slot->s, 0, 0);
+                if (sr < 0) { PROF_LEAVE(0); return -1; }
+                slot->checker_sample = sr;
+            }
+        }
+
+        if (n_active == 0) continue;
+
+        /* 4. Phase B: generate legal plays & encode all non-terminal candidates
+              (plus forced-pass rows) into one large contiguous batch. */
+        int nrow = 0;
+        int cand_off = 0;
+        bgc_batch bt;
+        bgc_i_batch(e, &bt);
+
+        for (int g = 0; g < K; g++) {
+            game_slot *slot = &bc->slots[g];
+            if (!slot->active) continue;
+            PROF_T0(tmg);
+            int n = get_legal_plays(&slot->s, slot->d1, slot->d2, bt.plays, MAX_PLAYS);
+            PROF_ADD(tmg, BGC_PT_MOVEGEN, n);
+            if (n == 0) {
+                if (bgc_i_ensure_rows(e, nrow + 1) != 0) { PROF_LEAVE(0); return -1; }
+                bgc_i_batch(e, &bt);
+                BoardState back = slot->s;
+                board_switch_turn(&back);
+                PROF_T0(te);
+                bgc_i_encode_base(e, nrow, &back);
+                PROF_ADD(te, BGC_PT_ENCODE, 1);
+                if (kind == BGC_KIND_CUBEFUL) {
+                    int op = cube_persp(slot->cube.owner, back.turn);
+                    int oica = can_offer(slot->cube.owner, back.turn);
+                    cube_cols(bt.x + (size_t)nrow * (size_t)bt.ldx + nb, op, oica);
+                }
+                slot->n_cands = 0;
+                slot->cand_off = nrow;
+                nrow++;
+                continue;
+            }
+            if (bc_ensure_cands(bc, cand_off + n) != 0
+                || bgc_i_ensure_rows(e, nrow + n) != 0) {
+                PROF_LEAVE(0);
+                return -1;
+            }
+            bgc_i_batch(e, &bt);
+            const int opp = 1 - slot->s.turn;
+            const int op = kind == BGC_KIND_CUBEFUL ? cube_persp(slot->cube.owner, opp) : 0;
+            const int oica = kind == BGC_KIND_CUBEFUL ? can_offer(slot->cube.owner, opp) : 0;
+            slot->n_cands = n;
+            slot->cand_off = cand_off;
+            PROF_T0(te);
+            for (int i = 0; i < n; i++) {
+                const BoardState *rs = &bt.plays[i].resulting_state;
+                bc->cand_states[cand_off + i] = *rs;
+                if (board_is_game_over(rs)) {
+                    bc->cand_row[cand_off + i] = -1;
+                    bc->cand_gr[cand_off + i] = bgc_i_game_result(rs);
+                } else {
+                    bc->cand_row[cand_off + i] = nrow;
+                    bc->cand_gr[cand_off + i] = 0;
+                    bgc_i_encode_base(e, nrow, rs);
+                    if (kind == BGC_KIND_CUBEFUL) {
+                        cube_cols(bt.x + (size_t)nrow * (size_t)bt.ldx + nb, op, oica);
+                    }
+                    nrow++;
+                }
+            }
+            PROF_ADD(te, BGC_PT_ENCODE, n);
+            cand_off += n;
+        }
+
+        if (nrow > 0) {
+            PROF_ENTER(BGC_PC_SEL);
+            bgc_i_forward(e, 0, nrow);
+            PROF_LEAVE(n_active);
+            bgc_i_batch(e, &bt);
+        }
+
+        /* 5. Resolve checker choices & targets for every active slot. */
+        for (int g = 0; g < K; g++) {
+            game_slot *slot = &bc->slots[g];
+            if (!slot->active) continue;
+            float *t = slot->buf->tgt + (size_t)slot->checker_sample * (size_t)out_dim;
+
+            if (slot->n_cands == 0) {
+                /* Forced pass */
+                int r = slot->cand_off;
+                board_switch_turn(&slot->s);
+                if (kind == BGC_KIND_PROB) {
+                    *t = (float)(1.0 - (double)bt.v[r]);
+                } else if (kind == BGC_KIND_EQUITY) {
+                    *t = (float)(-(double)bt.v[r]);
+                } else if (kind == BGC_KIND_CUBEFUL) {
+                    *t = -bt.v[r];
+                } else { /* PROB5 */
+                    float p[5];
+                    bgc_i_prob5_clamp(bt.y + (size_t)r * 5, p);
+                    flip5(p, t);
+                }
+                roll(&slot->rng, &slot->d1, &slot->d2);
+                slot->opening = 0;
+                continue;
+            }
+
+            const int gc = (kind == BGC_KIND_CUBEFUL) ? gammons_count(&slot->cube) : 1;
+            const int base_off = slot->cand_off;
+            int best = 0;
+            double best_v = 0.0;
+            for (int i = 0; i < slot->n_cands; i++) {
+                const int row = bc->cand_row[base_off + i];
+                double v;
+                if (row >= 0) {
+                    v = (double)bt.v[row];
+                } else {
+                    const int gr = bc->cand_gr[base_off + i];
+                    if (kind == BGC_KIND_PROB) v = 0.0;
+                    else if (kind == BGC_KIND_CUBEFUL && !gc) v = -1.0;
+                    else v = -(double)gr;
+                }
+                if (i == 0 || v < best_v) {
+                    best = i;
+                    best_v = v;
+                }
+            }
+
+            const int best_row = bc->cand_row[base_off + best];
+            if (best_row < 0) {
+                /* Terminal play: episode ends without drawing next dice. */
+                const int gr = bc->cand_gr[base_off + best];
+                if (kind == BGC_KIND_PROB) {
+                    *t = 1.0f;
+                } else if (kind == BGC_KIND_EQUITY) {
+                    *t = (float)gr;
+                } else if (kind == BGC_KIND_CUBEFUL) {
+                    *t = (float)(gc ? gr : 1);
+                } else { /* PROB5 */
+                    t[0] = 1.0f;
+                    t[1] = gr >= 2 ? 1.0f : 0.0f;
+                    t[2] = gr >= 3 ? 1.0f : 0.0f;
+                    t[3] = t[4] = 0.0f;
+                }
+                int frc = finish_slot(bc, slot, EP_KEPT, &n_active, &flush_ep, W, &k, &nd);
+                if (frc < 0) { PROF_LEAVE(0); return frc; }
+            } else {
+                if (kind == BGC_KIND_PROB) {
+                    *t = (float)(1.0 - best_v);
+                } else if (kind == BGC_KIND_EQUITY || kind == BGC_KIND_CUBEFUL) {
+                    *t = (float)(-best_v);
+                } else { /* PROB5 */
+                    float p[5];
+                    bgc_i_prob5_clamp(bt.y + (size_t)best_row * 5, p);
+                    flip5(p, t);
+                }
+                slot->s = bc->cand_states[base_off + best];
+                roll(&slot->rng, &slot->d1, &slot->d2);
+                slot->opening = 0;
+            }
+        }
+    }
+
     if (n_discarded) *n_discarded = nd;
     PROF_LEAVE(k.n);
     return k.n;

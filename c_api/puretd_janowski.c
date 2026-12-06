@@ -371,9 +371,11 @@ static double race_V(race_memo *m, int x, int k, int j, int c) {
     return v;
 }
 
-/* _race_dp(hm, ho, c) for c = 0, 1, 2 (one memo: the same values). */
-static void race_dp3(const bgc_bearoff *t, int im, int io, double out[3]) {
-    race_memo *m = malloc(sizeof(*m));
+/* _race_dp(hm, ho, c) for c = 0, 1, 2 (one memo: the same values).
+ * scratch: reusable ~34 KB memo owned by the engine, or NULL to allocate locally. */
+static void race_dp3(const bgc_bearoff *t, int im, int io, race_memo *scratch, double out[3]) {
+    race_memo *own = scratch ? NULL : malloc(sizeof(*own));
+    race_memo *m = scratch ? scratch : own;
     double f[BO_R];
     if (!m) { out[0] = out[1] = out[2] = NAN; return; }
     memset(m->set, 0, sizeof(m->set));
@@ -382,7 +384,7 @@ static void race_dp3(const bgc_bearoff *t, int im, int io, double out[3]) {
     os_dist(t, t->f, io, f);
     hazards(f, m->h[1]);
     for (int c = 0; c < 3; c++) out[c] = race_W(m, 0, 0, 0, c);
-    free(m);
+    free(own);
 }
 
 /* bearoff._ts_wnd(ia, ib): window-free values, one dice pass over V with
@@ -470,14 +472,20 @@ static double haz_equity(const double dp[3], int persp, int fold) {
 typedef struct { int a, b; double dp[3]; } haz_slot;
 
 /* _race_dp values of one-sided rows (a, b) through a cache of HC_SLOTS
-   (NaN in dp[0] on allocation failure, not cached). */
-static void haz_cached(haz_slot *hc, const bgc_bearoff *t, int a, int b, double dp[3]) {
+   (NaN in dp[0] on allocation failure, not cached). pmemo holds a lazily
+   allocated reusable race_memo scratch buffer to avoid malloc/free per miss. */
+static void haz_cached(haz_slot *hc, race_memo **pmemo, const bgc_bearoff *t,
+                       int a, int b, double dp[3]) {
     haz_slot *h = &hc[((unsigned)a * 40503u + (unsigned)b) & (HC_SLOTS - 1)];
     if (h->a == a && h->b == b) {
         memcpy(dp, h->dp, sizeof h->dp);
         return;
     }
-    race_dp3(t, a, b, dp);
+    if (pmemo && !*pmemo) {
+        *pmemo = malloc(sizeof(**pmemo));
+        if (!*pmemo) { dp[0] = dp[1] = dp[2] = NAN; return; }
+    }
+    race_dp3(t, a, b, pmemo ? *pmemo : NULL, dp);
     if (isnan(dp[0])) return;
     h->a = a;
     h->b = b;
@@ -517,7 +525,7 @@ static int tier_cube_values(const bgc_bearoff *t, int tier, int a, int b, int pe
         ts_wnd(t, a, b, plays ? plays : own, w);
         free(own);
     } else {
-        race_dp3(t, a, b, w);
+        race_dp3(t, a, b, NULL, w);
         if (isnan(w[0])) return -1;
     }
     *nd = w[persp];
@@ -576,6 +584,7 @@ struct bgc_jan {
     unsigned char *ex0;             /* candidate is exact (terminal, table tier) */
     double *sc, *ss;                /* 1-ply (score, sec) per candidate */
     Play *tsplays;                  /* ts_wnd scratch, MAX_PLAYS, lazily */
+    race_memo *rmemo;               /* race_dp3 scratch (~34 KB), lazily */
     haz_slot hc[HC_SLOTS];          /* _race_dp cache by one-sided rows */
 };
 
@@ -595,7 +604,8 @@ struct bgc_jan *bgc_i_jan_new(void) {
 
 void bgc_i_jan_free(struct bgc_jan *j) {
     if (!j) return;
-    free(j->lf); free(j->c0); free(j->ex0); free(j->sc); free(j->ss); free(j->tsplays);
+    free(j->lf); free(j->c0); free(j->ex0); free(j->sc); free(j->ss);
+    free(j->tsplays); free(j->rmemo);
     free(j);
 }
 
@@ -618,7 +628,7 @@ int bgc_set_bearoff(bgc_engine *e, const bgc_bearoff *t) {
 
 /* _race_dp values of one-sided rows (a, b), cached. */
 static void haz_dp(struct bgc_jan *j, int a, int b, double dp[3]) {
-    haz_cached(j->hc, j->bo, a, b, dp);
+    haz_cached(j->hc, &j->rmemo, j->bo, a, b, dp);
 }
 
 /* Branch cubes: the leaf player's cube perspective, jacoby and whether
@@ -950,6 +960,7 @@ struct bgc_boroute {
     const bgc_bearoff *t;
     int hazard;                     /* route the hazard tier too (_exact_tier) */
     Play *tsplays;                  /* ts_wnd scratch, MAX_PLAYS, lazily */
+    race_memo *rmemo;               /* race_dp3 scratch (~34 KB), lazily */
     haz_slot hc[HC_SLOTS];          /* _race_dp cache by one-sided rows */
 };
 
@@ -965,6 +976,7 @@ struct bgc_boroute *bgc_i_bo_new(const bgc_bearoff *t, int hazard) {
 void bgc_i_bo_free(struct bgc_boroute *r) {
     if (!r) return;
     free(r->tsplays);
+    free(r->rmemo);
     free(r);
 }
 
@@ -1004,7 +1016,7 @@ static int folded_view(struct bgc_boroute *r, const bo_view *v, double out[3]) {
         return 1;
     }
     double dp[3];
-    haz_cached(r->hc, r->t, a, b, dp);
+    haz_cached(r->hc, &r->rmemo, r->t, a, b, dp);
     if (isnan(dp[0])) return -1;
     for (int c = 0; c < 3; c++) out[c] = haz_equity(dp, c, 1);
     return 1;
@@ -1035,7 +1047,7 @@ int bgc_i_bo_cube(struct bgc_boroute *r, const BoardState *s, int persp, double 
         return tier_cube_values(r->t, tier, a, b, persp, r->tsplays, nd, dt) ? -1 : 1;
     }
     double dp[3];
-    haz_cached(r->hc, r->t, a, b, dp);
+    haz_cached(r->hc, &r->rmemo, r->t, a, b, dp);
     if (isnan(dp[0])) return -1;
     *nd = dp[persp];
     *dt = 2.0 * dp[PERSP_THEIRS];

@@ -81,8 +81,7 @@ struct bgc_engine {
     float root_thresh;  /* bgc_set_search; 0 = full width */
     unsigned char *ckeep; /* root filter survivors, MAX_PLAYS */
     int row_exact;      /* bgc_backend_row_exact(): per-row results batch-independent */
-    int *pidx;          /* value1_play: candidate -> reply index, MAX_PLAYS */
-    uint64_t *pkey;     /* value1_play: board keys, MAX_PLAYS */
+    int uses_delta;     /* active backend actually uses forward_delta's parent row */
     /* expand21's cross-roll row dedup (row-exact backends): packed board
        per row (4 words), open-addressing table row index + generation */
     int dedup;          /* row_exact and not BGC_EXPAND_DEDUP=0 (read at open) */
@@ -103,6 +102,7 @@ struct bgc_engine {
     double *rexv;       /* its race_equity per leaf-player cube perspective, 3 a row */
     int cap_rex;
     unsigned char *cgrp; /* select1 under routing: 0 table-side candidate, 1 net-only; MAX_PLAYS */
+    struct bgc_bcollect *bc; /* lazy workspace for bgc_collect_batched */
 };
 
 #define DD_SLOTS 4096                /* dedup table; at most DD_SLOTS / 2 rows per expansion */
@@ -126,13 +126,9 @@ static int game_result(const BoardState *s) {
 
 /* cube_persp, can_offer, gammons_count: puretd_internal.h */
 
-/* TDAgent._money_cube_decision */
-static int money_decision(double v_nd, double v_dt, int persp_nd, int jacoby) {
-    if (v_dt > 1.0) {
-        if (jacoby && persp_nd == PERSP_CENTERED) return 1;
-        return 1.0 >= v_nd;
-    }
-    return v_dt > v_nd;
+/* TDAgent._money_cube_decision (puretd_internal.h) */
+static inline int money_decision(double v_nd, double v_dt, int persp_nd, int jacoby) {
+    return bgc_i_money_decision(v_nd, v_dt, persp_nd, jacoby);
 }
 
 static double now_s(void) {
@@ -350,6 +346,10 @@ static void forward(bgc_engine *e, int r0, int n) { forward_p(e, r0, n, NULL); }
  * so the expansion and the 0-ply candidates agree bitwise on a
  * row-exact backend. */
 static void forward_succ(bgc_engine *e, int r0, int n, const BoardState *X, int persp, int ica) {
+    if (!e->uses_delta) {
+        forward_p(e, r0, n, NULL);
+        return;
+    }
     BoardState back = *X;
     board_switch_turn(&back);
     e->enc.base->encode(&back, e->xpar);
@@ -517,6 +517,232 @@ bgc_engine *bgc_open_janowski(const char *path, char *err, size_t errlen) {
     return open_engine(path, err, errlen, 1);
 }
 
+static void update_backend_flags(bgc_engine *e) {
+    e->row_exact = bgc_backend_row_exact();
+    const char *bname = bgc_backend_name();
+    const char *bdesc = bgc_backend_describe(e->be);
+    /* Only simd (when delta0 is enabled) uses forward_delta's parent row;
+       neon, ref, cblas and torch forward directly without reading parent. */
+    if (!bname) {
+        e->uses_delta = 1;
+    } else if (!strcmp(bname, "neon") || !strcmp(bname, "ref")
+               || !strcmp(bname, "cblas") || !strcmp(bname, "torch")) {
+        e->uses_delta = 0;
+    } else if (!strcmp(bname, "simd") && bdesc && strstr(bdesc, "delta0=0")) {
+        e->uses_delta = 0;
+    } else {
+        e->uses_delta = 1;
+    }
+    const char *dd = getenv("BGC_EXPAND_DEDUP");     /* "0": off (tests, A/B) */
+    e->dedup = e->row_exact && !(dd && !strcmp(dd, "0"));
+#ifdef BGC_BF16
+    e->bf16 = bgc_backend_bf16 && bgc_backend_forward_bf16 && bgc_backend_bf16(e->be);
+#endif
+}
+
+static bgc_engine *open_engine_from_model(const NNModel *m, const bgc_encoder *enc,
+                                          const char *enc_name, int kind,
+                                          uint64_t version_id, const char *who,
+                                          char *err, size_t errlen) {
+    const int out = m->layer_out[m->num_hidden];
+    bgc_engine *e = calloc(1, sizeof(*e));
+    if (!e) { set_err(err, errlen, "%s: out of memory", who); return NULL; }
+    e->kind = kind;
+    e->in_size = m->input_size;
+    snprintf(e->enc_name, sizeof(e->enc_name), "%s", enc_name);
+    e->enc = *enc;
+    e->enc.name = e->enc_name;
+    e->nb = enc->base->n;
+    e->format_version = m->format_version;
+    e->out_dim = out;
+    e->ldx = BGC_LDX(m->input_size);
+    e->be = bgc_backend_create_versioned(m, version_id);
+    if (!e->be) {
+        set_err(err, errlen, "%s: backend create failed", who);
+        free(e);
+        return NULL;
+    }
+    e->plays = malloc(MAX_PLAYS * sizeof(Play));
+    e->iplays = malloc(MAX_PLAYS * sizeof(Play));
+    e->slot_cand = malloc(MAX_PLAYS * sizeof(int));
+    e->cscore = malloc(MAX_PLAYS * sizeof(double));
+    e->cdoff = malloc((size_t)MAX_PLAYS * 22 * sizeof(int));
+    e->cpass = malloc((size_t)MAX_PLAYS * 21);
+    e->ckeep = malloc(MAX_PLAYS);
+    e->xpar = aligned_alloc(64, ((size_t)e->ldx * sizeof(float) + 63) & ~(size_t)63);
+    update_backend_flags(e);
+    e->dd_row = malloc(DD_SLOTS * sizeof(int));
+    e->dd_gen = calloc(DD_SLOTS, sizeof(uint32_t));
+    e->cgrp = malloc(MAX_PLAYS);
+    e->bo_hazard = 1;
+    if (kind == BGC_KIND_PROB5JAN && !(e->jan = bgc_i_jan_new())) {
+        set_err(err, errlen, "%s: out of memory", who);
+        bgc_close(e);
+        return NULL;
+    }
+    if (!e->xpar || !e->dd_row || !e->dd_gen || !e->cgrp || !e->ckeep || !e->plays || !e->iplays || !e->slot_cand || !e->cscore || !e->cdoff || !e->cpass
+        || ensure_rows(e, 4096) || ensure_rep(e, 8192)) {
+        set_err(err, errlen, "%s: out of memory", who);
+        bgc_close(e);
+        return NULL;
+    }
+    return e;
+}
+
+static int desc_to_nnmodel(const bgc_model_desc *desc, NNModel *m, bgc_encoder *enc,
+                           int *kind_out, int janowski, const char *who,
+                           char *err, size_t errlen) {
+    if (!desc) {
+        set_err(err, errlen, "%s: NULL model descriptor", who);
+        return -1;
+    }
+    if (desc->num_hidden < 1 || desc->num_hidden > NN_MAX_LAYERS) {
+        set_err(err, errlen, "%s: invalid num_hidden %d (expected 1..%d)",
+                who, desc->num_hidden, NN_MAX_LAYERS);
+        return -1;
+    }
+    if (desc->input_size <= 0) {
+        set_err(err, errlen, "%s: invalid input_size %d", who, desc->input_size);
+        return -1;
+    }
+    if (desc->activation < NN_ACTIVATION_RELU || desc->activation > NN_ACTIVATION_HARDSIGMOID) {
+        set_err(err, errlen, "%s: invalid activation %d", who, desc->activation);
+        return -1;
+    }
+    if (desc->output_mode < NN_OUTPUT_PROBABILITY || desc->output_mode > NN_OUTPUT_PROB5) {
+        set_err(err, errlen, "%s: invalid output_mode %d", who, desc->output_mode);
+        return -1;
+    }
+    if (!desc->layer_in || !desc->layer_out || !desc->weights || !desc->biases) {
+        set_err(err, errlen, "%s: NULL layer array pointer", who);
+        return -1;
+    }
+    const int total = desc->num_hidden + 1;
+    for (int L = 0; L < total; L++) {
+        if (desc->layer_in[L] <= 0 || desc->layer_out[L] <= 0) {
+            set_err(err, errlen, "%s: invalid layer %d dims (%d x %d)",
+                    who, L, desc->layer_out[L], desc->layer_in[L]);
+            return -1;
+        }
+        if (L == 0 && desc->layer_in[0] != desc->input_size) {
+            set_err(err, errlen, "%s: layer 0 in_dim %d != input_size %d",
+                    who, desc->layer_in[0], desc->input_size);
+            return -1;
+        }
+        if (L > 0 && desc->layer_in[L] != desc->layer_out[L - 1]) {
+            set_err(err, errlen, "%s: layer %d in_dim %d != prev out_dim %d",
+                    who, L, desc->layer_in[L], desc->layer_out[L - 1]);
+            return -1;
+        }
+        if (!desc->weights[L] || !desc->biases[L]) {
+            set_err(err, errlen, "%s: NULL weight/bias pointer at layer %d", who, L);
+            return -1;
+        }
+    }
+    char why[384];
+    if (bgc_i_encoder_resolve(desc->encoder_name, enc, why, sizeof(why))) {
+        set_err(err, errlen, "%s: %s", who, why);
+        return -1;
+    }
+    if (desc->input_size != enc->n_in) {
+        set_err(err, errlen, "%s: encoder '%s' rows are %d wide (%s %d + %d cube "
+                "columns), the net has %d inputs", who, desc->encoder_name, enc->n_in,
+                enc->base->name, enc->base->n, enc->cube->ncube, desc->input_size);
+        return -1;
+    }
+    const int out = desc->layer_out[desc->num_hidden];
+    int kind = encoder_kind(enc, desc->output_mode, out);
+    if (kind < 0) {
+        set_err(err, errlen, "%s: unsupported model: encoder '%s' (%s) with output "
+                "mode %d, %d outputs", who, desc->encoder_name,
+                enc->cube->ncube ? "cubeful" : "cubeless", desc->output_mode, out);
+        return -1;
+    }
+    if (janowski) {
+        if (kind != BGC_KIND_PROB5 || strcmp(enc->base->name, "perspective196")) {
+            set_err(err, errlen, "%s: not a perspective196 prob5 model "
+                    "(encoder '%s', output mode %d, %d outputs)",
+                    who, desc->encoder_name, desc->output_mode, out);
+            return -1;
+        }
+        kind = BGC_KIND_PROB5JAN;
+    }
+    memset(m, 0, sizeof(*m));
+    m->format_version = NN_FORMAT_VERSION;
+    snprintf(m->encoder_name, sizeof(m->encoder_name), "%s", desc->encoder_name);
+    m->num_hidden = desc->num_hidden;
+    m->input_size = desc->input_size;
+    m->activation = desc->activation;
+    m->output_mode = desc->output_mode;
+    for (int L = 0; L < desc->num_hidden; L++) m->hidden_sizes[L] = desc->layer_out[L];
+    for (int L = 0; L < total; L++) {
+        m->layer_in[L] = desc->layer_in[L];
+        m->layer_out[L] = desc->layer_out[L];
+        /* Backends only read weight/bias; NNModel holds non-const pointers. */
+        m->weight[L] = (float *)desc->weights[L];
+        m->bias[L] = (float *)desc->biases[L];
+    }
+    *kind_out = kind;
+    return 0;
+}
+
+bgc_engine *bgc_open_memory(const bgc_model_desc *desc, const bgc_open_opts *opts) {
+    char local_err[512];
+    char *err = (opts && opts->err && opts->errlen) ? opts->err : local_err;
+    size_t errlen = (opts && opts->err && opts->errlen) ? opts->errlen : sizeof(local_err);
+    const int janowski = opts ? (opts->janowski != 0) : 0;
+    set_err(err, errlen, "%s", "");
+
+    NNModel m;
+    bgc_encoder enc;
+    int kind = -1;
+    if (desc_to_nnmodel(desc, &m, &enc, &kind, janowski, "bgc_open_memory", err, errlen) != 0) {
+        if (err == local_err) fprintf(stderr, "%s\n", err);
+        return NULL;
+    }
+    bgc_engine *e = open_engine_from_model(&m, &enc, desc->encoder_name, kind,
+                                           desc->version_id, "bgc_open_memory", err, errlen);
+    if (!e && err == local_err) fprintf(stderr, "%s\n", err);
+    return e;
+}
+
+int bgc_reload_memory_ex(bgc_engine *e, const bgc_model_desc *desc,
+                         char *err, size_t errlen) {
+    set_err(err, errlen, "%s", "");
+    if (!e) {
+        set_err(err, errlen, "bgc_reload_memory: NULL engine");
+        return -1;
+    }
+    NNModel m;
+    bgc_encoder enc;
+    int kind = -1;
+    if (desc_to_nnmodel(desc, &m, &enc, &kind, e->kind == BGC_KIND_PROB5JAN,
+                        "bgc_reload_memory", err, errlen) != 0)
+        return -1;
+    if (kind != e->kind || m.input_size != e->in_size
+        || m.layer_out[m.num_hidden] != e->out_dim
+        || strcmp(desc->encoder_name, e->enc_name) != 0) {
+        set_err(err, errlen, "bgc_reload_memory: model mismatch (engine kind=%d enc='%s' "
+                "in=%d out=%d, got kind=%d enc='%s' in=%d out=%d)",
+                e->kind, e->enc_name, e->in_size, e->out_dim,
+                kind, desc->encoder_name, m.input_size, m.layer_out[m.num_hidden]);
+        return -1;
+    }
+    if (bgc_backend_reload(&e->be, &m, desc->version_id) != 0) {
+        set_err(err, errlen, "bgc_reload_memory: backend reload failed");
+        return -1;
+    }
+    update_backend_flags(e);
+    return 0;
+}
+
+int bgc_reload_memory(bgc_engine *e, const bgc_model_desc *desc) {
+    char err[512];
+    int rc = bgc_reload_memory_ex(e, desc, err, sizeof(err));
+    if (rc != 0) fprintf(stderr, "%s\n", err);
+    return rc;
+}
+
 /* bgc_open_ex; janowski: a perspective196 PROB5 export as BGC_KIND_PROB5JAN. */
 static bgc_engine *open_engine(const char *path, char *err, size_t errlen, int janowski) {
     set_err(err, errlen, "%s", "");
@@ -570,55 +796,8 @@ static bgc_engine *open_engine(const char *path, char *err, size_t errlen, int j
         }
         kind = BGC_KIND_PROB5JAN;
     }
-    bgc_engine *e = calloc(1, sizeof(*e));
-    if (!e) { set_err(err, errlen, "bgc_open: out of memory"); nn_free(&m); return NULL; }
-    e->kind = kind;
-    e->in_size = m.input_size;
-    snprintf(e->enc_name, sizeof(e->enc_name), "%s", name);
-    e->enc = enc;
-    e->enc.name = e->enc_name;
-    e->nb = enc.base->n;
-    e->format_version = m.format_version;
-    e->out_dim = out;
-    e->ldx = BGC_LDX(m.input_size);
-    e->be = bgc_backend_create(&m);
+    bgc_engine *e = open_engine_from_model(&m, &enc, name, kind, 0, "bgc_open", err, errlen);
     nn_free(&m);
-    if (!e->be) {
-        set_err(err, errlen, "bgc_open: backend create failed");
-        free(e);
-        return NULL;
-    }
-    e->plays = malloc(MAX_PLAYS * sizeof(Play));
-    e->iplays = malloc(MAX_PLAYS * sizeof(Play));
-    e->slot_cand = malloc(MAX_PLAYS * sizeof(int));
-    e->cscore = malloc(MAX_PLAYS * sizeof(double));
-    e->cdoff = malloc((size_t)MAX_PLAYS * 22 * sizeof(int));
-    e->cpass = malloc((size_t)MAX_PLAYS * 21);
-    e->ckeep = malloc(MAX_PLAYS);
-    e->pidx = malloc(MAX_PLAYS * sizeof(int));
-    e->xpar = aligned_alloc(64, ((size_t)e->ldx * sizeof(float) + 63) & ~(size_t)63);
-    e->pkey = malloc(MAX_PLAYS * sizeof(uint64_t));
-    e->row_exact = bgc_backend_row_exact();
-    const char *dd = getenv("BGC_EXPAND_DEDUP");     /* "0": off (tests, A/B) */
-    e->dedup = e->row_exact && !(dd && !strcmp(dd, "0"));
-#ifdef BGC_BF16
-    e->bf16 = bgc_backend_bf16 && bgc_backend_forward_bf16 && bgc_backend_bf16(e->be);
-#endif
-    e->dd_row = malloc(DD_SLOTS * sizeof(int));
-    e->dd_gen = calloc(DD_SLOTS, sizeof(uint32_t));
-    e->cgrp = malloc(MAX_PLAYS);
-    e->bo_hazard = 1;
-    if (kind == BGC_KIND_PROB5JAN && !(e->jan = bgc_i_jan_new())) {
-        set_err(err, errlen, "bgc_open: out of memory");
-        bgc_close(e);
-        return NULL;
-    }
-    if (!e->xpar || !e->dd_row || !e->dd_gen || !e->cgrp || !e->ckeep || !e->pidx || !e->pkey || !e->plays || !e->iplays || !e->slot_cand || !e->cscore || !e->cdoff || !e->cpass
-        || ensure_rows(e, 4096) || ensure_rep(e, 8192)) {
-        set_err(err, errlen, "bgc_open: out of memory");
-        bgc_close(e);
-        return NULL;
-    }
     return e;
 }
 
@@ -630,9 +809,9 @@ void bgc_close(bgc_engine *e) {
     free(e->rep_row); free(e->rep_gr);
     free(e->cdoff); free(e->cpass); free(e->slot_cand); free(e->cscore);
     free(e->ckeep);
-    free(e->pidx); free(e->pkey);
     free(e->rkey); free(e->dd_row); free(e->dd_gen); free(e->xpar);
     free(e->cgrp); free(e->rex); free(e->rexv);
+    bgc_i_bcollect_free(e->bc);
     bgc_i_bo_free(e->bo);
     bgc_i_jan_free(e->jan);
     free(e);
@@ -650,7 +829,7 @@ int bgc_struct_sizes(size_t *out, int n) {
         sizeof(BoardState), sizeof(Play), sizeof(bgc_cube), sizeof(bgc_cube_eval),
         sizeof(bgc_search), sizeof(bgc_encoder_info), sizeof(bgc_jan_opts),
         sizeof(bgc_rng), sizeof(bgc_game_opts), sizeof(bgc_game_result),
-        sizeof(bgc_collect_opts)};
+        sizeof(bgc_collect_opts), sizeof(bgc_model_desc), sizeof(bgc_open_opts)};
     const int count = (int)(sizeof sz / sizeof sz[0]);
     for (int i = 0; i < n && i < count; i++) out[i] = sz[i];
     return count;
@@ -694,8 +873,12 @@ int bgc_value_prob5(bgc_engine *e, const BoardState *s, float probs[5], float *e
  * share one row (reply_row; ~9% of the rows in self-play). Cube columns
  * are set by the caller. The plays of dice index `keep` (dice_index; -1
  * none) are also copied to e->plays. */
-static int expand21(bgc_engine *e, const BoardState *X, int slot, int keep,
-                    int *nrow, int *nrep) {
+/* The plays of dice index `keep` (dice_index; -1 none) are also copied to
+ * e->plays; when `swap_keep` is nonzero (realized roll has d1 > d2), slot
+ * `keep` generates `(d2, d1)` directly so e->plays and e->rep_row[doff[keep]..]
+ * already match get_legal_plays(X, realized_d1, realized_d2) order. */
+static int expand21_ex(bgc_engine *e, const BoardState *X, int slot, int keep,
+                       int swap_keep, int *nrow, int *nrep) {
     int *doff = e->cdoff + (size_t)slot * 22;
     unsigned char *pass = e->cpass + (size_t)slot * 21;
     int k = 0;
@@ -704,7 +887,9 @@ static int expand21(bgc_engine *e, const BoardState *X, int slot, int keep,
         for (int d2 = d1; d2 <= 6; d2++, k++) {
             doff[k] = *nrep;
             PROF_T0(t0);
-            int n = get_legal_plays(X, d1, d2, e->iplays, MAX_PLAYS);
+            int gd1 = (k == keep && swap_keep) ? d2 : d1;
+            int gd2 = (k == keep && swap_keep) ? d1 : d2;
+            int n = get_legal_plays(X, gd1, gd2, e->iplays, MAX_PLAYS);
             PROF_ADD(t0, BGC_PT_MOVEGEN, n);
             PROF_T0(t1);
             if (n == 0) {
@@ -737,6 +922,11 @@ static int expand21(bgc_engine *e, const BoardState *X, int slot, int keep,
     }
     doff[21] = *nrep;
     return 0;
+}
+
+static int expand21(bgc_engine *e, const BoardState *X, int slot, int keep,
+                    int *nrow, int *nrep) {
+    return expand21_ex(e, X, slot, keep, 0, nrow, nrep);
 }
 
 /* expand21's index of the dice {a, b}: d1 = 1..6, d2 = d1..6. */
@@ -803,7 +993,7 @@ static double dice_sum(const double mins[21], const unsigned char *pass, int gro
  * (slot 0); the batch (rows, values, reply records of slot 0) stays valid
  * until the next forward. */
 static double value1k(bgc_engine *e, const BoardState *X, const bgc_cube *cube, int keep,
-                      int *err) {
+                      int swap_keep, int *err) {
     *err = 0;
     if (e->kind == BGC_KIND_PROB5JAN) return bgc_i_jan_value1(e, X, cube, err);
     if (board_is_game_over(X)) {
@@ -812,7 +1002,7 @@ static double value1k(bgc_engine *e, const BoardState *X, const bgc_cube *cube, 
     }
     if (e->kind == BGC_KIND_CUBEFUL && !cube) return NAN;
     int nrow = 0, nrep = 0;
-    if (expand21(e, X, 0, keep, &nrow, &nrep)) { *err = 1; return NAN; }
+    if (expand21_ex(e, X, 0, keep, swap_keep, &nrow, &nrep)) { *err = 1; return NAN; }
     const int route = e->bo && bgc_i_bo_may_reach(X, 1);
     if (route && route_rows(e, 0, nrow, 1)) { *err = 1; return NAN; }
     int q = 1 - X->turn;
@@ -834,7 +1024,7 @@ static double value1k(bgc_engine *e, const BoardState *X, const bgc_cube *cube, 
 }
 
 static double value1(bgc_engine *e, const BoardState *X, const bgc_cube *cube, int *err) {
-    return value1k(e, X, cube, -1, err);
+    return value1k(e, X, cube, -1, 0, err);
 }
 
 /* value1 of X under cube a and under cube b from one expansion: the rows
@@ -892,7 +1082,7 @@ int bgc_dice_values(bgc_engine *e, const BoardState *s, const bgc_cube *cube,
     const int cubeful = e->kind == BGC_KIND_CUBEFUL;
     if (cubeful ? !valid_money_cube(cube) : (!cubeless_money_kind(e) || cube)) return -1;
     int err;
-    value1k(e, s, cube, -1, &err);
+    value1k(e, s, cube, -1, 0, &err);
     if (err) return -1;
     /* The realized and the counterfactual rolls are read from this one
        expansion, forced passes included. Actor scores or a separately
@@ -1168,21 +1358,13 @@ static int choose(bgc_engine *e, const BoardState *s, int d1, int d2,
     return select1(e, s, n, NULL, cube, s->turn);
 }
 
-/* Board hash for value1_play's candidate matching (equal keys are then
- * compared in full). */
-static uint64_t board_key(const BoardState *s) {
-    uint64_t h = (uint64_t)(s->bar[0] + 31 * s->bar[1] + 961 * s->off[0] + 29791 * s->off[1]);
-    for (int i = 0; i < NUM_POINTS; i++) h = h * 0x9E3779B97F4A7C15ULL + (uint64_t)(s->points[i] + 16);
-    return h;
-}
-
 /* select0's scoring of the n candidates in e->plays, their values taken
- * from value1k's batch: candidate i is reply e->pidx[i] of slot 0. */
-static int score_from_replies(bgc_engine *e, int n, const bgc_cube *cube) {
+ * directly from value1k's batch: candidate i is reply r0 + i of slot 0. */
+static int score_from_replies(bgc_engine *e, int r0, int n, const bgc_cube *cube) {
     int best = 0;
     float best_v = 0.0f;
     for (int i = 0; i < n; i++) {
-        const int r = e->pidx[i];
+        const int r = r0 + i;
         float v;
         if (e->rep_row[r] >= 0) {
             v = e->v[e->rep_row[r]];
@@ -1197,42 +1379,17 @@ static int score_from_replies(bgc_engine *e, int n, const bgc_cube *cube) {
     return best;
 }
 
-/* The 0-ply play for (d1, d2) after value1k(X, cube, dice_index(d1, d2)):
- * the roll's candidates are expansion replies, encoded with select0's
- * cube columns (value1's q is the mover's opponent: cube_persp(owner,
- * opp), can_offer(owner, opp)), so their values are already in the batch.
- * The candidate order is get_legal_plays(X, d1, d2)'s: the expansion's
- * own order when d1 <= d2 (the same call); for d1 > d2 the roll is
- * regenerated in that order and matched to the replies by board (the
- * same set either way). Returns choose()'s index, -1 pass, -3 when the
- * match fails (the caller then falls back to choose). */
-static int play_from_replies(bgc_engine *e, const BoardState *X, int d1, int d2,
-                             const bgc_cube *cube) {
+/* The 0-ply play for (d1, d2) after value1k(X, cube, dice_index(d1, d2),
+ * d1 > d2): expand21_ex generated (d1, d2) in realized order for slot `keep`,
+ * so e->plays[0..n-1] and replies [r0 .. r0 + n) already align 1-to-1 with
+ * get_legal_plays(X, d1, d2) (no redundant movegen or board matching when
+ * d1 > d2). Returns choose()'s index, or -1 on a forced pass. */
+static int play_from_replies(bgc_engine *e, int d1, int d2, const bgc_cube *cube) {
     const int k = dice_index(d1, d2);
     if (e->cpass[k]) return -1;
     const int r0 = e->cdoff[k], n = e->cdoff[k + 1] - r0;
-    if (d1 <= d2) {
-        for (int i = 0; i < n; i++) e->pidx[i] = r0 + i;
-    } else {
-        PROF_T0(t0);
-        int n2 = get_legal_plays(X, d1, d2, e->iplays, MAX_PLAYS);
-        PROF_ADD(t0, BGC_PT_MOVEGEN, n2);
-        if (n2 != n) return -3;
-        for (int j = 0; j < n; j++) e->pkey[j] = board_key(&e->plays[j].resulting_state);
-        for (int i = 0; i < n; i++) {
-            const BoardState *rs = &e->iplays[i].resulting_state;
-            const uint64_t key = board_key(rs);
-            int j = 0;
-            while (j < n && !(e->pkey[j] == key &&
-                              !memcmp(&e->plays[j].resulting_state, rs, sizeof(BoardState))))
-                j++;
-            if (j == n) return -3;
-            e->pidx[i] = r0 + j;
-        }
-        memcpy(e->plays, e->iplays, (size_t)n * sizeof(Play));
-    }
     PROF_T0(t1);
-    int best = score_from_replies(e, n, cube);
+    int best = score_from_replies(e, r0, n, cube);
     PROF_ADD(t1, BGC_PT_REDUCE, n);
     return best;
 }
@@ -1253,7 +1410,7 @@ static int value1_play(bgc_engine *e, const BoardState *X, const bgc_cube *cube,
                      && e->kind != BGC_KIND_PROB5JAN && !e->bo;
     {
         PROF_ENTER(BGC_PC_V1);
-        *v1 = value1k(e, X, cube, fast ? dice_index(d1, d2) : -1, &err);
+        *v1 = value1k(e, X, cube, fast ? dice_index(d1, d2) : -1, fast && d1 > d2, &err);
         if (!err && vec5) {
             PROF_T0(t0);
             err = vec1_prob5(e, vec5);
@@ -1265,7 +1422,7 @@ static int value1_play(bgc_engine *e, const BoardState *X, const bgc_cube *cube,
     int idx = -3;
     if (fast) {
         PROF_ENTER(BGC_PC_SEL);
-        idx = play_from_replies(e, X, d1, d2, cube);
+        idx = play_from_replies(e, d1, d2, cube);
         PROF_LEAVE(1);
     }
     if (idx == -3) {
@@ -1302,9 +1459,10 @@ int bgc_i_best_move_prob5(bgc_engine *e, const BoardState *s, int d1, int d2,
 /* ── hidden helpers for puretd_janowski.c (puretd_internal.h) ── */
 
 struct bgc_jan *bgc_i_jan(bgc_engine *e) { return e->jan; }
+struct bgc_bcollect **bgc_i_bcollect_slot(bgc_engine *e) { return &e->bc; }
 
 void bgc_i_batch(bgc_engine *e, bgc_batch *b) {
-    b->x = e->x; b->y = e->y; b->ldx = e->ldx; b->out_dim = e->out_dim;
+    b->x = e->x; b->y = e->y; b->v = e->v; b->ldx = e->ldx; b->out_dim = e->out_dim;
     b->plays = e->plays; b->iplays = e->iplays;
     b->cdoff = e->cdoff; b->cpass = e->cpass;
     b->rep_row = e->rep_row; b->rep_gr = e->rep_gr;
@@ -1393,8 +1551,8 @@ int bgc_offer_double(bgc_engine *e, const BoardState *s, const bgc_cube *cube, i
     } else if (plies == 0) {
         PROF_T0(t0);
         encode_base(e, 0, s);
-        encode_base(e, 1, s);
-        PROF_ADD(t0, BGC_PT_ENCODE, 2);
+        memcpy(e->x + (size_t)e->ldx, e->x, (size_t)e->ldx * sizeof(float));
+        PROF_ADD(t0, BGC_PT_ENCODE, 1);
         set_cube_cols(e, 0, 1, persp_nd, 0);
         set_cube_cols(e, 1, 2, PERSP_THEIRS, 0);
         forward(e, 0, 2);

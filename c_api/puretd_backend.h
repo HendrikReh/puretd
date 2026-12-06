@@ -38,6 +38,7 @@
 #ifndef PURETD_BACKEND_H
 #define PURETD_BACKEND_H
 
+#include <stdint.h>
 #include "nn_eval.h"
 
 #ifdef __cplusplus
@@ -48,6 +49,17 @@ typedef struct bgc_backend bgc_backend;   /* opaque, backend-defined */
 
 /* Pack `m` into a backend instance. NULL on failure (message on stderr). */
 bgc_backend *bgc_backend_create(const NNModel *m);
+
+/* Pack `m` with an optional process-local cache key `version_id`:
+ * version_id == 0 hashes weights (or skips caching if unsupported);
+ * version_id > 0 keys the backend's shared weight cache directly.
+ * NULL on failure (message on stderr). */
+bgc_backend *bgc_backend_create_versioned(const NNModel *m, uint64_t version_id);
+
+/* Swap weights in-place into `*bp` (keeping backend scratch buffers where
+ * possible) or replace `*bp` with a newly created backend. Returns 0 on
+ * success; on failure returns -1 and leaves `*bp` intact. */
+int bgc_backend_reload(bgc_backend **bp, const NNModel *m, uint64_t version_id);
 
 void bgc_backend_destroy(bgc_backend *b);
 

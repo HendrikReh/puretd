@@ -245,8 +245,10 @@ static void apply_move(const BoardState *s, const Move *m, BoardState *out) {
 #define HASH_TABLE_SIZE 4096
 #define HASH_MASK       (HASH_TABLE_SIZE - 1)
 
-static unsigned int board_hash(const BoardState *s) {
-    /* Every field fits in a signed byte: pack the board into 4 words. */
+static inline void board_pack(const BoardState *s, uint64_t k[4]) {
+    /* Every legal BoardState field fits in a signed byte (points in [-15, 15],
+     * bar/off in [0, 15], turn in {0, 1}), so all 29 fields pack losslessly
+     * into 32 bytes (4 x uint64_t). */
     unsigned char b[32];
     for (int i = 0; i < NUM_POINTS; i++) b[i] = (unsigned char)s->points[i];
     b[24] = (unsigned char)s->bar[0];
@@ -255,34 +257,34 @@ static unsigned int board_hash(const BoardState *s) {
     b[27] = (unsigned char)s->off[1];
     b[28] = (unsigned char)s->turn;
     b[29] = b[30] = b[31] = 0;
-    uint64_t k[4];
-    memcpy(k, b, sizeof(k));
+    memcpy(k, b, sizeof(b));
+}
+
+static inline unsigned int board_hash_key(const uint64_t k[4]) {
     uint64_t h = k[0] * 0x9E3779B97F4A7C15ULL ^ k[1] * 0xC2B2AE3D27D4EB4FULL
                ^ k[2] * 0x165667B19E3779F9ULL ^ k[3] * 0x27D4EB2F165667C5ULL;
     h ^= h >> 32;   /* the low half now depends on every input byte */
     return (unsigned int)((h * 0x9E3779B97F4A7C15ULL) >> 32);
 }
 
-static int board_equal(const BoardState *a, const BoardState *b) {
-    return memcmp(a->points, b->points, sizeof(a->points)) == 0
-        && a->bar[0] == b->bar[0] && a->bar[1] == b->bar[1]
-        && a->off[0] == b->off[0] && a->off[1] == b->off[1]
-        && a->turn == b->turn;
+static inline int key_equal(const uint64_t a[4], const uint64_t b[4]) {
+    return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3];
 }
 
-/* Stores full states, so a hash collision still compares exactly.
- * hashset_init bumps gen instead of clearing occupied[]. */
+/* Stores lossless 32-byte packed keys (4 x uint64_t) instead of 116-byte
+ * BoardStates (~180 KB vs ~524 KB per thread), so a hash collision still
+ * compares every field exactly while saving ~5 MB of shared L2 across 14
+ * worker threads. hashset_init bumps gen instead of clearing occupied[]. */
 typedef struct {
     unsigned int hashes[HASH_TABLE_SIZE];
-    BoardState   states[HASH_TABLE_SIZE];
+    uint64_t     keys[HASH_TABLE_SIZE][4];
     unsigned int occupied[HASH_TABLE_SIZE];  /* slot in use iff == gen */
     unsigned int gen;
     int play_idx[HASH_TABLE_SIZE];  /* index into GenContext.plays, or -1 */
     int count;
 } BoardHashSet;
 
-/* get_legal_plays' table: thread-local, since a 512 KB stack frame
- * costs more than the walk. */
+/* get_legal_plays' table: thread-local (~180 KB) to avoid blowing the stack. */
 static _Thread_local BoardHashSet movegen_seen;
 
 #ifdef BG_TEST_HOOKS
@@ -301,7 +303,9 @@ static void hashset_init(BoardHashSet *hs) {
 /* Insert or find a state; *existed = 1 if already present. Returns the
  * slot, or -1 if the table is full (treat as new). */
 static int hashset_insert(BoardHashSet *hs, const BoardState *s, int *existed) {
-    unsigned int h = board_hash(s);
+    uint64_t k[4];
+    board_pack(s, k);
+    unsigned int h = board_hash_key(k);
     unsigned int idx = h & HASH_MASK;
 
     *existed = 0;
@@ -310,13 +314,13 @@ static int hashset_insert(BoardHashSet *hs, const BoardState *s, int *existed) {
         unsigned int probe = (idx + i) & HASH_MASK;
         if (hs->occupied[probe] != hs->gen) {
             hs->hashes[probe] = h;
-            memcpy(&hs->states[probe], s, sizeof(BoardState));
+            memcpy(hs->keys[probe], k, sizeof(k));
             hs->occupied[probe] = hs->gen;
             hs->play_idx[probe] = -1;
             hs->count++;
             return (int)probe;
         }
-        if (hs->hashes[probe] == h && board_equal(&hs->states[probe], s)) {
+        if (hs->hashes[probe] == h && key_equal(hs->keys[probe], k)) {
             *existed = 1;
             return (int)probe;
         }

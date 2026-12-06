@@ -85,6 +85,20 @@ extern "C" bgc_backend *bgc_backend_create(const NNModel *m) {
     }
 }
 
+extern "C" bgc_backend *bgc_backend_create_versioned(const NNModel *m, uint64_t version_id) {
+    (void)version_id;
+    return bgc_backend_create(m);
+}
+
+extern "C" int bgc_backend_reload(bgc_backend **bp, const NNModel *m, uint64_t version_id) {
+    if (!bp || !m) return -1;
+    bgc_backend *nb = bgc_backend_create_versioned(m, version_id);
+    if (!nb) return -1;
+    bgc_backend_destroy(*bp);
+    *bp = nb;
+    return 0;
+}
+
 extern "C" void bgc_backend_destroy(bgc_backend *b) { delete b; }
 
 extern "C" void bgc_backend_forward(bgc_backend *b, const float *x, int ldx, int n,

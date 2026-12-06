@@ -95,6 +95,15 @@ static inline void cube_cols(float *c, int persp, int ica) {
     c[3] = ica ? 1.0f : 0.0f;
 }
 
+/* TDAgent._money_cube_decision */
+static inline int bgc_i_money_decision(double v_nd, double v_dt, int persp_nd, int jacoby) {
+    if (v_dt > 1.0) {
+        if (jacoby && persp_nd == PERSP_CENTERED) return 1;
+        return 1.0 >= v_nd;
+    }
+    return v_dt > v_nd;
+}
+
 /* BoardState.game_result: 1 single, 2 gammon, 3 backgammon; 0 if not over. */
 BGC_HIDDEN int bgc_i_game_result(const BoardState *s);
 
@@ -125,7 +134,7 @@ BGC_HIDDEN int bgc_i_best_move_prob5(bgc_engine *e, const BoardState *s, int d1,
  * Engine internals the Janowski code drives; the batch pointers move on
  * any ensure_rows / expand21 (realloc): fetch the view again after one. */
 typedef struct {
-    float *x, *y;            /* rows ldx apart; raw outputs out_dim apart */
+    float *x, *y, *v;        /* rows ldx apart; raw outputs out_dim apart; scalar values */
     int ldx, out_dim;
     Play *plays, *iplays;    /* root candidates; expand21's scratch */
     int *cdoff;              /* per slot 22 reply offsets (dice-major) */
@@ -134,6 +143,12 @@ typedef struct {
     double *cscore;          /* per candidate, mover's view */
 } bgc_batch;
 BGC_HIDDEN void bgc_i_batch(bgc_engine *e, bgc_batch *b);
+
+/* Persistent batched-collector workspace owned by bgc_engine (lazily created
+ * in puretd_collect.c, freed in bgc_close). */
+struct bgc_bcollect;
+BGC_HIDDEN struct bgc_bcollect **bgc_i_bcollect_slot(bgc_engine *e);
+BGC_HIDDEN void bgc_i_bcollect_free(struct bgc_bcollect *bc);
 BGC_HIDDEN int bgc_i_expand21(bgc_engine *e, const BoardState *X, int slot, int keep,
                               int *nrow, int *nrep);
 BGC_HIDDEN void bgc_i_encode_base(bgc_engine *e, int r, const BoardState *s);

@@ -64,6 +64,20 @@ bgc_backend *bgc_backend_create(const NNModel *m) {
     return b;
 }
 
+bgc_backend *bgc_backend_create_versioned(const NNModel *m, uint64_t version_id) {
+    (void)version_id;
+    return bgc_backend_create(m);
+}
+
+int bgc_backend_reload(bgc_backend **bp, const NNModel *m, uint64_t version_id) {
+    if (!bp || !m) return -1;
+    bgc_backend *nb = bgc_backend_create_versioned(m, version_id);
+    if (!nb) return -1;
+    bgc_backend_destroy(*bp);
+    *bp = nb;
+    return 0;
+}
+
 void bgc_backend_destroy(bgc_backend *b) {
     if (!b) return;
     for (int L = 0; L <= b->num_hidden; L++) { free(b->weight[L]); free(b->bias[L]); }

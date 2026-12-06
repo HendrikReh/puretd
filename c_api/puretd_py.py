@@ -58,8 +58,21 @@ PLAY_BACKEND = (
 )       # fastest at play batch sizes
 
 # puretd.h BGC_ABI_VERSION; bump both on any public struct or signature change.
-ABI_VERSION = 4
+ABI_VERSION = 5
 _ABI_TAG = f"puretd-abi:{ABI_VERSION}\0".encode()
+
+ACTIVATION_CODES = {
+    "relu": 0,
+    "sigmoid": 1,
+    "tanh": 2,
+    "leaky_relu": 3,
+    "hardsigmoid": 4,
+}
+OUTPUT_MODE_CODES = {
+    "probability": 0,
+    "equity": 1,
+    "prob5": 2,
+}
 
 KIND_PROB, KIND_EQUITY, KIND_CUBEFUL, KIND_PROB5 = 0, 1, 2, 3
 KIND_PROB5JAN = 6           # bgc_open_janowski: prob5 + Janowski money cube
@@ -130,6 +143,31 @@ class CCollectOpts(ctypes.Structure):
     """bgc_collect_opts (puretd.h)."""
     _fields_ = [("oneply", ctypes.c_int), ("jacoby", ctypes.c_int),
                 ("max_plies", ctypes.c_int)]
+
+
+class CModelDesc(ctypes.Structure):
+    """bgc_model_desc (puretd.h)."""
+    _fields_ = [
+        ("encoder_name", ctypes.c_char_p),
+        ("num_hidden", ctypes.c_int),
+        ("input_size", ctypes.c_int),
+        ("activation", ctypes.c_int),
+        ("output_mode", ctypes.c_int),
+        ("layer_in", ctypes.POINTER(ctypes.c_int)),
+        ("layer_out", ctypes.POINTER(ctypes.c_int)),
+        ("weights", ctypes.POINTER(ctypes.POINTER(ctypes.c_float))),
+        ("biases", ctypes.POINTER(ctypes.POINTER(ctypes.c_float))),
+        ("version_id", ctypes.c_uint64),
+    ]
+
+
+class COpenOpts(ctypes.Structure):
+    """bgc_open_opts (puretd.h)."""
+    _fields_ = [
+        ("janowski", ctypes.c_int),
+        ("err", ctypes.c_char_p),
+        ("errlen", ctypes.c_size_t),
+    ]
 
 
 # = trainer.DEFAULT_MAX_EPISODE_PLIES (checked by tests/test_c_collect.py;
@@ -281,6 +319,9 @@ def load_lib(backend):
     sig = {
         "bgc_open": ([ctypes.c_char_p], E),
         "bgc_open_ex": ([ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t], E),
+        "bgc_open_memory": ([P(CModelDesc), P(COpenOpts)], E),
+        "bgc_reload_memory": ([E, P(CModelDesc)], I),
+        "bgc_reload_memory_ex": ([E, P(CModelDesc), ctypes.c_char_p, ctypes.c_size_t], I),
         "bgc_close": ([E], None),
         "bgc_kind": ([E], I),
         "bgc_input_size": ([E], I),
@@ -308,6 +349,8 @@ def load_lib(backend):
                               E, I, P(D), P(I), RECORD_FN, ctypes.c_void_p], I),
         "bgc_collect": ([E, P(CCollectOpts), ctypes.c_ulonglong, I, P(F), P(F),
                          ctypes.c_long, P(I)], ctypes.c_long),
+        "bgc_collect_batched": ([E, P(CCollectOpts), ctypes.c_ulonglong, I, I, P(F), P(F),
+                                 ctypes.c_long, P(I)], ctypes.c_long),
         "bgc_bench_checker": ([E, BS, P(I), P(CCube), I, I, P(D)], I),
         "bgc_bench_cube": ([E, BS, P(CCube), I, I, P(D)], I),
         "bgc_bench_selfplay": ([E, P(CGameOpts), ctypes.c_ulonglong, I, I, I,
@@ -341,7 +384,8 @@ def load_lib(backend):
 
 # bgc_struct_sizes order (puretd.h).
 _ABI_STRUCTS = (_CBoardState, _CPlay, CCube, CCubeEval, CSearch, CEncoderInfo,
-                CJanOpts, CRng, CGameOpts, CGameResult, CCollectOpts)
+                CJanOpts, CRng, CGameOpts, CGameResult, CCollectOpts,
+                CModelDesc, COpenOpts)
 
 
 def _abi_mismatch(L):
@@ -640,6 +684,113 @@ class JanowskiC:
         return p.value if ok else None
 
 
+def _resolve_activation_code(act):
+    if isinstance(act, (int, np.integer)):
+        code = int(act)
+        if not 0 <= code <= 4:
+            raise ValueError(f"activation code must be 0..4 (got {code})")
+        return code
+    if isinstance(act, str):
+        key = act.strip().lower()
+        if key not in ACTIVATION_CODES:
+            raise ValueError(f"unknown activation {act!r} (expected one of {list(ACTIVATION_CODES)})")
+        return ACTIVATION_CODES[key]
+    raise TypeError(f"activation must be str or int (got {type(act).__name__})")
+
+
+def _resolve_output_mode_code(mode):
+    if isinstance(mode, (int, np.integer)):
+        code = int(mode)
+        if not 0 <= code <= 2:
+            raise ValueError(f"output_mode code must be 0..2 (got {code})")
+        return code
+    if isinstance(mode, str):
+        key = mode.strip().lower()
+        if key not in OUTPUT_MODE_CODES:
+            raise ValueError(f"unknown output_mode {mode!r} (expected one of {list(OUTPUT_MODE_CODES)})")
+        return OUTPUT_MODE_CODES[key]
+    raise TypeError(f"output_mode must be str or int (got {type(mode).__name__})")
+
+
+def _prepare_model_desc(layers, encoder, output_mode, activation, version, default_activation=0):
+    """Validate and build (CModelDesc, act_code, om_code, keepalive_refs)."""
+    layers = list(layers)
+    if len(layers) < 2:
+        raise ValueError(f"layers must contain at least 1 hidden + 1 output layer (got {len(layers)})")
+    num_hidden = len(layers) - 1
+    if num_hidden > 8:
+        raise ValueError(f"at most 8 hidden layers supported (got {num_hidden})")
+    if not isinstance(encoder, str) or not encoder:
+        raise ValueError(f"encoder must be a non-empty string (got {encoder!r})")
+    om_code = _resolve_output_mode_code(output_mode)
+    ver = int(version)
+    if not 0 <= ver < (1 << 64):
+        raise ValueError(f"version must be in [0, 2**64) (got {version!r})")
+
+    inferred_act = None
+    w_arrs = []
+    b_arrs = []
+    lin_vals = []
+    lout_vals = []
+    for idx, item in enumerate(layers):
+        if len(item) == 2:
+            w_raw, b_raw = item
+            act_item = None
+        elif len(item) == 3:
+            w_raw, b_raw, act_item = item
+        else:
+            raise ValueError(f"layer {idx} must be (W, b) or (W, b, act_code)")
+        w = np.ascontiguousarray(w_raw, dtype=np.float32)
+        b = np.ascontiguousarray(b_raw, dtype=np.float32)
+        if w.ndim != 2 or b.ndim != 1:
+            raise ValueError(f"layer {idx} expects 2D W and 1D b (got {w.shape}, {b.shape})")
+        out_dim, in_dim = int(w.shape[0]), int(w.shape[1])
+        if b.shape[0] != out_dim:
+            raise ValueError(f"layer {idx} bias length {b.shape[0]} != W rows {out_dim}")
+        if idx > 0 and in_dim != lout_vals[-1]:
+            raise ValueError(f"layer {idx} in_dim {in_dim} != prev out_dim {lout_vals[-1]}")
+        if idx < num_hidden and act_item is not None:
+            c = _resolve_activation_code(act_item)
+            if inferred_act is None:
+                inferred_act = c
+            elif inferred_act != c:
+                raise ValueError(f"hidden layers must share one activation (got {inferred_act} and {c})")
+        w_arrs.append(w)
+        b_arrs.append(b)
+        lin_vals.append(in_dim)
+        lout_vals.append(out_dim)
+
+    if activation is not None:
+        act_code = _resolve_activation_code(activation)
+    elif inferred_act is not None:
+        act_code = inferred_act
+    else:
+        act_code = _resolve_activation_code(default_activation)
+
+    total = len(layers)
+    FP = ctypes.POINTER(ctypes.c_float)
+    c_lin = (ctypes.c_int * total)(*lin_vals)
+    c_lout = (ctypes.c_int * total)(*lout_vals)
+    c_w = (FP * total)(*[a.ctypes.data_as(FP) for a in w_arrs])
+    c_b = (FP * total)(*[a.ctypes.data_as(FP) for a in b_arrs])
+    enc_bytes = encoder.encode("utf-8")
+
+    desc = CModelDesc(
+        encoder_name=enc_bytes,
+        num_hidden=num_hidden,
+        input_size=lin_vals[0],
+        activation=act_code,
+        output_mode=om_code,
+        layer_in=c_lin,
+        layer_out=c_lout,
+        weights=c_w,
+        biases=c_b,
+        version_id=ver,
+    )
+    keepalive = (w_arrs, b_arrs, c_lin, c_lout, c_w, c_b, enc_bytes)
+    return desc, act_code, om_code, keepalive
+
+
 # ── Engine ─────────────────────────────────────────────────────────
 
 class Engine:
@@ -672,7 +823,62 @@ class Engine:
         if not self.h:
             raise RuntimeError(f"bgc_open failed for {self.model}: "
                                f"{err.value.decode(errors='replace')}")
+        self._activation_id = 0
+        self._output_mode_id = None
+        self._init_common(root_filter, janowski, x, board_sanity, bearoff, bearoff_hazard)
+
+    @classmethod
+    def from_weights(
+        cls,
+        layers,
+        encoder,
+        output_mode,
+        activation=None,
+        version=0,
+        backend=None,
+        root_filter=0.0,
+        janowski=False,
+        x=None,
+        board_sanity=True,
+        bearoff=None,
+        bearoff_hazard=True,
+    ):
+        """Open a bgc_engine directly from in-memory fp32 weights (zero disk I/O).
+
+        `layers`: sequence of `(W, b)` or `(W, b, act_code)` tuples where `W` is
+        contiguous float32 `(out_dim, in_dim)` and `b` is contiguous float32 `(out_dim,)`.
+        `version`: uint64 monotonic cache key (`0` = hash weights, `>0` = O(1) shared
+        weight cache key on `neon` and `cblas`).
+        """
+        if janowski and not bearoff_hazard:
+            raise ValueError("the C Prob5Jan routes both bearoff tiers "
+                             "(bearoff_hazard=False is cubeful-only)")
+        self = cls.__new__(cls)
+        self.backend = backend or default_backend()
+        self.lib = _jan_lib(self.backend) if janowski else load_lib(self.backend)
+        self._bearoff = None
+        self.model = f"<memory:v{int(version)}>"
+        desc, act_code, om_code, _keep = _prepare_model_desc(
+            layers, encoder, output_mode, activation, version
+        )
+        err = ctypes.create_string_buffer(1024)
+        opts = COpenOpts(int(bool(janowski)), ctypes.cast(err, ctypes.c_char_p), len(err))
+        self.h = self.lib.bgc_open_memory(ctypes.byref(desc), ctypes.byref(opts))
+        if not self.h:
+            raise RuntimeError(f"bgc_open_memory failed: {err.value.decode(errors='replace')}")
+        self._activation_id = act_code
+        self._output_mode_id = om_code
+        self._init_common(root_filter, janowski, x, board_sanity, bearoff, bearoff_hazard)
+        return self
+
+    def _init_common(self, root_filter, janowski, x, board_sanity, bearoff, bearoff_hazard):
         self.kind = self.lib.bgc_kind(self.h)
+        if self._output_mode_id is None:
+            self._output_mode_id = (
+                0 if self.kind == KIND_PROB else
+                2 if self.kind in (KIND_PROB5, KIND_PROB5JAN) else
+                1
+            )
         self.input_size = self.lib.bgc_input_size(self.h)
         self.encoder = self.lib.bgc_encoder_name(self.h).decode()
         self.format_version = self.lib.bgc_format_version(self.h)   # 1: legacy .bin
@@ -686,11 +892,48 @@ class Engine:
         self.root_filter = 0.0
         self.set_root_filter(root_filter)
         self.bearoff_hazard = True
+        # Adaptive high-water rows/episode watermark (and single-episode floor)
+        # for collect() to avoid -2 (EP_FULL) full-chunk replays on small
+        # chunks, especially cubeful episodes (cube + checker row per turn).
+        self._collect_rows_per_ep = 256 if self.kind == KIND_CUBEFUL else 160
+        self._collect_min_cap = 512 if self.kind == KIND_CUBEFUL else 320
         if janowski:
             self.set_jan(x, board_sanity)
             self.set_bearoff(True if bearoff is None else bearoff)
         elif bearoff:
             self.set_bearoff(bearoff, hazard=bearoff_hazard)
+
+    def reload_weights(
+        self,
+        layers,
+        version=0,
+        *,
+        encoder=None,
+        output_mode=None,
+        activation=None,
+    ):
+        """Swap only the backend weights in-place inside this bgc_engine.
+
+        Keeps all engine scratch buffers (~5.9 MB) and backend scratch buffers
+        alive with zero disk I/O. Raises RuntimeError leaving previous weights
+        intact if dimensions/kind/encoder do not match.
+        """
+        enc = self.encoder if encoder is None else encoder
+        om = self._output_mode_id if output_mode is None else output_mode
+        desc, act_code, om_code, _keep = _prepare_model_desc(
+            layers, enc, om, activation, version, default_activation=self._activation_id
+        )
+        err = ctypes.create_string_buffer(1024)
+        rc = self.lib.bgc_reload_memory_ex(
+            self.h, ctypes.byref(desc), ctypes.cast(err, ctypes.c_char_p), len(err)
+        )
+        if rc != 0:
+            raise RuntimeError(f"bgc_reload_memory failed: {err.value.decode(errors='replace')}")
+        self._activation_id = act_code
+        self._output_mode_id = om_code
+        self.model = f"<memory:v{int(version)}>"
+        self.describe = self.lib.bgc_describe(self.h).decode()
+        self.bf16 = "bf16" in self.describe.split()
 
     def set_jan(self, x=None, board_sanity=True):
         """Prob5Jan's x (None: janowski.DEFAULT_X) and board_sanity."""
@@ -832,25 +1075,31 @@ class Engine:
 
     # batch-training collector
     def collect(self, opts=None, seed=0, n_episodes=1, max_rows=None, out=None,
-                **kwargs):
-        """bgc_collect: `n_episodes` self-play episodes on one
-        random.Random(seed) stream, the samples trainer._collect_worker
-        would return. `opts`: a CCollectOpts, a dict of collect_opts
-        keywords, or None; keyword arguments override it (oneply, jacoby,
-        max_plies). `max_rows`: initial row capacity
-        (default 128 per episode); on -2 the buffers double and the same
-        seed is replayed. Returns (enc float32 (n, input_size), tgt
-        float32 (n,), n_discarded); a prob5 engine's tgt is (n, 5)
-        (train_prob5._collect_worker's targets). enc/tgt are views of the
-        buffers.
+                batch_games=0, **kwargs):
+        """bgc_collect / bgc_collect_batched: `n_episodes` self-play episodes.
+
+        When `batch_games <= 0` (default): calls `bgc_collect` on one
+        random.Random(seed) stream (exact legacy behavior).
+        When `batch_games > 0`: calls `bgc_collect_batched` stepping up to
+        `batch_games` games lockstep per forward pass for 0-ply (auto-falls
+        back to `bgc_collect` when `oneply=True`), seeding episode `ep` with
+        `seed + ep` and flushing in strict ascending episode order.
+
+        `opts`: a CCollectOpts, a dict of collect_opts keywords, or None;
+        keyword arguments override it (oneply, jacoby, max_plies).
+        `max_rows`: initial row capacity (default adaptive per-engine
+        watermark starting at 256/ep cubeful, 160/ep cubeless); on -2 the
+        buffers double and the same seed is replayed. Returns
+        (enc float32 (n, input_size), tgt float32 (n,), n_discarded); a
+        prob5 engine's tgt is (n, 5).
 
         `out`: (enc, tgt) caller buffers to write into first (float32,
         C-contiguous, writeable; enc (cap, input_size), tgt (cap,), or
-        (cap, 5) for prob5), e.g. a slab of shared memory. When the rows
-        fit, the result is `out[0][:n], out[1][:n]`. When they do not
-        (-2), the seed is replayed into the call's own buffers from twice
-        that capacity, and the result does not share memory with `out`
-        (compare `enc.ctypes.data`)."""
+        (cap, 5) for prob5), e.g. a slab of shared memory or arena slice.
+        When the rows fit, the result is `out[0][:n], out[1][:n]`. When
+        they do not (-2), the seed is replayed into the call's own buffers
+        from twice that capacity, and the result does not share memory with
+        `out` (compare `enc.ctypes.data`)."""
         if self.kind == KIND_CUBEFUL and self._bearoff is not None:
             raise ValueError("bgc_collect: a cubeful engine with bearoff tables "
                              "attached does not collect (set_bearoff(False) first)")
@@ -863,11 +1112,29 @@ class Engine:
         if not 0 <= int(seed) < 1 << 64:
             raise ValueError("collect seed must be an int in [0, 2**64)")
         n_episodes = int(n_episodes)
-        cap = int(max_rows) if max_rows is not None else 128 * max(n_episodes, 1)
+        bg = int(batch_games or 0)
+        if max_rows is not None:
+            cap = int(max_rows)
+        elif n_episodes <= 0:
+            cap = 1
+        else:
+            cap = max(self._collect_rows_per_ep * n_episodes, self._collect_min_cap)
         cap = max(cap, 1)
         nd = ctypes.c_int()
         FP = ctypes.POINTER(ctypes.c_float)
         tshape = (5,) if self.kind == KIND_PROB5 else ()     # bgc_collect's out_dim
+
+        def _invoke(enc_arr, tgt_arr, capacity):
+            ep = enc_arr.ctypes.data_as(FP)
+            tp = tgt_arr.ctypes.data_as(FP)
+            if bg > 0:
+                return self.lib.bgc_collect_batched(
+                    self.h, ctypes.byref(o), int(seed), n_episodes, bg,
+                    ep, tp, capacity, ctypes.byref(nd))
+            return self.lib.bgc_collect(
+                self.h, ctypes.byref(o), int(seed), n_episodes,
+                ep, tp, capacity, ctypes.byref(nd))
+
         if out is not None:
             enc, tgt = out
             ok = (isinstance(enc, np.ndarray) and isinstance(tgt, np.ndarray)
@@ -880,9 +1147,7 @@ class Engine:
                 raise ValueError(
                     f"collect out= needs writeable C-contiguous float32 "
                     f"(cap, {self.input_size}) and {(('cap',) + tshape)!r} arrays")
-            n = self.lib.bgc_collect(self.h, ctypes.byref(o), int(seed), n_episodes,
-                                     enc.ctypes.data_as(FP), tgt.ctypes.data_as(FP),
-                                     len(enc), ctypes.byref(nd))
+            n = _invoke(enc, tgt, len(enc))
             if n >= 0:
                 return enc[:n], tgt[:n], nd.value
             if n != -2:
@@ -891,15 +1156,32 @@ class Engine:
         while True:
             enc = np.empty((cap, self.input_size), dtype=np.float32)
             tgt = np.empty((cap,) + tshape, dtype=np.float32)
-            n = self.lib.bgc_collect(self.h, ctypes.byref(o), int(seed), n_episodes,
-                                     enc.ctypes.data_as(FP), tgt.ctypes.data_as(FP),
-                                     cap, ctypes.byref(nd))
+            n = _invoke(enc, tgt, cap)
             if n != -2:
                 break
             cap *= 2
         if n < 0:
             raise RuntimeError(self._collect_error(n))
+        if n_episodes > 0 and n > 0:
+            if n_episodes >= 2:
+                obs = (n + n_episodes - 1) // n_episodes
+                max_rpe = 1024 if self.kind == KIND_CUBEFUL else 512
+                target = min((obs * 5 + 3) // 4, max_rpe)
+                if target > self._collect_rows_per_ep:
+                    self._collect_rows_per_ep = target
+            else:
+                max_floor = 2048 if self.kind == KIND_CUBEFUL else 1024
+                target = min((n * 5 + 3) // 4, max_floor)
+                if target > self._collect_min_cap:
+                    self._collect_min_cap = target
         return enc[:n], tgt[:n], nd.value
+
+    def collect_batched(self, opts=None, seed=0, n_episodes=1, batch_games=32,
+                        max_rows=None, out=None, **kwargs):
+        """Convenience wrapper for `collect(..., batch_games=batch_games)`."""
+        return self.collect(opts=opts, seed=seed, n_episodes=n_episodes,
+                            max_rows=max_rows, out=out,
+                            batch_games=batch_games, **kwargs)
 
     def _collect_error(self, n):
         if n == COLLECT_UNSUPPORTED:

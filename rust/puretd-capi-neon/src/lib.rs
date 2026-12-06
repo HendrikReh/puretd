@@ -9,7 +9,7 @@ use std::ffi::{c_char, c_int, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::slice;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 
 use puretd_nn::{Activation, EvalScratch, Model, OutputMode, PANEL_WIDTH};
 
@@ -20,17 +20,41 @@ pub struct NeonBackend {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-struct ModelKey {
-    input_size: usize,
-    activation: i32,
-    output_mode: i32,
-    hidden_sizes: Vec<usize>,
-    hash_lo: u64,
-    hash_hi: u64,
-    total_floats: usize,
+enum ModelKey {
+    Versioned {
+        version_id: u64,
+        input_size: usize,
+        activation: i32,
+        output_mode: i32,
+        hidden_sizes: Vec<usize>,
+    },
+    Hashed {
+        input_size: usize,
+        activation: i32,
+        output_mode: i32,
+        hidden_sizes: Vec<usize>,
+        hash_lo: u64,
+        hash_hi: u64,
+        total_floats: usize,
+    },
 }
 
-type ModelCache = Mutex<Vec<(ModelKey, Weak<Model>)>>;
+enum PendingState {
+    Building,
+    Done(Result<Arc<Model>, String>),
+}
+
+struct PendingBuild {
+    state: Mutex<PendingState>,
+    cv: Condvar,
+}
+
+enum CacheEntry {
+    Ready(Weak<Model>),
+    Pending(Arc<PendingBuild>),
+}
+
+type ModelCache = Mutex<Vec<(ModelKey, CacheEntry)>>;
 
 fn hash_model_weights(
     input_size: usize,
@@ -69,7 +93,7 @@ fn hash_model_weights(
             mix(f.to_bits() as u64);
         }
     }
-    ModelKey {
+    ModelKey::Hashed {
         input_size,
         activation,
         output_mode,
@@ -85,6 +109,128 @@ fn model_cache() -> &'static ModelCache {
     CACHE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
+struct PendingCleanupGuard<'a> {
+    cache: &'a ModelCache,
+    pending: Arc<PendingBuild>,
+    completed: bool,
+}
+
+impl Drop for PendingCleanupGuard<'_> {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        if let Ok(mut guard) = self.cache.lock() {
+            guard.retain(|(_, entry)| {
+                !matches!(entry, CacheEntry::Pending(p) if Arc::ptr_eq(p, &self.pending))
+            });
+        }
+        if let Ok(mut st) = self.pending.state.lock() {
+            *st = PendingState::Done(Err("model build panicked".to_string()));
+            self.pending.cv.notify_all();
+        }
+    }
+}
+
+fn get_or_build_with<F>(key: ModelKey, build: F) -> Result<Arc<Model>, String>
+where
+    F: FnOnce() -> Result<Model, String>,
+{
+    let cache = model_cache();
+    let pending = loop {
+        let existing_pending = {
+            let mut guard = cache
+                .lock()
+                .map_err(|_| "model cache mutex poisoned".to_string())?;
+            guard.retain(|(_, entry)| !matches!(entry, CacheEntry::Ready(w) if w.strong_count() == 0));
+
+            let mut found_ready = None;
+            let mut found_pending = None;
+            for (k, entry) in guard.iter() {
+                if *k == key {
+                    match entry {
+                        CacheEntry::Ready(weak) => {
+                            if let Some(arc) = weak.upgrade() {
+                                found_ready = Some(arc);
+                                break;
+                            }
+                        }
+                        CacheEntry::Pending(p) => {
+                            found_pending = Some(Arc::clone(p));
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(arc) = found_ready {
+                return Ok(arc);
+            }
+            if let Some(p) = found_pending {
+                Some(p)
+            } else {
+                let p = Arc::new(PendingBuild {
+                    state: Mutex::new(PendingState::Building),
+                    cv: Condvar::new(),
+                });
+                guard.push((key.clone(), CacheEntry::Pending(Arc::clone(&p))));
+                break p;
+            }
+        };
+
+        if let Some(p) = existing_pending {
+            let mut st = p
+                .state
+                .lock()
+                .map_err(|_| "pending model mutex poisoned".to_string())?;
+            loop {
+                match &*st {
+                    PendingState::Building => {
+                        st = p
+                            .cv
+                            .wait(st)
+                            .map_err(|_| "pending model condvar poisoned".to_string())?;
+                    }
+                    PendingState::Done(res) => return res.clone(),
+                }
+            }
+        }
+    };
+
+    let mut cleanup = PendingCleanupGuard {
+        cache,
+        pending: Arc::clone(&pending),
+        completed: false,
+    };
+
+    let result = build().map(Arc::new);
+
+    if let Ok(mut guard) = cache.lock() {
+        guard.retain(|(_, entry)| !matches!(entry, CacheEntry::Ready(w) if w.strong_count() == 0));
+        if let Some(pos) = guard.iter().position(
+            |(_, entry)| matches!(entry, CacheEntry::Pending(p) if Arc::ptr_eq(p, &pending)),
+        ) {
+            match &result {
+                Ok(arc) => {
+                    guard[pos].1 = CacheEntry::Ready(Arc::downgrade(arc));
+                }
+                Err(_) => {
+                    guard.swap_remove(pos);
+                }
+            }
+        } else if let Ok(arc) = &result {
+            guard.push((key, CacheEntry::Ready(Arc::downgrade(arc))));
+        }
+    }
+
+    if let Ok(mut st) = pending.state.lock() {
+        *st = PendingState::Done(result.clone());
+        pending.cv.notify_all();
+    }
+    cleanup.completed = true;
+
+    result
+}
+
 fn get_or_build_model(
     input_size: usize,
     act: Activation,
@@ -92,41 +238,27 @@ fn get_or_build_model(
     hidden_sizes: Vec<usize>,
     w_slices: &[&[f32]],
     b_slices: &[&[f32]],
+    version_id: u64,
 ) -> Result<Arc<Model>, String> {
-    let key = hash_model_weights(input_size, act, om, &hidden_sizes, w_slices, b_slices);
-    if let Ok(mut guard) = model_cache().lock() {
-        guard.retain(|(_, w)| w.strong_count() > 0);
-        for (k, weak) in guard.iter() {
-            if *k == key {
-                if let Some(arc) = weak.upgrade() {
-                    return Ok(arc);
-                }
-            }
+    let key = if version_id != 0 {
+        ModelKey::Versioned {
+            version_id,
+            input_size,
+            activation: act as i32,
+            output_mode: om as i32,
+            hidden_sizes: hidden_sizes.clone(),
         }
-    }
-
-    let model = Arc::new(
+    } else {
+        hash_model_weights(input_size, act, om, &hidden_sizes, w_slices, b_slices)
+    };
+    get_or_build_with(key, || {
         Model::from_raw_layers(input_size, act, om, hidden_sizes, w_slices, b_slices)
-            .map_err(|e| e.to_string())?,
-    );
-
-    if let Ok(mut guard) = model_cache().lock() {
-        guard.retain(|(_, w)| w.strong_count() > 0);
-        guard.push((key, Arc::downgrade(&model)));
-    }
-    Ok(model)
+            .map_err(|e| e.to_string())
+    })
 }
 
-/// Create a NEON forward backend from unpacked `NNModel` arrays.
-/// Returns NULL on invalid arguments or error (message written to stderr).
-///
-/// # Safety
-/// `layer_in`, `layer_out`, `weights`, and `biases` must each point to at least
-/// `num_hidden + 1` valid elements, and each `weights[l]` / `biases[l]` must
-/// point to at least `layer_out[l] * layer_in[l]` / `layer_out[l]` valid `f32`s.
-#[no_mangle]
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn puretd_neon_backend_create(
+unsafe fn build_model_from_ffi(
     num_hidden: c_int,
     input_size: c_int,
     activation: c_int,
@@ -135,60 +267,96 @@ pub unsafe extern "C" fn puretd_neon_backend_create(
     layer_out: *const c_int,
     weights: *const *const f32,
     biases: *const *const f32,
+    version_id: u64,
+) -> Result<Arc<Model>, String> {
+    if num_hidden <= 0 || input_size <= 0 {
+        return Err(format!(
+            "invalid model dims: num_hidden={num_hidden}, input_size={input_size}"
+        ));
+    }
+    if layer_in.is_null() || layer_out.is_null() || weights.is_null() || biases.is_null() {
+        return Err("null layer array pointer".to_string());
+    }
+
+    let nh = num_hidden as usize;
+    let total = nh + 1;
+    let lin = slice::from_raw_parts(layer_in, total);
+    let lout = slice::from_raw_parts(layer_out, total);
+    let w_ptrs = slice::from_raw_parts(weights, total);
+    let b_ptrs = slice::from_raw_parts(biases, total);
+
+    let act = Activation::from_i32(activation).map_err(|e| e.to_string())?;
+    let om = OutputMode::from_i32(output_mode).map_err(|e| e.to_string())?;
+
+    let mut hidden_sizes = Vec::with_capacity(nh);
+    for &h in &lout[..nh] {
+        if h <= 0 {
+            return Err(format!("invalid hidden size {h}"));
+        }
+        hidden_sizes.push(h as usize);
+    }
+
+    let mut w_slices = Vec::with_capacity(total);
+    let mut b_slices = Vec::with_capacity(total);
+    for l in 0..total {
+        if lin[l] <= 0 || lout[l] <= 0 {
+            return Err(format!("invalid layer {l} dims: {}x{}", lout[l], lin[l]));
+        }
+        if w_ptrs[l].is_null() || b_ptrs[l].is_null() {
+            return Err(format!("null weight/bias pointer at layer {l}"));
+        }
+        let rows = lout[l] as usize;
+        let cols = lin[l] as usize;
+        let w_len = rows
+            .checked_mul(cols)
+            .ok_or_else(|| format!("layer {l} weight count overflow"))?;
+        w_slices.push(slice::from_raw_parts(w_ptrs[l], w_len));
+        b_slices.push(slice::from_raw_parts(b_ptrs[l], rows));
+    }
+
+    get_or_build_model(
+        input_size as usize,
+        act,
+        om,
+        hidden_sizes,
+        &w_slices,
+        &b_slices,
+        version_id,
+    )
+}
+
+/// Create a NEON forward backend from in-memory fp32 weights with an optional
+/// monotonic `version_id` cache key (`0` = hash weights, `>0` = O(1) key).
+/// Returns NULL on invalid arguments or error (message written to stderr).
+///
+/// # Safety
+/// `layer_in`, `layer_out`, `weights`, and `biases` must each point to at least
+/// `num_hidden + 1` valid elements, and each `weights[l]` / `biases[l]` must
+/// point to at least `layer_out[l] * layer_in[l]` / `layer_out[l]` valid `f32`s.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn puretd_neon_backend_create_from_memory(
+    num_hidden: c_int,
+    input_size: c_int,
+    activation: c_int,
+    output_mode: c_int,
+    layer_in: *const c_int,
+    layer_out: *const c_int,
+    weights: *const *const f32,
+    biases: *const *const f32,
+    version_id: u64,
 ) -> *mut NeonBackend {
     let res = catch_unwind(AssertUnwindSafe(|| -> Result<Box<NeonBackend>, String> {
-        if num_hidden <= 0 || input_size <= 0 {
-            return Err(format!(
-                "invalid model dims: num_hidden={num_hidden}, input_size={input_size}"
-            ));
-        }
-        if layer_in.is_null() || layer_out.is_null() || weights.is_null() || biases.is_null() {
-            return Err("null layer array pointer".to_string());
-        }
-
-        let nh = num_hidden as usize;
-        let total = nh + 1;
-        let lin = slice::from_raw_parts(layer_in, total);
-        let lout = slice::from_raw_parts(layer_out, total);
-        let w_ptrs = slice::from_raw_parts(weights, total);
-        let b_ptrs = slice::from_raw_parts(biases, total);
-
-        let act = Activation::from_i32(activation).map_err(|e| e.to_string())?;
-        let om = OutputMode::from_i32(output_mode).map_err(|e| e.to_string())?;
-
-        let mut hidden_sizes = Vec::with_capacity(nh);
-        for &h in &lout[..nh] {
-            if h <= 0 {
-                return Err(format!("invalid hidden size {h}"));
-            }
-            hidden_sizes.push(h as usize);
-        }
-
-        let mut w_slices = Vec::with_capacity(total);
-        let mut b_slices = Vec::with_capacity(total);
-        for l in 0..total {
-            if lin[l] <= 0 || lout[l] <= 0 {
-                return Err(format!("invalid layer {l} dims: {}x{}", lout[l], lin[l]));
-            }
-            if w_ptrs[l].is_null() || b_ptrs[l].is_null() {
-                return Err(format!("null weight/bias pointer at layer {l}"));
-            }
-            let rows = lout[l] as usize;
-            let cols = lin[l] as usize;
-            let w_len = rows
-                .checked_mul(cols)
-                .ok_or_else(|| format!("layer {l} weight count overflow"))?;
-            w_slices.push(slice::from_raw_parts(w_ptrs[l], w_len));
-            b_slices.push(slice::from_raw_parts(b_ptrs[l], rows));
-        }
-
-        let model = get_or_build_model(
-            input_size as usize,
-            act,
-            om,
-            hidden_sizes,
-            &w_slices,
-            &b_slices,
+        let model = build_model_from_ffi(
+            num_hidden,
+            input_size,
+            activation,
+            output_mode,
+            layer_in,
+            layer_out,
+            weights,
+            biases,
+            version_id,
         )?;
 
         let scratch = EvalScratch::new(&model);
@@ -218,6 +386,95 @@ pub unsafe extern "C" fn puretd_neon_backend_create(
             ptr::null_mut()
         }
     }
+}
+
+/// Swap the shared `Arc<Model>` inside an existing `NeonBackend`, keeping its
+/// `EvalScratch` allocation alive when layer shapes are unchanged.
+/// Returns 0 on success, -1 on failure (leaving `b` intact).
+///
+/// # Safety
+/// `b` must be a valid live `NeonBackend` pointer used exclusively on one thread;
+/// layer pointer invariants match `puretd_neon_backend_create_from_memory`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn puretd_neon_backend_reload(
+    b: *mut NeonBackend,
+    num_hidden: c_int,
+    input_size: c_int,
+    activation: c_int,
+    output_mode: c_int,
+    layer_in: *const c_int,
+    layer_out: *const c_int,
+    weights: *const *const f32,
+    biases: *const *const f32,
+    version_id: u64,
+) -> c_int {
+    if b.is_null() {
+        return -1;
+    }
+    let res = catch_unwind(AssertUnwindSafe(|| -> Result<(), String> {
+        let model = build_model_from_ffi(
+            num_hidden,
+            input_size,
+            activation,
+            output_mode,
+            layer_in,
+            layer_out,
+            weights,
+            biases,
+            version_id,
+        )?;
+        let backend = &mut *b;
+        let needs_scratch = backend.model.input_size() != model.input_size()
+            || backend.model.hidden_sizes() != model.hidden_sizes()
+            || backend.model.output_dim() != model.output_dim();
+        backend.model = model;
+        if needs_scratch {
+            backend.scratch = EvalScratch::new(&backend.model);
+        }
+        Ok(())
+    }));
+
+    match res {
+        Ok(Ok(())) => 0,
+        Ok(Err(msg)) => {
+            eprintln!("backend_neon: reload failed: {msg}");
+            -1
+        }
+        Err(_) => {
+            eprintln!("backend_neon: panic in reload");
+            -1
+        }
+    }
+}
+
+/// Create a NEON forward backend from unpacked `NNModel` arrays (content-hashed).
+///
+/// # Safety
+/// Same as `puretd_neon_backend_create_from_memory`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn puretd_neon_backend_create(
+    num_hidden: c_int,
+    input_size: c_int,
+    activation: c_int,
+    output_mode: c_int,
+    layer_in: *const c_int,
+    layer_out: *const c_int,
+    weights: *const *const f32,
+    biases: *const *const f32,
+) -> *mut NeonBackend {
+    puretd_neon_backend_create_from_memory(
+        num_hidden,
+        input_size,
+        activation,
+        output_mode,
+        layer_in,
+        layer_out,
+        weights,
+        biases,
+        0,
+    )
 }
 
 /// Destroy a backend instance created by `puretd_neon_backend_create`.
@@ -493,6 +750,182 @@ mod tests {
             );
             puretd_neon_backend_destroy(ptr::null_mut());
             puretd_neon_backend_forward(ptr::null_mut(), ptr::null(), 1, 1, ptr::null_mut());
+        }
+    }
+
+    #[test]
+    fn single_flight_dedup_builds_once_under_14_concurrent_callers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Barrier;
+        use std::thread;
+        use std::time::Duration;
+
+        const N_THREADS: usize = 14;
+        let in_dim = 64usize;
+        let hidden = vec![32usize, 32usize];
+        let layers = Arc::new(make_synthetic_layers(in_dim, &hidden, 1, 7777));
+        let w_slices: Vec<&[f32]> = layers.ws.iter().map(|v| v.as_slice()).collect();
+        let b_slices: Vec<&[f32]> = layers.bs.iter().map(|v| v.as_slice()).collect();
+        let key = hash_model_weights(
+            in_dim,
+            Activation::Relu,
+            OutputMode::Equity,
+            &hidden,
+            &w_slices,
+            &b_slices,
+        );
+
+        let barrier = Arc::new(Barrier::new(N_THREADS));
+        let build_count = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::with_capacity(N_THREADS);
+
+        for _ in 0..N_THREADS {
+            let barrier = Arc::clone(&barrier);
+            let build_count = Arc::clone(&build_count);
+            let layers = Arc::clone(&layers);
+            let hidden = hidden.clone();
+            let key = key.clone();
+            handles.push(thread::spawn(move || {
+                let w_slices: Vec<&[f32]> = layers.ws.iter().map(|v| v.as_slice()).collect();
+                let b_slices: Vec<&[f32]> = layers.bs.iter().map(|v| v.as_slice()).collect();
+                barrier.wait();
+                get_or_build_with(key, || {
+                    build_count.fetch_add(1, Ordering::SeqCst);
+                    // Hold briefly so all 13 peer threads contend on the Pending entry.
+                    thread::sleep(Duration::from_millis(20));
+                    Model::from_raw_layers(
+                        in_dim,
+                        Activation::Relu,
+                        OutputMode::Equity,
+                        hidden,
+                        &w_slices,
+                        &b_slices,
+                    )
+                    .map_err(|e| e.to_string())
+                })
+                .expect("single-flight build must succeed")
+            }));
+        }
+
+        let models: Vec<Arc<Model>> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(
+            build_count.load(Ordering::SeqCst),
+            1,
+            "expected exactly 1 Model build across {N_THREADS} concurrent callers"
+        );
+        for m in &models[1..] {
+            assert!(
+                Arc::ptr_eq(&models[0], m),
+                "all {N_THREADS} threads must share the same Arc<Model>"
+            );
+        }
+
+        // Also verify FFI entrypoint shares a single Arc<Model> across 14 concurrent threads.
+        let ffi_barrier = Arc::new(Barrier::new(N_THREADS));
+        let ffi_layers = Arc::new(make_synthetic_layers(in_dim, &hidden, 5, 8888));
+        let mut ffi_handles = Vec::with_capacity(N_THREADS);
+        for _ in 0..N_THREADS {
+            let b = Arc::clone(&ffi_barrier);
+            let l = Arc::clone(&ffi_layers);
+            let nh = hidden.len() as c_int;
+            ffi_handles.push(thread::spawn(move || unsafe {
+                let w_ptrs: Vec<*const f32> = l.ws.iter().map(|v| v.as_ptr()).collect();
+                let b_ptrs: Vec<*const f32> = l.bs.iter().map(|v| v.as_ptr()).collect();
+                b.wait();
+                let ptr = puretd_neon_backend_create(
+                    nh,
+                    in_dim as c_int,
+                    Activation::Relu as c_int,
+                    OutputMode::Prob5 as c_int,
+                    l.lin.as_ptr(),
+                    l.lout.as_ptr(),
+                    w_ptrs.as_ptr(),
+                    b_ptrs.as_ptr(),
+                );
+                assert!(!ptr.is_null());
+                ptr as usize
+            }));
+        }
+        let ptrs: Vec<*mut NeonBackend> = ffi_handles
+            .into_iter()
+            .map(|h| h.join().unwrap() as *mut NeonBackend)
+            .collect();
+        unsafe {
+            for &p in &ptrs[1..] {
+                assert!(Arc::ptr_eq(&(*ptrs[0]).model, &(*p).model));
+            }
+            for p in ptrs {
+                puretd_neon_backend_destroy(p);
+            }
+        }
+    }
+
+    #[test]
+    fn versioned_memory_reload_shares_arc_across_14_threads() {
+        use std::sync::Barrier;
+        use std::thread;
+
+        const N_THREADS: usize = 14;
+        let in_dim = 64usize;
+        let hidden = vec![32usize, 32usize];
+        let layers_v1 = Arc::new(make_synthetic_layers(in_dim, &hidden, 1, 1001));
+        let layers_v2 = Arc::new(make_synthetic_layers(in_dim, &hidden, 1, 2002));
+        let barrier = Arc::new(Barrier::new(N_THREADS));
+
+        // 14 threads open version 90001 concurrently, then reload to 90002 concurrently.
+        let mut handles = Vec::with_capacity(N_THREADS);
+        for _ in 0..N_THREADS {
+            let b = Arc::clone(&barrier);
+            let l1 = Arc::clone(&layers_v1);
+            let l2 = Arc::clone(&layers_v2);
+            let nh = hidden.len() as c_int;
+            handles.push(thread::spawn(move || unsafe {
+                let w1: Vec<*const f32> = l1.ws.iter().map(|v| v.as_ptr()).collect();
+                let b1: Vec<*const f32> = l1.bs.iter().map(|v| v.as_ptr()).collect();
+                b.wait();
+                let ptr = puretd_neon_backend_create_from_memory(
+                    nh,
+                    in_dim as c_int,
+                    Activation::Relu as c_int,
+                    OutputMode::Equity as c_int,
+                    l1.lin.as_ptr(),
+                    l1.lout.as_ptr(),
+                    w1.as_ptr(),
+                    b1.as_ptr(),
+                    90001,
+                );
+                assert!(!ptr.is_null());
+                let arc1 = Arc::clone(&(*ptr).model);
+
+                let w2: Vec<*const f32> = l2.ws.iter().map(|v| v.as_ptr()).collect();
+                let b2: Vec<*const f32> = l2.bs.iter().map(|v| v.as_ptr()).collect();
+                b.wait();
+                let rc = puretd_neon_backend_reload(
+                    ptr,
+                    nh,
+                    in_dim as c_int,
+                    Activation::Relu as c_int,
+                    OutputMode::Equity as c_int,
+                    l2.lin.as_ptr(),
+                    l2.lout.as_ptr(),
+                    w2.as_ptr(),
+                    b2.as_ptr(),
+                    90002,
+                );
+                assert_eq!(rc, 0);
+                let arc2 = Arc::clone(&(*ptr).model);
+                assert!(!Arc::ptr_eq(&arc1, &arc2));
+
+                puretd_neon_backend_destroy(ptr);
+                (arc1, arc2)
+            }));
+        }
+
+        let pairs: Vec<(Arc<Model>, Arc<Model>)> =
+            handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for (a1, a2) in &pairs[1..] {
+            assert!(Arc::ptr_eq(&pairs[0].0, a1));
+            assert!(Arc::ptr_eq(&pairs[0].1, a2));
         }
     }
 }

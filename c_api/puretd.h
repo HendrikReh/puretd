@@ -31,12 +31,13 @@ typedef struct bgc_engine bgc_engine;      /* model + backend + scratch; thread-
    refuses a library whose version or struct sizes differ. The library
    also carries the string "puretd-abi:<version>" (puretd_py checks it
    without loading the library). */
-#define BGC_ABI_VERSION 4
+#define BGC_ABI_VERSION 5
 int bgc_abi_version(void);
 /* sizeof the public structs, in this order: BoardState, Play, bgc_cube,
    bgc_cube_eval, bgc_search, bgc_encoder_info, bgc_jan_opts, bgc_rng,
-   bgc_game_opts, bgc_game_result, bgc_collect_opts. Writes the first
-   min(n, count) into out and returns the count. */
+   bgc_game_opts, bgc_game_result, bgc_collect_opts, bgc_model_desc,
+   bgc_open_opts. Writes the first min(n, count) into out and returns
+   the count. */
 int bgc_struct_sizes(size_t *out, int n);
 
 /* Engine kinds. bgc_open derives the kind from the export's encoder
@@ -81,6 +82,50 @@ bgc_engine *bgc_open(const char *bgnn_path);      /* NULL + stderr on failure */
 /* bgc_open, the failure's message into err[errlen] (NUL-terminated,
    truncated to fit; err nullable) instead of stderr. */
 bgc_engine *bgc_open_ex(const char *bgnn_path, char *err, size_t errlen);
+
+/* In-memory model descriptor for bgc_open_memory / bgc_reload_memory.
+   Weights and biases are contiguous row-major fp32 arrays:
+     layer L (0..num_hidden):
+       weights[L]: layer_out[L] * layer_in[L] floats
+       biases[L]:  layer_out[L] floats
+   activation: NN_ACTIVATION_* (0=relu, 1=sigmoid, 2=tanh, 3=leaky_relu,
+               4=hardsigmoid).
+   output_mode: NN_OUTPUT_* (0=probability, 1=equity, 2=prob5).
+   encoder_name: encoding.get_encoder name (e.g. "perspective196",
+                 "cubeful_perspective196").
+   version_id: 0 = hash weights for backend cache; >0 = monotonic
+               process-local version key (skips weight hashing; caller
+               guarantees distinct weights use distinct non-zero keys). */
+typedef struct {
+    const char *encoder_name;
+    int num_hidden;                     /* 1..NN_MAX_LAYERS (8) */
+    int input_size;
+    int activation;                     /* NN_ACTIVATION_* */
+    int output_mode;                    /* NN_OUTPUT_* */
+    const int *layer_in;                /* [num_hidden + 1] */
+    const int *layer_out;               /* [num_hidden + 1] */
+    const float *const *weights;        /* [num_hidden + 1] */
+    const float *const *biases;         /* [num_hidden + 1] */
+    uint64_t version_id;                /* 0 = content hash; >0 = fast cache key */
+} bgc_model_desc;
+
+typedef struct {
+    int janowski;                       /* 1: open perspective196 prob5 as PROB5JAN */
+    char *err;                          /* nullable error message buffer */
+    size_t errlen;                      /* size of err buffer in bytes */
+} bgc_open_opts;
+
+/* Open an engine directly from in-memory fp32 weights (zero disk I/O).
+   opts may be NULL (non-janowski, errors to stderr). */
+bgc_engine *bgc_open_memory(const bgc_model_desc *desc,
+                            const bgc_open_opts *opts /* nullable */);
+/* Swap only the backend weights inside an existing bgc_engine, keeping all
+   engine scratch buffers allocated. Requires matching encoder, input_size,
+   and engine kind. Returns 0 on success, -1 on failure (previous backend
+   left intact). */
+int         bgc_reload_memory(bgc_engine *e, const bgc_model_desc *desc);
+int         bgc_reload_memory_ex(bgc_engine *e, const bgc_model_desc *desc,
+                                 char *err /* nullable */, size_t errlen);
 void        bgc_close(bgc_engine *);
 int         bgc_kind(const bgc_engine *);
 int         bgc_input_size(const bgc_engine *);
@@ -346,6 +391,21 @@ typedef struct {
 long bgc_collect(bgc_engine *e, const bgc_collect_opts *o,
                  unsigned long long seed, int n_episodes,
                  float *enc, float *tgt, long cap, int *n_discarded);
+
+/* Cross-game lockstep batched 0-ply collector. Steps up to `batch_games`
+   episodes concurrently (Phase A batched cube evals, Phase B batched
+   checker candidate evals). Episode `ep` (0..n_episodes-1) uses its own
+   RNG seeded with `seed + (unsigned long long)ep`; completed episodes are
+   flushed into (enc, tgt) in strict ascending episode order. On row-exact
+   backends (ref, neon, simd), every episode `ep` matches
+   bgc_collect(e, o, seed + ep, 1, ...) bitwise regardless of batch_games.
+   Falls back to bgc_collect when o->oneply != 0 or batch_games <= 0.
+   Returns rows written, -1 on error, -2 when cap is too small (replayable
+   with the same seed), or BGC_COLLECT_UNSUPPORTED (-3). */
+long bgc_collect_batched(bgc_engine *e, const bgc_collect_opts *o,
+                         unsigned long long seed, int n_episodes,
+                         int batch_games,
+                         float *enc, float *tgt, long cap, int *n_discarded);
 
 /* Benchmark entry points: each item timed inside C with CLOCK_MONOTONIC.
    0 on success, -1 on error. */
