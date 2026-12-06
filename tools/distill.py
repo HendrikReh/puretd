@@ -62,6 +62,29 @@ def _md5(path: str) -> str:
     return h.hexdigest()
 
 
+def _npz_fingerprint(npz_file, path: str) -> str:
+    """Fast content fingerprint for an already-open `.npz` archive.
+
+    Hashes the ZIP central directory entries (filename, uncompressed size,
+    compressed size, CRC-32) plus file size so 2 GB+ banks are not re-read
+    from disk a second time just for provenance metadata. Falls back to
+    full `_md5(path)` if the object has no `.zip` handle.
+    """
+    zf = getattr(npz_file, "zip", None)
+    if zf is None:
+        return _md5(path)
+    h = hashlib.md5()
+    try:
+        h.update(f"size:{os.path.getsize(path)}\n".encode("utf-8"))
+    except OSError:
+        pass
+    for info in sorted(zf.infolist(), key=lambda zi: zi.filename):
+        h.update(
+            f"{info.filename}:{info.file_size}:{info.compress_size}:{info.CRC}\n".encode("utf-8")
+        )
+    return h.hexdigest()
+
+
 def parse_hidden(s: str):
     try:
         hidden = [int(x) for x in s.split(",")]
@@ -249,7 +272,7 @@ def load_rows_np(
             tgt_tag = " +tgt" if use_bank_targets else ""
             print(f"rows     {p}: {n_rows:,} ({mode}, {actor}{tgt_tag}{w_tag})", flush=True)
             encs.append(e)
-            md5s.append(_md5(p))
+            md5s.append(_npz_fingerprint(d, p))
 
     if use_weights and not has_any_w:
         raise SystemExit("--use-weights was set, but none of the input .npz banks contain a 'w' array")
@@ -270,8 +293,23 @@ def load_rows(paths, teacher, device):
 
 
 def teacher_labels(teacher, X, device):
+    import numpy as np
     import torch
     from model import prob5_postprocess
+
+    if str(device).lower() == "mlx":
+        try:
+            from mlx_trainer import mlx_teacher_labels
+            x_np = (
+                X.detach().cpu().numpy()
+                if isinstance(X, torch.Tensor)
+                else np.asarray(X, dtype=np.float32)
+            )
+            y_np = mlx_teacher_labels(teacher, x_np, chunk_size=LABEL_CHUNK)
+            return torch.from_numpy(np.ascontiguousarray(y_np, dtype=np.float32))
+        except Exception:
+            device = torch.device("cpu")
+
     outs = []
     with torch.no_grad():
         for i in range(0, len(X), LABEL_CHUNK):
@@ -442,6 +480,15 @@ def main(argv=None, *, _interrupt_guard=None):
     t0 = time.perf_counter()
     if a.use_bank_targets:
         assert Y_np is not None
+    elif use_mlx:
+        try:
+            from mlx_trainer import mlx_teacher_labels
+            Y_np = mlx_teacher_labels(teacher, X_np, chunk_size=LABEL_CHUNK)
+        except Exception:
+            X_for_lbl = torch.from_numpy(X_np).to(xdev)
+            Y_t = teacher_labels(teacher, X_for_lbl, dev)
+            Y_np = Y_t.detach().cpu().numpy()
+            del X_for_lbl, Y_t
     else:
         X_for_lbl = torch.from_numpy(X_np).to(xdev)
         Y_t = teacher_labels(teacher, X_for_lbl, dev)
@@ -493,6 +540,14 @@ def main(argv=None, *, _interrupt_guard=None):
         argv=["tools/distill.py", *args_list],
     )
 
+    # Compute static input checkpoint MD5s once rather than on every autosave.
+    teacher_md5 = _md5(a.teacher) if a.teacher else None
+    ref_ckpt_md5s = {
+        k: _md5(getattr(a, k))
+        for k in ("init_from", "resume")
+        if getattr(a, k)
+    }
+
     def _base_train_params(cur_val: float, cur_mae: float) -> dict:
         tp_d = {
             "argv": " ".join(["tools/distill.py", *args_list]),
@@ -517,11 +572,11 @@ def main(argv=None, *, _interrupt_guard=None):
         }
         if a.teacher:
             tp_d["teacher"] = os.path.basename(a.teacher)
-            tp_d["teacher_md5"] = _md5(a.teacher)
+            tp_d["teacher_md5"] = teacher_md5
         for k in ("init_from", "resume"):
             if getattr(a, k):
                 tp_d[k] = os.path.basename(getattr(a, k))
-                tp_d[k + "_md5"] = _md5(getattr(a, k))
+                tp_d[k + "_md5"] = ref_ckpt_md5s[k]
         if resume_state_src:
             tp_d["resumed_from_state"] = os.path.basename(resume_state_src)
         return tp_d
@@ -563,8 +618,11 @@ def main(argv=None, *, _interrupt_guard=None):
                 )
                 if resume_state is not None and resume_state.get("optimizer_state"):
                     mlx_tr.load_optimizer_state(resume_state["optimizer_state"])
+                X_tr_mx, Y_tr_mx, W_tr_mx = mlx_tr.to_device_arrays(X_tr, Y_tr, W_tr)
+                X_val_mx, Y_val_mx, W_val_mx = mlx_tr.to_device_arrays(X_val, Y_val, W_val)
+                del X_tr, Y_tr, W_tr, X_val, Y_val, W_val
                 print(f"  MLX GPU distill: ON (mx.compile, eval_every={mlx_tr.eval_every})", flush=True)
-                val0, mae0 = mlx_tr.evaluate(X_val, Y_val, W_val, chunk_size=LABEL_CHUNK)
+                val0, mae0 = mlx_tr.evaluate(X_val_mx, Y_val_mx, W_val_mx, chunk_size=LABEL_CHUNK)
                 val, mae = val0, mae0
                 print(f"epoch {start_epoch:3d}/{a.epochs}  val_loss={val0:.5f}  mae={mae0:.1f} {unit}", flush=True)
                 t0_train = time.perf_counter()
@@ -604,9 +662,15 @@ def main(argv=None, *, _interrupt_guard=None):
                     return save_resume_state(sidecar_path, payload)
 
                 for ep in range(start_epoch + 1, a.epochs + 1):
-                    order_np = torch.randperm(len(ti_np), generator=order_gen).numpy()
-                    train_loss = mlx_tr.train_epoch(X_tr, Y_tr, W_tr, order_np, a.batch)
-                    val, mae = mlx_tr.evaluate(X_val, Y_val, W_val, chunk_size=LABEL_CHUNK)
+                    order_np = torch.randperm(
+                        len(ti_np), dtype=torch.int32, generator=order_gen
+                    ).numpy()
+                    train_loss = mlx_tr.train_epoch(
+                        X_tr_mx, Y_tr_mx, W_tr_mx, order_np, a.batch
+                    )
+                    val, mae = mlx_tr.evaluate(
+                        X_val_mx, Y_val_mx, W_val_mx, chunk_size=LABEL_CHUNK
+                    )
                     cur_lr = mlx_tr.current_lr()
                     last_ep_done = ep
                     el = prior_elapsed_s + (time.perf_counter() - t0_train)

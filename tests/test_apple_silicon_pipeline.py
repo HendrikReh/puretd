@@ -27,11 +27,15 @@ from trainer import Trainer
 
 
 def _mlx_metal_available() -> bool:
+    """Probe MLX Metal availability in a subprocess so a failed Metal init
+    inside a sandbox never poisons in-process `mlx.core` module init."""
     try:
-        import mlx.core as mx
-        x = mx.array([1.0, 2.0])
-        mx.eval(x + 1.0)
-        return True
+        r = subprocess.run(
+            [sys.executable, "-c",
+             "import mlx.core as mx; x = mx.array([1.0, 2.0]); mx.eval(x + 1.0)"],
+            capture_output=True, text=True, timeout=15,
+        )
+        return r.returncode == 0
     except Exception:
         return False
 

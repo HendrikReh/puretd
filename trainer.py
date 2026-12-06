@@ -17,6 +17,8 @@ callers.
 """
 
 import atexit
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 import ctypes
 import math
 import multiprocessing as mp
@@ -25,6 +27,7 @@ import random
 import shutil
 import sys
 import tempfile
+import threading
 import time
 from typing import List, NamedTuple, Optional, Sequence, Tuple, Union
 
@@ -508,7 +511,7 @@ def c_collect_library(backend: str) -> Optional[str]:
 
 
 def _c_collect(weights: _CWeights, mode, num_episodes, seed, oneply,
-               max_episode_plies):
+               max_episode_plies, batch_games: int = 0):
     """The _collect_worker episode loop in C: `num_episodes` episodes on
     one random.Random(seed) stream through bgc_collect. Same
     (enc, tgt, n_discarded) result; an empty one has shape
@@ -529,7 +532,8 @@ def _c_collect(weights: _CWeights, mode, num_episodes, seed, oneply,
         if weights.slab is not None:
             return row_transport.collect_into_slab(
                 eng, weights.slab, seed, num_episodes, **kw)
-        return eng.collect(None, seed, num_episodes, **kw)
+        return threaded_collect.collect_with_engine(
+            eng, seed, num_episodes, batch_games=batch_games, **kw)
     finally:
         eng.close()
 
@@ -545,7 +549,7 @@ def _collect_worker(args):
     in Trainer.train.
     """
     os.environ["OMP_NUM_THREADS"] = "1"
-    os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "1")
+    os.environ["VECLIB_MAXIMUM_THREADS"] = "1"
     torch.set_num_threads(1)
     set_macos_qos_user_initiated()
 
@@ -634,18 +638,213 @@ def _unique_ckpt_path(path: str) -> str:
     return f"{root}_r{n}{ext}"
 
 
+def set_macos_qos_user_interactive() -> None:
+    """Elevate the calling thread (main / MLX GPU dispatch) to
+    QOS_CLASS_USER_INTERACTIVE (0x21) so collector threads never starve
+    GPU command submission. No-op on non-Darwin platforms."""
+    threaded_collect.set_macos_qos_user_interactive()
+
+
 def set_macos_qos_user_initiated() -> None:
     """Hint macOS to schedule the calling thread on a Performance core
     (QOS_CLASS_USER_INITIATED = 0x19). No-op on non-Darwin platforms."""
-    if sys.platform != "darwin":
-        return
+    threaded_collect.set_macos_qos_user_initiated()
+
+
+def snapshot_model_payload(net, train_params: Optional[dict] = None) -> dict:
+    """Snapshot a PyTorch `TDNetwork` or `ProbNetwork` into a self-contained
+    CPU checkpoint dict (matching `net.save`) safe for background serialization."""
+    state_dict = {
+        k: v.detach().cpu().clone() for k, v in net.state_dict().items()
+    }
+    output_mode = getattr(net, "output_mode", "probability")
+    if output_mode == "prob5":
+        data = {
+            "model_type": "prob5",
+            "hidden_sizes": list(net.hidden_sizes),
+            "input_size": int(net.input_size),
+            "activation": net.activation,
+            "encoder_name": net.encoder_name,
+            "raw_logits": bool(net.raw_logits),
+            "state_dict": state_dict,
+        }
+    else:
+        data = {
+            "hidden_sizes": list(net.hidden_sizes),
+            "input_size": int(net.input_size),
+            "activation": net.activation,
+            "encoder_name": net.encoder_name,
+            "output_mode": output_mode,
+            "state_dict": state_dict,
+        }
+    if train_params:
+        data["train_params"] = dict(train_params)
+    return data
+
+
+def _atomic_torch_save(dst: str, payload: dict) -> str:
+    """Atomically write `payload` to `dst` via a per-thread temp file + `os.replace`."""
+    parent = os.path.dirname(os.path.abspath(dst))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = f"{dst}.tmp.{os.getpid()}.{threading.get_ident()}"
     try:
-        libc = ctypes.CDLL(None)
-        libc.pthread_set_qos_class_self_np.argtypes = [ctypes.c_uint, ctypes.c_int]
-        libc.pthread_set_qos_class_self_np.restype = ctypes.c_int
-        libc.pthread_set_qos_class_self_np(0x19, 0)
-    except (OSError, AttributeError):
-        pass
+        torch.save(payload, tmp)
+        os.replace(tmp, dst)
+    except BaseException:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    return dst
+
+
+class AsyncCheckpointWriter:
+    """Single-thread non-blocking background writer for `.pt` checkpoints and
+    `.resume.pt` sidecars.
+
+    - Lazily spawns 1 background thread on first `submit(...)` so runs without
+      checkpoints incur zero thread overhead.
+    - Tracks reserved paths so rapid back-to-back saves preserve the
+      never-overwrite invariant (`_unique_ckpt_path`).
+    - Must be flushed/closed in `finally:` on normal exit, pause, or interrupt.
+    """
+
+    def __init__(self) -> None:
+        self._pool: Optional[ThreadPoolExecutor] = None
+        self._futures: List[Future] = []
+        self._reserved: set = set()
+        self._closed = False
+
+    def reserve_unique_path(self, path: str) -> str:
+        """Return `path` or the first free `..._rN` variant that neither
+        exists on disk nor is reserved by an in-flight async write."""
+        if not os.path.exists(path) and path not in self._reserved:
+            self._reserved.add(path)
+            return path
+        root, ext = os.path.splitext(path)
+        n = 2
+        while True:
+            cand = f"{root}_r{n}{ext}"
+            if not os.path.exists(cand) and cand not in self._reserved:
+                self._reserved.add(cand)
+                return cand
+            n += 1
+
+    def _drain_completed(self) -> None:
+        still_running: List[Future] = []
+        first_err = None
+        for fut in self._futures:
+            if fut.done():
+                try:
+                    fut.result()
+                except BaseException as e:
+                    if first_err is None:
+                        first_err = e
+            else:
+                still_running.append(fut)
+        self._futures = still_running
+        if first_err is not None:
+            raise first_err
+
+    @staticmethod
+    def _write_job(
+        ckpt_path: Optional[str],
+        model_payload: Optional[dict],
+        resume_path: Optional[str],
+        resume_payload: Optional[dict],
+    ) -> Tuple[Optional[str], Optional[str]]:
+        saved_ckpt = None
+        saved_resume = None
+        if ckpt_path is not None and model_payload is not None:
+            saved_ckpt = _atomic_torch_save(ckpt_path, model_payload)
+        if resume_path is not None and resume_payload is not None:
+            saved_resume = _atomic_torch_save(resume_path, resume_payload)
+        return saved_ckpt, saved_resume
+
+    def submit(
+        self,
+        ckpt_path: Optional[str],
+        model_payload: Optional[dict],
+        resume_path: Optional[str] = None,
+        resume_payload: Optional[dict] = None,
+    ) -> Future:
+        if self._closed:
+            raise RuntimeError("AsyncCheckpointWriter is already closed")
+        self._drain_completed()
+        if self._pool is None:
+            self._pool = ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="puretd-ckpt",
+            )
+        fut = self._pool.submit(
+            self._write_job, ckpt_path, model_payload, resume_path, resume_payload,
+        )
+        self._futures.append(fut)
+        return fut
+
+    def flush(self) -> None:
+        """Wait for all in-flight checkpoint writes and re-raise any failure."""
+        futs, self._futures = self._futures, []
+        first_err = None
+        for fut in futs:
+            try:
+                fut.result()
+            except BaseException as e:
+                if first_err is None:
+                    first_err = e
+        if first_err is not None:
+            raise first_err
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self.flush()
+        finally:
+            if self._pool is not None:
+                self._pool.shutdown(wait=True)
+                self._pool = None
+
+
+def resolve_master_torch_threads(
+    device: str,
+    *,
+    pipeline_collect: bool = False,
+    workers: int = 1,
+) -> int:
+    """Return the PyTorch intra-op thread count for a master training process.
+
+    - Non-CPU master device (`mlx`, `cuda`, `mps`, ...): 1 thread (master
+      PyTorch is not performing CPU training matmuls).
+    - Pipelined multi-worker collection (`pipeline_collect and workers > 1`):
+      1 thread (collection workers concurrently saturate CPU cores).
+    - Non-pipelined `--device cpu`: `min(4, os.cpu_count() or 1)` threads so
+      master PyTorch training uses multiple cores while collectors are idle.
+    """
+    dev = str(device or "cpu").split(":")[0].lower()
+    if dev != "cpu":
+        return 1
+    if pipeline_collect and int(workers) > 1:
+        return 1
+    return min(4, os.cpu_count() or 1)
+
+
+def configure_master_torch_threads(
+    device: str,
+    *,
+    pipeline_collect: bool = False,
+    workers: int = 1,
+) -> int:
+    """Apply `resolve_master_torch_threads` to PyTorch and return the count."""
+    n_threads = resolve_master_torch_threads(
+        device, pipeline_collect=pipeline_collect, workers=workers,
+    )
+    torch.set_num_threads(n_threads)
+    return n_threads
 
 
 def build_optimizer(
@@ -815,6 +1014,8 @@ class Trainer:
         resume_state_path: Optional[str] = None,
         interrupt_guard=None,
         resume_argv: Optional[Sequence[str]] = None,
+        max_loss_history: Optional[int] = None,
+        collect_batch_games: int = 0,
     ) -> List[float]:
         """Round-based batch TD(0). A round collects
         `episodes_per_round` episodes, then trains `epochs_per_round`
@@ -910,8 +1111,15 @@ class Trainer:
                 "SGD with batch TD may be unstable, Adam recommended.",
                 stacklevel=2,
             )
+        if max_loss_history is not None and max_loss_history < 0:
+            raise ValueError(f"max_loss_history must be >= 0 or None (got {max_loss_history!r})")
         rng = random.Random(seed)
-        losses: List[float] = []
+        keep_losses = (max_loss_history is None or max_loss_history > 0)
+        losses: Optional[Union[List[float], deque]] = (
+            [] if max_loss_history is None
+            else (deque(maxlen=max_loss_history) if max_loss_history > 0 else None)
+        )
+        total_batches = 0
         start_lr = self.optimizer.param_groups[0]["lr"]
         if end_lr is not None:
             print(f"LR annealing: {start_lr:g} -> {end_lr:g} over {num_episodes} episodes")
@@ -940,6 +1148,9 @@ class Trainer:
         threads_env = threaded_collect.enabled(shm_explicit=row_transport.explicit())
         graph_env = mode_from_env()
 
+        if self.train_device == "mlx":
+            set_macos_qos_user_interactive()
+
         # C collector: preconditions, the library (built on demand), then
         # one probe open (a kind mismatch fails here, before the pool
         # starts).
@@ -964,18 +1175,27 @@ class Trainer:
                 print(f"  NOTE: {c_label}: {why}; falling back to the "
                       f"Python collector.", flush=True)
                 c_active = False
+        will_use_inmem_threads = bool(
+            c_active
+            and workers > 1
+            and not vectorized_collect
+            and threads_env
+            and threaded_collect.supports_in_memory_weights()
+        )
         if c_active:
             import export_weights
             from c_api.puretd_py import Engine
-            c_dir = c_collect_tmpdir()
-            try:
-                probe = os.path.join(c_dir, "w_probe.bin")
-                export_weights.export_live(self.agent.network, probe)
-                eng = Engine(probe, c_collect_backend)
-                kind, n_in, desc = eng.kind, eng.input_size, eng.describe
-                c_enc = eng.encoder
-                eng.close()
-                os.remove(probe)
+            if will_use_inmem_threads:
+                from mlx_trainer import get_weights_memory
+                mw_probe = get_weights_memory(self.agent.network)
+                eng = threaded_collect._open_engine_from_memory(
+                    mw_probe, c_collect_backend,
+                )
+                try:
+                    kind, n_in, desc = eng.kind, eng.input_size, eng.describe
+                    c_enc = eng.encoder
+                finally:
+                    eng.close()
                 n_net = getattr(self.agent.network, "input_size", 196)
                 net_enc = getattr(self.agent.network, "encoder_name", "perspective196")
                 if kind != _c_mode_kind(mode) or n_in != n_net or c_enc != net_enc:
@@ -984,17 +1204,42 @@ class Trainer:
                         f"{n_in} inputs, encoder {c_enc}; {type(mode).__name__} "
                         f"with this {n_net}-input {net_enc} net needs kind "
                         f"{_c_mode_kind(mode)}")
-            except BaseException:
-                shutil.rmtree(c_dir, ignore_errors=True)
-                raise
+                weight_desc = "in-memory weights (zero disk I/O)"
+            else:
+                c_dir = c_collect_tmpdir()
+                try:
+                    probe = os.path.join(c_dir, "w_probe.bin")
+                    export_weights.export_live(self.agent.network, probe)
+                    eng = Engine(probe, c_collect_backend)
+                    kind, n_in, desc = eng.kind, eng.input_size, eng.describe
+                    c_enc = eng.encoder
+                    eng.close()
+                    os.remove(probe)
+                    n_net = getattr(self.agent.network, "input_size", 196)
+                    net_enc = getattr(self.agent.network, "encoder_name", "perspective196")
+                    if kind != _c_mode_kind(mode) or n_in != n_net or c_enc != net_enc:
+                        raise RuntimeError(
+                            f"C collector: the export opens as kind {kind} with "
+                            f"{n_in} inputs, encoder {c_enc}; {type(mode).__name__} "
+                            f"with this {n_net}-input {net_enc} net needs kind "
+                            f"{_c_mode_kind(mode)}")
+                except BaseException:
+                    shutil.rmtree(c_dir, ignore_errors=True)
+                    raise
+                weight_desc = f"weights exported once per round to {c_dir}"
+            batch_desc = (
+                f", batch_games={collect_batch_games}"
+                if (collect_batch_games and collect_batch_games > 1 and not oneply)
+                else ""
+            )
             print(f"C collection: ON ("
                   + ("the default, --no-c-collect for the Python collector; "
                      if c_collect_auto else "")
                   + f"bgc_collect on {desc}, "
                   f"{max(workers, 1)} process(es), "
-                  f"{'1-ply' if oneply else '0-ply'} targets, 0-ply play, "
-                  f"max_episode_plies={max_episode_plies}; weights exported "
-                  f"once per round to {c_dir})", flush=True)
+                  f"{'1-ply' if oneply else '0-ply'} targets, 0-ply play"
+                  f"{batch_desc}, "
+                  f"max_episode_plies={max_episode_plies}; {weight_desc})", flush=True)
         if metrics_out is not None:
             metrics_out["c_collect"] = c_active
         if train_params is not None and "c_collect" in train_params:
@@ -1442,12 +1687,73 @@ class Trainer:
                   f"{'stay in-process' if c_active else 'go through the pool pipe'}.",
                   flush=True)
 
+        # MLX Apple Silicon GPU master step (--device mlx): compiled Metal
+        # forward+loss+backward+Adam/SGD over unified memory. Initialized
+        # before pipeline pre-roll so ThreadedCollector exports directly from
+        # MLX memory with zero PyTorch copy and zero APFS disk I/O.
+        mlx_trainer = None
+        if self.train_device == "mlx":
+            if self._mlx_trainer is None:
+                from mlx_trainer import MlxTDTrainer
+                self._mlx_trainer = MlxTDTrainer(
+                    self.agent.network,
+                    lr=start_lr,
+                    optimizer_cls=self._optimizer_cls,
+                    optimizer_kwargs=self._optimizer_kwargs,
+                    grad_clip=self.grad_clip,
+                )
+            mlx_trainer = self._mlx_trainer
+            print(f"  MLX GPU master: ON (mx.compile, "
+                  f"eval_every={mlx_trainer.eval_every})", flush=True)
+
+        if resume_state is not None and resume_state.get("optimizer_state"):
+            if mlx_trainer is not None:
+                mlx_trainer.load_optimizer_state(resume_state["optimizer_state"])
+            else:
+                from tools.metrics_log import apply_torch_optimizer_state
+                apply_torch_optimizer_state(
+                    self.optimizer, self.agent.network, resume_state["optimizer_state"]
+                )
+
+        use_inmem_threaded = bool(
+            thread_collector is not None
+            and threaded_collect.supports_in_memory_weights()
+        )
+        torch_synced = True
+        weight_gen = 0
+        cached_mem_weights = (None, -1)  # (MemoryWeights, weight_gen)
+
+        def _ensure_torch_synced() -> None:
+            nonlocal torch_synced
+            if mlx_trainer is not None and not torch_synced:
+                mlx_trainer.sync_to_torch(self.agent.network)
+                torch_synced = True
+
+        def _get_threaded_weights(r_idx: int):
+            nonlocal cached_mem_weights
+            if use_inmem_threaded:
+                mw, gen = cached_mem_weights
+                if mw is not None and gen == weight_gen:
+                    return mw
+                if mlx_trainer is not None:
+                    mw = mlx_trainer.export_weights_memory()
+                else:
+                    from mlx_trainer import get_weights_memory
+                    mw = get_weights_memory(net)
+                cached_mem_weights = (mw, weight_gen)
+                return mw
+            _ensure_torch_synced()
+            return _c_export(r_idx)
+
         def _submit_threaded(r_size: int, r_idx: int):
             h = thread_collector.submit_round(
-                _c_export(r_idx), r_size, rng,
+                _get_threaded_weights(r_idx), r_size, rng,
                 oneply=oneply,
                 jacoby=bool(getattr(mode, "jacoby", False)),
                 max_plies=max_episode_plies,
+                use_arena=True,
+                slot_idx=r_idx % 2,
+                collect_batch_games=collect_batch_games,
             )
             round_seeds[r_idx] = h.seeds
             return h
@@ -1521,11 +1827,14 @@ class Trainer:
                         next_pending = _submit_threaded(
                             next_round_size, round_idx + 1)
                     ph["submit"] = time.perf_counter() - _t_submit
-                    enc_chunks, tgt_chunks, n_discarded, worker_rows = pending.get()
+                    p_enc, p_tgt, n_discarded, worker_rows = pending.get_assembled()
                     pending = next_pending
                 else:
                     handle = _submit_threaded(round_size, round_idx)
-                    enc_chunks, tgt_chunks, n_discarded, worker_rows = handle.get()
+                    p_enc, p_tgt, n_discarded, worker_rows = handle.get_assembled()
+                if p_enc is not None and len(p_enc) > 0:
+                    enc_chunks.append(p_enc)
+                    tgt_chunks.append(p_tgt)
             elif vec_active:
                 # Same (enc, tgt, n_discarded) result as
                 # _collect_worker.
@@ -1545,6 +1854,7 @@ class Trainer:
                 n_discarded = _take([_c_collect(
                     weights, mode, round_size, round_seeds[round_idx][0],
                     oneply, max_episode_plies,
+                    batch_games=collect_batch_games,
                 )])
             elif pool is None:
                 # Single-process: the master agent collects, so re-sync
@@ -1605,33 +1915,6 @@ class Trainer:
 
             return enc_chunks, tgt_chunks, n_discarded, pending, worker_rows
 
-        # MLX Apple Silicon GPU master step (--device mlx): compiled Metal
-        # forward+loss+backward+Adam/SGD over unified memory while keeping the
-        # PyTorch network on CPU for checkpoints and C-collector exports.
-        mlx_trainer = None
-        if self.train_device == "mlx":
-            if self._mlx_trainer is None:
-                from mlx_trainer import MlxTDTrainer
-                self._mlx_trainer = MlxTDTrainer(
-                    self.agent.network,
-                    lr=start_lr,
-                    optimizer_cls=self._optimizer_cls,
-                    optimizer_kwargs=self._optimizer_kwargs,
-                    grad_clip=self.grad_clip,
-                )
-            mlx_trainer = self._mlx_trainer
-            print(f"  MLX GPU master: ON (mx.compile, "
-                  f"eval_every={mlx_trainer.eval_every})", flush=True)
-
-        if resume_state is not None and resume_state.get("optimizer_state"):
-            if mlx_trainer is not None:
-                mlx_trainer.load_optimizer_state(resume_state["optimizer_state"])
-            else:
-                from tools.metrics_log import apply_torch_optimizer_state
-                apply_torch_optimizer_state(
-                    self.optimizer, self.agent.network, resume_state["optimizer_state"]
-                )
-
         # BG_TRAIN_CUDA_GRAPH (unset or 1 = on, the default; 0 = off):
         # replay full batches of the train step from a CUDA graph
         # (cuda_graph_step.py). Bitwise equal to train_step_dev; implies
@@ -1662,20 +1945,27 @@ class Trainer:
             "round_idx": start_round_idx,
             "interrupt_ckpt": None,
             "resume_state_path": resume_state_path,
+            "total_batches": 0,
         }
 
-        def _write_resume_sidecar(latest_ckpt: Optional[str], next_round_idx: int,
-                                  eps_done: int, total_elapsed_s: float) -> Optional[str]:
+        ckpt_writer = AsyncCheckpointWriter()
+
+        def _build_resume_sidecar_payload(
+            latest_ckpt: Optional[str],
+            next_round_idx: int,
+            eps_done: int,
+            total_elapsed_s: float,
+        ) -> Optional[dict]:
             if not resume_state_path:
                 return None
             from tools.metrics_log import (
-                build_resume_payload, extract_torch_optimizer_state, save_resume_state,
+                build_resume_payload, extract_torch_optimizer_state,
             )
             if mlx_trainer is not None:
                 opt_st = mlx_trainer.export_optimizer_state()
             else:
                 opt_st = extract_torch_optimizer_state(self.optimizer, self.agent.network)
-            payload = build_resume_payload(
+            return build_resume_payload(
                 tool="train_batch",
                 net=self.agent.network,
                 optimizer_state=opt_st,
@@ -1702,7 +1992,29 @@ class Trainer:
                 },
                 train_params=train_params,
             )
-            return save_resume_state(resume_state_path, payload)
+
+        def _submit_checkpoint(
+            ckpt_path: str,
+            next_round_idx: int,
+            eps_done: int,
+            total_elapsed_s: float,
+            *,
+            blocking: bool = False,
+        ) -> Optional[str]:
+            _ensure_torch_synced()
+            model_payload = snapshot_model_payload(
+                self.agent.network, train_params=train_params,
+            )
+            resume_payload = _build_resume_sidecar_payload(
+                ckpt_path, next_round_idx, eps_done, total_elapsed_s,
+            )
+            sidecar_dst = resume_state_path if resume_payload is not None else None
+            ckpt_writer.submit(
+                ckpt_path, model_payload, sidecar_dst, resume_payload,
+            )
+            if blocking:
+                ckpt_writer.flush()
+            return sidecar_dst
 
         try:
             collector_backend = (
@@ -1837,15 +2149,16 @@ class Trainer:
                         )
                     if interrupt_guard is not None and interrupt_guard.requested:
                         int_ckpt = None
+                        saved_sidecar = None
                         elapsed_total = prior_elapsed_s + (time.perf_counter() - t0_rounds)
                         if save_path:
                             root, ext = os.path.splitext(save_path)
-                            int_ckpt = _unique_ckpt_path(
+                            int_ckpt = ckpt_writer.reserve_unique_path(
                                 f"{root}_interrupt_ep{episodes_played}{ext or '.pt'}"
                             )
-                            self.agent.network.save(int_ckpt, train_params=train_params)
-                            saved_sidecar = _write_resume_sidecar(
+                            saved_sidecar = _submit_checkpoint(
                                 int_ckpt, round_idx + 1, episodes_played, elapsed_total,
+                                blocking=True,
                             )
                             print(
                                 f"  -> interrupt checkpoint saved: {int_ckpt}"
@@ -1865,7 +2178,8 @@ class Trainer:
                             "episodes_done": episodes_played,
                             "round_idx": round_idx + 1,
                             "interrupt_ckpt": int_ckpt,
-                            "resume_state_path": resume_state_path,
+                            "resume_state_path": saved_sidecar or resume_state_path,
+                            "total_batches": total_batches,
                         }
                         break
                     continue
@@ -1885,6 +2199,11 @@ class Trainer:
                 _t = time.perf_counter()
                 if shm_direct and not _dump_dir:
                     pool_enc = pool_tgt = None
+                elif len(enc_chunks) == 1:
+                    # Zero-copy fast path: ThreadedCollector's ArenaPool
+                    # (and single-process C collect) already yields a single
+                    # contiguous buffer view.
+                    pool_enc, pool_tgt = enc_chunks[0], tgt_chunks[0]
                 else:
                     pool_enc = np.concatenate(enc_chunks, axis=0)
                     pool_tgt = np.concatenate(tgt_chunks, axis=0)
@@ -1924,10 +2243,18 @@ class Trainer:
                         torch.cuda.synchronize(_dev)
                 ph["h2d"] = time.perf_counter() - _t_train_start
                 ph["perm"] = ph["steps"] = 0.0
-                n_losses_before = len(losses)
+                if mlx_trainer is not None and epochs_per_round > 1:
+                    mlx_pool_enc, mlx_pool_tgt = mlx_trainer.to_device_pool(
+                        pool_enc, pool_tgt,
+                    )
+                else:
+                    mlx_pool_enc, mlx_pool_tgt = pool_enc, pool_tgt
+                round_loss_sum = 0.0
+                round_n_batches = 0
+                perm_dtype = np.int32 if mlx_trainer is not None else np.int64
                 for _epoch in range(epochs_per_round):
                     _t = time.perf_counter()
-                    perm = np.arange(n)
+                    perm = np.arange(n, dtype=perm_dtype)
                     rng_np = np.random.default_rng(rng.randint(0, 2**31 - 1))
                     rng_np.shuffle(perm)
                     if pool_on_dev:
@@ -1936,10 +2263,21 @@ class Trainer:
                     ph["perm"] += _t_steps - _t
                     ph.setdefault("t_steps0", _t_steps)
                     if mlx_trainer is not None:
-                        round_losses = mlx_trainer.train_epoch(
-                            pool_enc, pool_tgt, perm, batch_size,
-                        )
-                        losses.extend(round_losses)
+                        if keep_losses:
+                            round_losses = mlx_trainer.train_epoch(
+                                mlx_pool_enc, mlx_pool_tgt, perm, batch_size,
+                                return_batch_losses=True,
+                            )
+                            losses.extend(round_losses)
+                            round_loss_sum += sum(round_losses)
+                            round_n_batches += len(round_losses)
+                        else:
+                            ep_avg, ep_nb = mlx_trainer.train_epoch(
+                                mlx_pool_enc, mlx_pool_tgt, perm, batch_size,
+                                return_batch_losses=False,
+                            )
+                            round_loss_sum += ep_avg * ep_nb
+                            round_n_batches += ep_nb
                         ph["steps"] += time.perf_counter() - _t_steps
                         continue
                     if pool_on_dev:
@@ -1952,7 +2290,13 @@ class Trainer:
                                 continue
                             round_losses.append(self.train_step_dev(
                                 pool_enc_t[idx_t], pool_tgt_t[idx_t]))
-                        losses.extend(torch.stack(round_losses).tolist())
+                        if keep_losses:
+                            ep_losses = torch.stack(round_losses).tolist()
+                            losses.extend(ep_losses)
+                            round_loss_sum += sum(ep_losses)
+                        elif round_losses:
+                            round_loss_sum += float(torch.stack(round_losses).sum().item())
+                        round_n_batches += len(round_losses)
                         ph["steps"] += time.perf_counter() - _t_steps
                         continue
                     round_losses = []
@@ -1962,21 +2306,41 @@ class Trainer:
                         batch_t = pool_tgt[idx]
                         round_losses.append(
                             self.train_step_nosync(batch_e, batch_t))
-                    losses.extend(torch.stack(round_losses).tolist())
+                    if keep_losses:
+                        ep_losses = torch.stack(round_losses).tolist()
+                        losses.extend(ep_losses)
+                        round_loss_sum += sum(ep_losses)
+                    elif round_losses:
+                        round_loss_sum += float(torch.stack(round_losses).sum().item())
+                    round_n_batches += len(round_losses)
                     ph["steps"] += time.perf_counter() - _t_steps
+                mlx_pool_enc = mlx_pool_tgt = None
+                pool_enc = pool_tgt = None
+                total_batches += round_n_batches
+                self._last_train_status["total_batches"] = total_batches
+                if metrics_out is not None:
+                    metrics_out["total_batches"] = total_batches
+                    if thread_collector is not None and thread_collector.arena_pool is not None:
+                        metrics_out["arena_overflows"] = thread_collector.arena_pool.overflows
+                        metrics_out["arena_allocations"] = thread_collector.arena_pool.allocations
+                round_avg_loss = (
+                    round_loss_sum / round_n_batches if round_n_batches else None
+                )
+                weight_gen += 1
                 if mlx_trainer is not None:
-                    mlx_trainer.sync_to_torch(self.agent.network)
+                    if use_inmem_threaded:
+                        # Skip per-round PyTorch copy; export directly from MLX
+                        # memory for the collector and sync strictly on save/exit.
+                        torch_synced = False
+                    else:
+                        mlx_trainer.sync_to_torch(self.agent.network)
+                        torch_synced = True
 
                 _train_dt = time.perf_counter() - _t_train_start
                 if metrics_out is not None:
                     metrics_out.setdefault("train_times", []).append(_train_dt)
 
                 if metrics_logger is not None:
-                    round_batch_losses = losses[n_losses_before:]
-                    round_avg_loss = (
-                        sum(round_batch_losses) / len(round_batch_losses)
-                        if round_batch_losses else None
-                    )
                     elapsed_s = prior_elapsed_s + (time.perf_counter() - t0_rounds)
                     eta_s = (
                         elapsed_s / max(episodes_played, 1)
@@ -2003,8 +2367,14 @@ class Trainer:
                     )
 
                 if log_every and (round_idx + 1) % log_every == 0:
-                    recent = losses[-10:] if losses else [0.0]
-                    avg = sum(recent) / len(recent)
+                    if keep_losses:
+                        if isinstance(losses, list):
+                            recent = losses[-10:] if losses else [0.0]
+                        else:
+                            recent = list(losses)[-10:] if losses else [0.0]
+                        avg = sum(recent) / len(recent)
+                    else:
+                        avg = round_avg_loss if round_avg_loss is not None else 0.0
                     discard_note = (
                         f" | discarded {n_discarded} overlong episodes"
                         f" (>{max_episode_plies} plies)"
@@ -2037,13 +2407,12 @@ class Trainer:
                 saved_this_round = False
                 if next_save is not None and episodes_played >= next_save:
                     root, ext = os.path.splitext(save_path)
-                    ckpt_path = _unique_ckpt_path(
+                    ckpt_path = ckpt_writer.reserve_unique_path(
                         f"{root}_ep{episodes_played}{ext or '.pt'}")
-                    self.agent.network.save(
-                        ckpt_path, train_params=train_params)
                     elapsed_total = prior_elapsed_s + (time.perf_counter() - t0_rounds)
-                    saved_sidecar = _write_resume_sidecar(
+                    saved_sidecar = _submit_checkpoint(
                         ckpt_path, round_idx + 1, episodes_played, elapsed_total,
+                        blocking=False,
                     )
                     print(f"  -> checkpoint saved: {ckpt_path}", flush=True)
                     if metrics_logger is not None:
@@ -2066,12 +2435,12 @@ class Trainer:
                     and episodes_played < num_episodes
                 ):
                     root, ext = os.path.splitext(save_path)
-                    ckpt_path = _unique_ckpt_path(
+                    ckpt_path = ckpt_writer.reserve_unique_path(
                         f"{root}_autosave_ep{episodes_played}{ext or '.pt'}")
-                    self.agent.network.save(ckpt_path, train_params=train_params)
                     elapsed_total = prior_elapsed_s + (time.perf_counter() - t0_rounds)
-                    saved_sidecar = _write_resume_sidecar(
+                    saved_sidecar = _submit_checkpoint(
                         ckpt_path, round_idx + 1, episodes_played, elapsed_total,
+                        blocking=False,
                     )
                     print(
                         f"  -> timed autosave: {ckpt_path}"
@@ -2101,12 +2470,12 @@ class Trainer:
                     elapsed_total = prior_elapsed_s + (time.perf_counter() - t0_rounds)
                     if save_path:
                         root, ext = os.path.splitext(save_path)
-                        int_ckpt = _unique_ckpt_path(
+                        int_ckpt = ckpt_writer.reserve_unique_path(
                             f"{root}_interrupt_ep{episodes_played}{ext or '.pt'}"
                         )
-                        self.agent.network.save(int_ckpt, train_params=train_params)
-                        saved_sidecar = _write_resume_sidecar(
+                        saved_sidecar = _submit_checkpoint(
                             int_ckpt, round_idx + 1, episodes_played, elapsed_total,
+                            blocking=True,
                         )
                         print(
                             f"  -> interrupt checkpoint saved: {int_ckpt}"
@@ -2127,38 +2496,48 @@ class Trainer:
                         "round_idx": round_idx + 1,
                         "interrupt_ckpt": int_ckpt,
                         "resume_state_path": saved_sidecar or resume_state_path,
+                        "total_batches": total_batches,
                     }
                     break
 
         finally:
-            if thread_collector is not None:
-                thread_collector.close()
-            if pool is not None:
-                if sys.exc_info()[0] is None:
-                    pool.close()
-                    pool.join()
-                else:
-                    # A failed run may hold a dead or stuck worker: a plain
-                    # terminate()/join() can block forever (pool_guard).
-                    shutdown_pool(pool)
-            if eval_server is not None:
-                # After the pool, so no worker waits on a dead server.
-                eval_server.stop()
-            if c_dir is not None:
-                # After the pool: no worker reads a weights file any more.
-                shutil.rmtree(c_dir, ignore_errors=True)
-            if shm is not None:
-                # After the pool: no worker writes a slab any more.
-                shm.close()
-            if _prev_handlers:
-                import signal as _signal
-                for _sig, _h in _prev_handlers.items():
-                    try:
-                        _signal.signal(_sig, _h)
-                    except (ValueError, OSError):
-                        pass
+            try:
+                _ensure_torch_synced()
+            except Exception:
+                pass
+            try:
+                ckpt_writer.close()
+            finally:
+                if thread_collector is not None:
+                    thread_collector.close()
+                if pool is not None:
+                    if sys.exc_info()[0] is None:
+                        pool.close()
+                        pool.join()
+                    else:
+                        # A failed run may hold a dead or stuck worker: a plain
+                        # terminate()/join() can block forever (pool_guard).
+                        shutdown_pool(pool)
+                if eval_server is not None:
+                    # After the pool, so no worker waits on a dead server.
+                    eval_server.stop()
+                if c_dir is not None:
+                    # After the pool: no worker reads a weights file any more.
+                    shutil.rmtree(c_dir, ignore_errors=True)
+                if shm is not None:
+                    # After the pool: no worker writes a slab any more.
+                    shm.close()
+                if _prev_handlers:
+                    import signal as _signal
+                    for _sig, _h in _prev_handlers.items():
+                        try:
+                            _signal.signal(_sig, _h)
+                        except (ValueError, OSError):
+                            pass
 
-        return losses
+        if losses is None:
+            return []
+        return losses if isinstance(losses, list) else list(losses)
 
     # ── Online TD(0) training ────────────────────────────────────────
 
@@ -2215,7 +2594,9 @@ class Trainer:
                 avg = sum(recent) / len(recent)
                 print(f"Episode {episode:6d} | recent step loss {avg:.4f}")
 
-        return losses
+        if losses is None:
+            return []
+        return losses if isinstance(losses, list) else list(losses)
 
     def _train_online_cubeful_money(
         self,
@@ -2321,4 +2702,6 @@ class Trainer:
                 avg = sum(recent) / len(recent)
                 print(f"Episode {episode:6d} | recent step loss {avg:.4f}")
 
-        return losses
+        if losses is None:
+            return []
+        return losses if isinstance(losses, list) else list(losses)

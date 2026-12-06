@@ -20,26 +20,18 @@ Examples:
         --save dmp_5000.pt --eval-vs-random 200
 """
 
-# Pin BLAS / PyTorch to a single thread BEFORE importing torch:
-# single-sample forwards are slower with BLAS threads.
-import os
-if "OMP_NUM_THREADS" not in os.environ:
-    os.environ["OMP_NUM_THREADS"] = "1"
-if "VECLIB_MAXIMUM_THREADS" not in os.environ:
-    os.environ["VECLIB_MAXIMUM_THREADS"] = "1"
-
 import argparse
+import os
 import time
 
 import torch
-torch.set_num_threads(1)
 
 from td_agent import TDAgent
 from train_cli import (
     add_common_args, apply_cubeful_money_upgrades, build_mode, build_network,
     eval_vs_random, resolve_save_path,
 )
-from trainer import Trainer
+from trainer import Trainer, configure_master_torch_threads
 
 
 def main():
@@ -60,6 +52,7 @@ def main():
     args = parser.parse_args()
 
     apply_cubeful_money_upgrades(args)
+    configure_master_torch_threads(args.device)
 
     if args.torch_seed is not None:
         torch.manual_seed(args.torch_seed)

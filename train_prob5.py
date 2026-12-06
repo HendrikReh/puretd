@@ -28,17 +28,11 @@ Usage mirrors ``train_batch.py``::
         --num-episodes 200000 --lr 1e-3 --save working_models/prob5
 """
 
-# Pin BLAS / PyTorch threads before importing torch.
-import os
-if "OMP_NUM_THREADS" not in os.environ:
-    os.environ["OMP_NUM_THREADS"] = "1"
-if "VECLIB_MAXIMUM_THREADS" not in os.environ:
-    os.environ["VECLIB_MAXIMUM_THREADS"] = "1"
-
 import argparse
 import atexit
 import math
 import multiprocessing as mp
+import os
 import random
 import shutil
 import sys
@@ -49,8 +43,6 @@ from typing import Callable, List, Optional, Tuple
 import numpy as np
 import torch
 import torch.nn.functional as F
-
-torch.set_num_threads(1)
 
 from backgammon_engine import (
     BoardState,
@@ -71,10 +63,13 @@ from cuda_graph_step import (ENV as GRAPH_ENV, GraphedTrainStep, StepSpec,
                              env_explicit as graph_env_explicit,
                              env_label as graph_env_label,
                              mode_from_env, resolve_mode as resolve_graph_mode)
-from trainer import (DEFAULT_MAX_EPISODE_PLIES, CCollectUnavailable,
-                     _CWeights, build_optimizer, c_collect_library,
-                     c_collect_tmpdir, set_macos_qos_user_initiated)
-set_macos_qos_user_initiated()
+from trainer import (DEFAULT_MAX_EPISODE_PLIES, AsyncCheckpointWriter,
+                     CCollectUnavailable, _CWeights, build_optimizer,
+                     c_collect_library, c_collect_tmpdir,
+                     configure_master_torch_threads,
+                     set_macos_qos_user_initiated,
+                     set_macos_qos_user_interactive, snapshot_model_payload)
+set_macos_qos_user_interactive()
 from train_cli import parse_hidden_sizes, resolve_save_path
 from pool_guard import (PoolWatch, WorkerDied, announce_restart,
                         max_pool_restarts, shutdown_pool, GuardedPool)
@@ -593,7 +588,7 @@ def c_collect_fallbacks(net: ProbNetwork) -> List[str]:
 
 
 def _c_collect(weights: _CWeights, num_episodes: int, seed: int, oneply: bool,
-               max_plies: int):
+               max_plies: int, batch_games: int = 0):
     """The _collect_worker episode loop in C: `num_episodes` episodes on
     one random.Random(seed) stream through bgc_collect, `max_plies` as in
     _collect_one_episode. Same (encodings (n, 196), targets (n, 5),
@@ -613,8 +608,9 @@ def _c_collect(weights: _CWeights, num_episodes: int, seed: int, oneply: bool,
             return row_transport.collect_into_slab(
                 eng, weights.slab, seed, num_episodes, oneply=oneply,
                 max_plies=max_plies)
-        return eng.collect(None, seed, num_episodes, oneply=oneply,
-                           max_plies=max_plies)
+        return threaded_collect.collect_with_engine(
+            eng, seed, num_episodes, oneply=oneply, jacoby=False,
+            max_plies=max_plies, batch_games=batch_games)
     finally:
         eng.close()
 
@@ -625,7 +621,7 @@ def _collect_worker(args):
     episodes in C instead (--c-collect). With a slab in it the result is
     a row_transport.SlabRows (BG_COLLECT_SHM)."""
     os.environ["OMP_NUM_THREADS"] = "1"
-    os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "1")
+    os.environ["VECLIB_MAXIMUM_THREADS"] = "1"
     torch.set_num_threads(1)
     set_macos_qos_user_initiated()
 
@@ -904,7 +900,7 @@ def _vectorized_collect_worker(args):
     """Worker subprocess: drive `batch_games` episodes in lockstep, one
     fused forward per step."""
     os.environ["OMP_NUM_THREADS"] = "1"
-    os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "1")
+    os.environ["VECLIB_MAXIMUM_THREADS"] = "1"
     torch.set_num_threads(1)
     set_macos_qos_user_initiated()
 
@@ -1114,6 +1110,8 @@ def train(
     resume_state_path: Optional[str] = None,
     interrupt_guard=None,
     resume_argv: Optional[List[str]] = None,
+    collect_batch_losses: Optional[bool] = None,
+    collect_batch_games: int = 0,
 ) -> None:
     """Round-based batch TD(0) on the 5-output prob network.
 
@@ -1167,7 +1165,14 @@ def train(
     ("round_phases").
     """
     clip_val = float(grad_clip) if (grad_clip is not None and float(grad_clip) > 0.0) else None
+    keep_batch_losses = (
+        (metrics_out is not None)
+        if collect_batch_losses is None
+        else bool(collect_batch_losses)
+    )
     mlx_active = (str(device) == "mlx")
+    if mlx_active:
+        set_macos_qos_user_interactive()
     optimizer = None if mlx_active else build_optimizer(
         torch.optim.Adam, net.parameters(), lr=lr, device=device,
     )
@@ -1227,35 +1232,66 @@ def train(
             print(f"  NOTE: {c_label}: {why}; falling back to the Python "
                   f"collector.", flush=True)
             c_active = False
+    will_use_inmem_threads = bool(
+        c_active
+        and workers > 1
+        and not vectorized_collect
+        and not gpu_eval_server
+        and threads_env
+        and threaded_collect.supports_in_memory_weights()
+    )
     if c_active:
         import export_weights
         from c_api.puretd_py import Engine, KIND_PROB5
-        c_dir = c_collect_tmpdir()
-        try:
-            probe = os.path.join(c_dir, "w_probe.bin")
-            export_weights.export_live(net, probe)
-            eng = Engine(probe, c_collect_backend)
-            kind, n_in, desc = eng.kind, eng.input_size, eng.describe
-            c_enc = eng.encoder
-            eng.close()
-            os.remove(probe)
+        if will_use_inmem_threads:
+            from mlx_trainer import get_weights_memory
+            mw_probe = get_weights_memory(net)
+            eng = threaded_collect._open_engine_from_memory(
+                mw_probe, c_collect_backend,
+            )
+            try:
+                kind, n_in, desc = eng.kind, eng.input_size, eng.describe
+                c_enc = eng.encoder
+            finally:
+                eng.close()
             if kind != KIND_PROB5 or n_in != net.input_size or c_enc != net.encoder_name:
                 raise RuntimeError(
                     f"C collector: the export opens as kind {kind} with "
                     f"{n_in} inputs, encoder {c_enc}; this {net.input_size}-input "
                     f"{net.encoder_name} prob5 net needs kind {KIND_PROB5}")
-        except BaseException:
-            shutil.rmtree(c_dir, ignore_errors=True)
-            raise
+            weight_desc = "in-memory weights (zero disk I/O)"
+        else:
+            c_dir = c_collect_tmpdir()
+            try:
+                probe = os.path.join(c_dir, "w_probe.bin")
+                export_weights.export_live(net, probe)
+                eng = Engine(probe, c_collect_backend)
+                kind, n_in, desc = eng.kind, eng.input_size, eng.describe
+                c_enc = eng.encoder
+                eng.close()
+                os.remove(probe)
+                if kind != KIND_PROB5 or n_in != net.input_size or c_enc != net.encoder_name:
+                    raise RuntimeError(
+                        f"C collector: the export opens as kind {kind} with "
+                        f"{n_in} inputs, encoder {c_enc}; this {net.input_size}-input "
+                        f"{net.encoder_name} prob5 net needs kind {KIND_PROB5}")
+            except BaseException:
+                shutil.rmtree(c_dir, ignore_errors=True)
+                raise
+            weight_desc = f"weights exported once per round to {c_dir}"
+        batch_desc = (
+            f", batch_games={collect_batch_games}"
+            if (collect_batch_games and collect_batch_games > 1 and not oneply)
+            else ""
+        )
         print(f"C collection: ON ("
               + ("the default, --no-c-collect for the Python collector; "
                  if c_collect_auto else "")
               + f"bgc_collect on {desc}, "
               f"{max(workers, 1)} process(es), "
-              f"{'1-ply' if oneply else '0-ply'} targets, 0-ply play, "
-              f"max_episode_plies={max_episode_plies}; weights exported "
-              f"once per round to "
-              f"{c_dir})", flush=True)
+              f"{'1-ply' if oneply else '0-ply'} targets, 0-ply play"
+              f"{batch_desc}, "
+              f"max_episode_plies={max_episode_plies}; {weight_desc})", flush=True)
 
     if vectorized_collect < 0:
         raise SystemExit(
@@ -1713,28 +1749,6 @@ def train(
     phases_on = os.environ.get("BG_ROUND_PHASES") == "1"
     ph = {}
 
-    def _submit_threaded(size: int, r_idx: int):
-        h = thread_collector.submit_round(
-            _c_export(r_idx), size, rng,
-            oneply=oneply,
-            jacoby=False,
-            max_plies=max_episode_plies,
-        )
-        round_seeds[r_idx] = h.seeds
-        return h
-
-    pending = None
-    if use_pipeline and start_round_idx < num_rounds:
-        first_size = min(episodes_per_round, max(num_episodes - episodes_played, 0))
-        if first_size > 0:
-            if thread_collector is not None:
-                pending = _submit_threaded(first_size, start_round_idx)
-            else:
-                pending = pool.map_async(
-                    _collect_worker,
-                    _build_worker_args(first_size, start_round_idx),
-                )
-
     mlx_trainer = None
     if mlx_active:
         from mlx_trainer import MlxProb5Trainer
@@ -1750,6 +1764,61 @@ def train(
             mlx_trainer.load_optimizer_state(resume_state["optimizer_state"])
         else:
             apply_torch_optimizer_state(optimizer, net, resume_state["optimizer_state"])
+
+    use_inmem_threaded = bool(
+        thread_collector is not None
+        and threaded_collect.supports_in_memory_weights()
+    )
+    torch_synced = True
+    weight_gen = 0
+    cached_mem_weights = (None, -1)
+
+    def _ensure_torch_synced() -> None:
+        nonlocal torch_synced
+        if mlx_trainer is not None and not torch_synced:
+            mlx_trainer.sync_to_torch(net)
+            torch_synced = True
+
+    def _get_threaded_weights(r_idx: int):
+        nonlocal cached_mem_weights
+        if use_inmem_threaded:
+            mw, gen = cached_mem_weights
+            if mw is not None and gen == weight_gen:
+                return mw
+            if mlx_trainer is not None:
+                mw = mlx_trainer.export_weights_memory()
+            else:
+                from mlx_trainer import get_weights_memory
+                mw = get_weights_memory(net)
+            cached_mem_weights = (mw, weight_gen)
+            return mw
+        _ensure_torch_synced()
+        return _c_export(r_idx)
+
+    def _submit_threaded(size: int, r_idx: int):
+        h = thread_collector.submit_round(
+            _get_threaded_weights(r_idx), size, rng,
+            oneply=oneply,
+            jacoby=False,
+            max_plies=max_episode_plies,
+            use_arena=True,
+            slot_idx=r_idx % 2,
+            collect_batch_games=collect_batch_games,
+        )
+        round_seeds[r_idx] = h.seeds
+        return h
+
+    pending = None
+    if use_pipeline and start_round_idx < num_rounds:
+        first_size = min(episodes_per_round, max(num_episodes - episodes_played, 0))
+        if first_size > 0:
+            if thread_collector is not None:
+                pending = _submit_threaded(first_size, start_round_idx)
+            else:
+                pending = pool.map_async(
+                    _collect_worker,
+                    _build_worker_args(first_size, start_round_idx),
+                )
 
     collector_backend = (
         c_collect_backend if c_active
@@ -1825,18 +1894,21 @@ def train(
                     if next_size > 0:
                         next_pending = _submit_threaded(next_size, round_idx + 1)
                 ph["submit"] = time.perf_counter() - _t_submit
-                enc_chunks, tgt_chunks, n_disc, worker_rows = pending.get()
+                p_enc, p_tgt, n_disc, worker_rows = pending.get_assembled()
                 pending = next_pending
             else:
                 handle = _submit_threaded(round_size, round_idx)
-                enc_chunks, tgt_chunks, n_disc, worker_rows = handle.get()
+                p_enc, p_tgt, n_disc, worker_rows = handle.get_assembled()
+            enc_chunks = [p_enc] if (p_enc is not None and len(p_enc) > 0) else []
+            tgt_chunks = [p_tgt] if (p_tgt is not None and len(p_tgt) > 0) else []
             return enc_chunks, tgt_chunks, pending, worker_rows, n_disc
         if pool is None and c_active:
             # Single-process C: the round on a seed drawn from the run RNG.
             weights = _CWeights(_c_export(round_idx), c_collect_backend)
             round_seeds[round_idx] = [rng.randint(0, 2**31 - 1)]
             results = [_c_collect(weights, round_size, round_seeds[round_idx][0],
-                                  oneply, max_episode_plies)]
+                                  oneply, max_episode_plies,
+                                  batch_games=collect_batch_games)]
         elif pool is None:
             encode_fn, get_legal_plays_fn = _resolve_engine_fns()
             oneply_dev = collect_device if oneply else "cpu"
@@ -1904,15 +1976,21 @@ def train(
         return (enc_chunks, tgt_chunks, pending, [len(r[0]) for r in results],
                 sum(int(r[2]) for r in results))
 
-    def _write_resume_sidecar(latest_ckpt: Optional[str], next_round_idx: int,
-                              eps_done: int, total_elapsed_s: float) -> Optional[str]:
+    ckpt_writer = AsyncCheckpointWriter()
+
+    def _build_resume_sidecar_payload(
+        latest_ckpt: Optional[str],
+        next_round_idx: int,
+        eps_done: int,
+        total_elapsed_s: float,
+    ) -> Optional[dict]:
         if not resume_state_path:
             return None
         if mlx_trainer is not None:
             opt_st = mlx_trainer.export_optimizer_state()
         else:
             opt_st = extract_torch_optimizer_state(optimizer, net)
-        payload = build_resume_payload(
+        return build_resume_payload(
             tool="train_prob5",
             net=net,
             optimizer_state=opt_st,
@@ -1941,7 +2019,27 @@ def train(
             },
             train_params=train_params,
         )
-        return save_resume_state(resume_state_path, payload)
+
+    def _submit_checkpoint(
+        ckpt_path: str,
+        next_round_idx: int,
+        eps_done: int,
+        total_elapsed_s: float,
+        *,
+        blocking: bool = False,
+    ) -> Optional[str]:
+        _ensure_torch_synced()
+        model_payload = snapshot_model_payload(net, train_params=train_params)
+        resume_payload = _build_resume_sidecar_payload(
+            ckpt_path, next_round_idx, eps_done, total_elapsed_s,
+        )
+        sidecar_dst = resume_state_path if resume_payload is not None else None
+        ckpt_writer.submit(
+            ckpt_path, model_payload, sidecar_dst, resume_payload,
+        )
+        if blocking:
+            ckpt_writer.flush()
+        return sidecar_dst
 
     interrupted = False
     interrupt_ckpt: Optional[str] = None
@@ -2067,12 +2165,12 @@ def train(
                     elapsed_total = prior_elapsed_s + (time.time() - t0_all)
                     if save_path:
                         _root, _ext = os.path.splitext(save_path)
-                        interrupt_ckpt = _unique_ckpt_path(
+                        interrupt_ckpt = ckpt_writer.reserve_unique_path(
                             f"{_root}_interrupt_ep{episodes_played}{_ext or '.pt'}"
                         )
-                        net.save(interrupt_ckpt, train_params=train_params)
-                        saved_interrupt_sidecar = _write_resume_sidecar(
+                        saved_interrupt_sidecar = _submit_checkpoint(
                             interrupt_ckpt, round_idx + 1, episodes_played, elapsed_total,
+                            blocking=True,
                         )
                         print(
                             f"    -> interrupt checkpoint saved: {interrupt_ckpt}"
@@ -2102,9 +2200,17 @@ def train(
             _t = time.perf_counter()
             pool_enc = pool_tgt = None
             if not shm_direct or _dump_dir:
-                pool_enc = np.concatenate(enc_chunks, axis=0)
+                pool_enc = (
+                    enc_chunks[0]
+                    if len(enc_chunks) == 1
+                    else np.concatenate(enc_chunks, axis=0)
+                )
             if not shm_direct or _dump_dir or log_round or mlog_active:
-                pool_tgt = np.concatenate(tgt_chunks, axis=0)
+                pool_tgt = (
+                    tgt_chunks[0]
+                    if len(tgt_chunks) == 1
+                    else np.concatenate(tgt_chunks, axis=0)
+                )
             ph["assemble"] = time.perf_counter() - _t
             _t = time.perf_counter()
             if _dump_dir:
@@ -2131,20 +2237,33 @@ def train(
                 ph["bind"] = _t - t_t0
                 ph["h2d"] = 0.0
                 _t_perm = time.perf_counter()
-                perm_np = torch.randperm(n).numpy()
+                perm_np = torch.randperm(n, dtype=torch.int32).numpy()
                 _t_steps = time.perf_counter()
                 ph["perm"] = _t_steps - _t_perm
-                batch_losses, per_out_avg = mlx_trainer.train_round(
-                    pool_enc, pool_tgt, perm_np, batch_size,
-                )
-                n_batches = len(batch_losses)
-                total_loss = sum(batch_losses)
+                if keep_batch_losses:
+                    batch_losses, per_out_avg = mlx_trainer.train_round(
+                        pool_enc, pool_tgt, perm_np, batch_size,
+                        return_batch_losses=True,
+                    )
+                    n_batches = len(batch_losses)
+                    total_loss = sum(batch_losses)
+                    avg_loss = total_loss / max(n_batches, 1)
+                else:
+                    avg_loss, per_out_avg = mlx_trainer.train_round(
+                        pool_enc, pool_tgt, perm_np, batch_size,
+                        return_batch_losses=False,
+                    )
+                    batch_losses = None
                 _t = time.perf_counter()
                 ph["steps"] = _t - _t_steps
-                mlx_trainer.sync_to_torch(net)
+                weight_gen += 1
+                if use_inmem_threaded:
+                    torch_synced = False
+                else:
+                    mlx_trainer.sync_to_torch(net)
+                    torch_synced = True
                 t_train = time.perf_counter() - t_t0
                 ph["unbind"] = time.perf_counter() - _t
-                avg_loss = total_loss / max(n_batches, 1)
             else:
                 if loss_fn is None:
                     loss_fn, graph_step = _make_train_step()
@@ -2186,27 +2305,40 @@ def train(
                 n_batches = len(round_losses)
                 # One host sync per round, not per batch: the same
                 # float32 values, summed in the same order.
-                batch_losses = torch.stack(round_losses).tolist()
-                total_loss = 0.0
-                for v in batch_losses:
-                    total_loss += v
+                if keep_batch_losses:
+                    batch_losses = torch.stack(round_losses).tolist()
+                    total_loss = 0.0
+                    for v in batch_losses:
+                        total_loss += v
+                    avg_loss = total_loss / max(n_batches, 1)
+                else:
+                    batch_losses = None
+                    avg_loss = (
+                        float(torch.stack(round_losses).mean().item())
+                        if round_losses else 0.0
+                    )
                 _t = time.perf_counter()
                 ph["steps"] = _t - _t_steps
 
                 if graph_step is not None:
                     graph_step.unbind()
                 net.to("cpu")
+                weight_gen += 1
                 t_train = time.perf_counter() - t_t0
                 ph["unbind"] = time.perf_counter() - _t
 
-                avg_loss = total_loss / max(n_batches, 1)
                 per_out_avg = (per_output_sum / max(n_batches, 1)).cpu().numpy()
             if metrics_out is not None:
-                metrics_out.setdefault("batch_losses", []).extend(batch_losses)
+                if keep_batch_losses and batch_losses is not None:
+                    metrics_out.setdefault("batch_losses", []).extend(batch_losses)
                 metrics_out.setdefault("per_output", []).append(per_out_avg)
                 metrics_out.setdefault("train_times", []).append(t_train)
+                if thread_collector is not None and thread_collector.arena_pool is not None:
+                    metrics_out["arena_overflows"] = thread_collector.arena_pool.overflows
+                    metrics_out["arena_allocations"] = thread_collector.arena_pool.allocations
 
             # ── Log ───────────────────────────────────────────────
+            mean_tgt = None
             if log_every and (round_idx + 1) % log_every == 0:
                 mean_tgt = pool_tgt.mean(axis=0)
                 mean_eq = (
@@ -2260,7 +2392,7 @@ def train(
                 kept_eps = max(round_size - n_discarded, 1)
                 extra_p5 = {}
                 if pool_tgt is not None and len(pool_tgt) > 0:
-                    _mt = pool_tgt.mean(axis=0)
+                    _mt = mean_tgt if mean_tgt is not None else pool_tgt.mean(axis=0)
                     extra_p5["mean_pw"] = float(_mt[0])
                     extra_p5["mean_eq"] = float(
                         2.0 * _mt[0] + _mt[1] + _mt[2] - _mt[3] - _mt[4] - 1.0
@@ -2286,17 +2418,20 @@ def train(
                     **extra_p5,
                 )
 
+            # Release arena views before the next round reuses this slot.
+            pool_enc = pool_tgt = None
+
             saved_this_round = False
             if save_path and save_every > 0 and episodes_played % save_every < round_size:
                 # Never overwrite (see _unique_ckpt_path). `--save m.pt`
                 # gives m_ep10000.pt.
                 _root, _ext = os.path.splitext(save_path)
-                ck_path = _unique_ckpt_path(
+                ck_path = ckpt_writer.reserve_unique_path(
                     f"{_root}_ep{episodes_played}{_ext or '.pt'}")
-                net.save(ck_path, train_params=train_params)
                 elapsed_total = prior_elapsed_s + (time.time() - t0_all)
-                saved_sidecar = _write_resume_sidecar(
+                saved_sidecar = _submit_checkpoint(
                     ck_path, round_idx + 1, episodes_played, elapsed_total,
+                    blocking=False,
                 )
                 print(f"    -> checkpoint saved to {ck_path}", flush=True)
                 if metrics_logger is not None:
@@ -2317,12 +2452,12 @@ def train(
                 and episodes_played < num_episodes
             ):
                 _root, _ext = os.path.splitext(save_path)
-                ck_path = _unique_ckpt_path(
+                ck_path = ckpt_writer.reserve_unique_path(
                     f"{_root}_autosave_ep{episodes_played}{_ext or '.pt'}")
-                net.save(ck_path, train_params=train_params)
                 elapsed_total = prior_elapsed_s + (time.time() - t0_all)
-                saved_sidecar = _write_resume_sidecar(
+                saved_sidecar = _submit_checkpoint(
                     ck_path, round_idx + 1, episodes_played, elapsed_total,
+                    blocking=False,
                 )
                 print(
                     f"    -> timed autosave: {ck_path}"
@@ -2348,12 +2483,12 @@ def train(
                 elapsed_total = prior_elapsed_s + (time.time() - t0_all)
                 if save_path:
                     _root, _ext = os.path.splitext(save_path)
-                    interrupt_ckpt = _unique_ckpt_path(
+                    interrupt_ckpt = ckpt_writer.reserve_unique_path(
                         f"{_root}_interrupt_ep{episodes_played}{_ext or '.pt'}"
                     )
-                    net.save(interrupt_ckpt, train_params=train_params)
-                    saved_interrupt_sidecar = _write_resume_sidecar(
+                    saved_interrupt_sidecar = _submit_checkpoint(
                         interrupt_ckpt, round_idx + 1, episodes_played, elapsed_total,
+                        blocking=True,
                     )
                     print(
                         f"    -> interrupt checkpoint saved: {interrupt_ckpt}"
@@ -2372,25 +2507,32 @@ def train(
                 break
 
     finally:
-        if thread_collector is not None:
-            thread_collector.close()
-        if pool is not None:
-            if sys.exc_info()[0] is None:
-                pool.close()
-                pool.join()
-            else:
-                # A failed run may hold a dead or stuck worker: a plain
-                # terminate()/join() can block forever (pool_guard).
-                shutdown_pool(pool)
-        if eval_server is not None:
-            # After the pool, so no worker waits on a dead server's event.
-            eval_server.stop()
-        if c_dir is not None:
-            # After the pool: no worker reads a weights file any more.
-            shutil.rmtree(c_dir, ignore_errors=True)
-        if shm is not None:
-            # After the pool: no worker writes a slab any more.
-            shm.close()
+        try:
+            _ensure_torch_synced()
+        except Exception:
+            pass
+        try:
+            ckpt_writer.close()
+        finally:
+            if thread_collector is not None:
+                thread_collector.close()
+            if pool is not None:
+                if sys.exc_info()[0] is None:
+                    pool.close()
+                    pool.join()
+                else:
+                    # A failed run may hold a dead or stuck worker: a plain
+                    # terminate()/join() can block forever (pool_guard).
+                    shutdown_pool(pool)
+            if eval_server is not None:
+                # After the pool, so no worker waits on a dead server's event.
+                eval_server.stop()
+            if c_dir is not None:
+                # After the pool: no worker reads a weights file any more.
+                shutil.rmtree(c_dir, ignore_errors=True)
+            if shm is not None:
+                # After the pool: no worker writes a slab any more.
+                shm.close()
 
     elapsed = time.time() - t0_all
     if interrupted:
@@ -2843,6 +2985,30 @@ def reject_cuda_oneply(args):
         )
 
 
+def resolve_default_pipeline_collect(args):
+    """Auto-enable `--pipeline-collect` on Apple Silicon MLX (`--device mlx`)
+    with `--workers > 1` unless `--no-pipeline-collect` or an incompatible
+    GPU collector (`--vectorized-collect` / `--gpu-eval-server`) was selected."""
+    if getattr(args, "pipeline_collect", False) and getattr(args, "no_pipeline_collect", False):
+        raise SystemExit(
+            "ERROR: --pipeline-collect and --no-pipeline-collect are mutually exclusive"
+        )
+    if (
+        not getattr(args, "pipeline_collect", False)
+        and not getattr(args, "no_pipeline_collect", False)
+        and str(getattr(args, "device", "cpu")) == "mlx"
+        and int(getattr(args, "workers", 1)) > 1
+        and not getattr(args, "vectorized_collect", 0)
+        and not getattr(args, "gpu_eval_server", False)
+    ):
+        args.pipeline_collect = True
+        return [
+            f"AUTO: --device mlx with --workers {args.workers} -> enabling "
+            f"--pipeline-collect (--no-pipeline-collect to disable)."
+        ]
+    return []
+
+
 def main():
     p = argparse.ArgumentParser(
         description=(
@@ -2937,7 +3103,11 @@ def main():
     g_train.add_argument("--pipeline-collect", action="store_true",
                          help="overlap round N+1's collection with round N's "
                               "training step (needs --workers>1). Targets "
-                              "become one round stale.")
+                              "become one round stale. Auto-enabled by default "
+                              "for --device mlx with --workers > 1.")
+    g_train.add_argument("--no-pipeline-collect", action="store_true",
+                         help="disable automatic --pipeline-collect when "
+                              "--device mlx and --workers > 1.")
     g_train.add_argument("--gpu-eval-server", action="store_true",
                          help="route 1-ply collection forwards to a single "
                               "GPU process that batches across all workers "
@@ -3016,10 +3186,18 @@ def main():
                               "--oneply --device cuda the vectorized GPU "
                               "collector. --python-api "
                               "is the same flag (play_models.py's name).")
-    g_train.add_argument("--c-collect-backend", choices=CAPI_BACKENDS,
+    g_train.add_argument("--c-collect-backend", "--c-api-backend",
+                         dest="c_collect_backend",
+                         choices=CAPI_BACKENDS,
                          default=DEFAULT_C_COLLECT_BACKEND,
                          help="libpuretd_<backend>.so the C collection "
-                              "workers load (c_api/build.sh <backend>).")
+                              "workers load (c_api/build.sh <backend>; e.g. "
+                              "neon or cblas for Apple Accelerate AMX).")
+    g_train.add_argument("--collect-batch-games", type=int, default=0,
+                         metavar="K",
+                         help="cross-game lockstep batch size per worker for "
+                              "0-ply C collection (bgc_collect_batched; 0 = "
+                              "sequential per-worker games, e.g. 32 for AMX/cblas).")
     g_train.add_argument("--gpu-eval-servers", type=int, default=None,
                          metavar="N",
                          help="Shared-context collector: number of eval-server "
@@ -3028,6 +3206,9 @@ def main():
                               "workers.")
 
     args = p.parse_args()
+    configure_master_torch_threads(
+        args.device, pipeline_collect=args.pipeline_collect, workers=args.workers,
+    )
 
     args.vectorized_auto = False
     if args.vectorized_shared_context and args.vectorized_per_worker_context:
@@ -3056,6 +3237,11 @@ def main():
     for note in resolve_cuda_oneply_collector(
             args, c_collect_default_fallbacks(args, net)):
         print(note, flush=True)
+    for note in resolve_default_pipeline_collect(args):
+        print(note, flush=True)
+    configure_master_torch_threads(
+        args.device, pipeline_collect=args.pipeline_collect, workers=args.workers,
+    )
     # The C collector (the default), --gpu-eval-server and
     # --pipeline-collect keep worker nets off the GPU, so only a bare
     # 1-ply run without the C collector can reach the per-worker device
@@ -3188,6 +3374,8 @@ def main():
                 resume_state_path=sidecar_path,
                 interrupt_guard=iguard,
                 resume_argv=sys.argv,
+                collect_batch_losses=False,
+                collect_batch_games=args.collect_batch_games,
             )
         if not run_metrics.get("interrupted") and resume_state_src and resume_state_src != sidecar_path:
             remove_resume_state(resume_state_src)

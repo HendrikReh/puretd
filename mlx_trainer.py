@@ -1,33 +1,234 @@
 """MLX Apple Silicon GPU master trainers for PureTD (Phase 2B).
 
-Provides compiled Metal GPU training steps (`mx.compile` with batched
-`mx.eval`) for both `TDNetwork` (`trainer.py` / `train_batch.py`) and
-`ProbNetwork` (`train_prob5.py`), while keeping the PyTorch network on
+Provides compiled Metal GPU training steps (`mx.compile` with asynchronous
+`mx.async_eval` pipelining and a single host-GPU sync per round/epoch) for
+`TDNetwork` (`trainer.py` / `train_batch.py`), `ProbNetwork`
+(`train_prob5.py`), and supervised / ExIt distillation (`tools/distill.py`),
+plus compiled MLX GPU teacher labeling, while keeping the PyTorch network on
 CPU as the canonical checkpoint / C-collector export container.
 
 Key design details:
-  - Lazy-imports `mlx` inside constructors so CPU / non-macOS runs never
-    touch Metal.
+  - Lazy-imports `mlx` inside constructors / helpers so CPU / non-macOS runs
+    never touch Metal.
   - Uses `Adam(..., bias_correction=True)` so optimizer updates match
     PyTorch `torch.optim.Adam` to float32 rounding (~1e-6).
   - Compiles full `batch_size` steps with `mx.compile(inputs=state,
     outputs=state)` and runs any trailing partial batch eagerly so the
     compiled Metal graph never recompiles on tail shapes.
-  - Batches `mx.eval()` every `BG_MLX_EVAL_EVERY` steps (default 16) to
-    amortize host-GPU sync overhead.
+  - Pre-gathers contiguous shuffled arrays once per epoch/round so inner
+    minibatches are zero-copy contiguous slices.
+  - Dispatches `mx.async_eval(...)` every `BG_MLX_EVAL_EVERY` steps (default
+    16) to keep Metal command buffers streaming without host stalls, and
+    performs a single `mx.eval(...)` barrier at round/epoch end.
   - Syncs updated weights back into the PyTorch `nn.Module` once per
     round over Apple Silicon unified memory (<0.3 ms for 4L/5L nets).
 """
 
+from dataclasses import dataclass
 import math
 import os
-from typing import List, Optional, Tuple
+import struct
+import threading
+from typing import List, Optional, Tuple, Union
 
 import numpy as np
 import torch
 
 
 DEFAULT_EVAL_EVERY = 16
+
+ACTIVATION_CODES = {
+    "relu": 0,
+    "sigmoid": 1,
+    "tanh": 2,
+    "leaky_relu": 3,
+    "hardsigmoid": 4,
+}
+
+OUTPUT_MODE_CODES = {
+    "probability": 0,
+    "equity": 1,
+    "prob5": 2,
+}
+
+_WEIGHT_VERSION_LOCK = threading.Lock()
+_WEIGHT_VERSION_COUNTER = 0
+
+
+def next_weight_version() -> int:
+    """Return a strictly increasing process-wide weight version ID (> 0)."""
+    global _WEIGHT_VERSION_COUNTER
+    with _WEIGHT_VERSION_LOCK:
+        _WEIGHT_VERSION_COUNTER += 1
+        return _WEIGHT_VERSION_COUNTER
+
+
+@dataclass(frozen=True)
+class MemoryWeights:
+    """In-memory contiguous float32 MLP weights + metadata for zero-disk C-API reload.
+
+    `layers` is a tuple of `(W, b, act_code)` triples where `W` is C-contiguous
+    float32 `(out_dim, in_dim)`, `b` is C-contiguous float32 `(out_dim,)`, and
+    `act_code` matches `NN_ACTIVATION_*` (`0=relu..4=hardsigmoid`) for hidden
+    layers and `1` (sigmoid) / `-1` (linear) for the output layer.
+    """
+
+    layers: Tuple[Tuple[np.ndarray, np.ndarray, int], ...]
+    input_size: int
+    hidden_sizes: Tuple[int, ...]
+    output_size: int
+    activation: str
+    activation_id: int
+    output_mode: str
+    output_mode_id: int
+    encoder_name: str
+    version_id: int
+
+    @property
+    def shape_key(self) -> Tuple:
+        """Structural identity key (excluding weights/version) for persistent Engines."""
+        return (
+            self.encoder_name,
+            self.input_size,
+            self.hidden_sizes,
+            self.output_size,
+            self.output_mode,
+            self.activation,
+        )
+
+
+def _resolve_activation_id(activation: str) -> int:
+    key = str(activation).lower()
+    if key not in ACTIVATION_CODES:
+        raise ValueError(
+            f"Unsupported activation {activation!r}; expected one of {list(ACTIVATION_CODES)}"
+        )
+    return ACTIVATION_CODES[key]
+
+
+def _resolve_output_mode_id(output_mode: str) -> int:
+    key = str(output_mode).lower()
+    if key not in OUTPUT_MODE_CODES:
+        raise ValueError(
+            f"Unsupported output_mode {output_mode!r}; expected one of {list(OUTPUT_MODE_CODES)}"
+        )
+    return OUTPUT_MODE_CODES[key]
+
+
+def _output_layer_act_code(output_mode: str) -> int:
+    return -1 if str(output_mode).lower() == "equity" else ACTIVATION_CODES["sigmoid"]
+
+
+def _export_mlx_layers_memory(
+    mx,
+    mlx_layers,
+    *,
+    input_size: int,
+    hidden_sizes: Tuple[int, ...],
+    output_size: int,
+    activation: str,
+    output_mode: str,
+    encoder_name: str,
+) -> MemoryWeights:
+    """Materialize MLX layers into contiguous float32 NumPy tuples in a single `mx.eval`."""
+    arrs = []
+    for m_layer in mlx_layers:
+        arrs.append(m_layer.weight)
+        arrs.append(m_layer.bias)
+    if arrs:
+        mx.eval(*arrs)
+    act_id = _resolve_activation_id(activation)
+    out_mode_id = _resolve_output_mode_id(output_mode)
+    out_act = _output_layer_act_code(output_mode)
+    n_layers = len(mlx_layers)
+    layers_out = []
+    for i, m_layer in enumerate(mlx_layers):
+        # Explicit copy=True detaches from MLX unified buffers so pipelined
+        # workers never observe mutated weights while the next round trains.
+        w_np = np.array(m_layer.weight, dtype=np.float32, copy=True, order="C")
+        b_np = np.array(m_layer.bias, dtype=np.float32, copy=True, order="C")
+        layer_act = act_id if i < n_layers - 1 else out_act
+        layers_out.append((w_np, b_np, layer_act))
+    return MemoryWeights(
+        layers=tuple(layers_out),
+        input_size=int(input_size),
+        hidden_sizes=tuple(int(h) for h in hidden_sizes),
+        output_size=int(output_size),
+        activation=str(activation).lower(),
+        activation_id=act_id,
+        output_mode=str(output_mode).lower(),
+        output_mode_id=out_mode_id,
+        encoder_name=str(encoder_name),
+        version_id=next_weight_version(),
+    )
+
+
+def get_weights_memory(net) -> MemoryWeights:
+    """Extract contiguous float32 NumPy `(W, b, act)` tuples + metadata +
+    monotonic `version_id` from a PyTorch `TDNetwork` or `ProbNetwork`
+    (CPU or GPU) for zero-disk C-API reload."""
+    output_mode = str(getattr(net, "output_mode", "probability")).lower()
+    is_prob5 = output_mode == "prob5"
+    torch_layers = _torch_prob5_layers(net) if is_prob5 else _torch_td_layers(net)
+    activation = str(getattr(net, "activation", "relu")).lower()
+    act_id = _resolve_activation_id(activation)
+    out_mode_id = _resolve_output_mode_id(output_mode)
+    out_act = _output_layer_act_code(output_mode)
+    input_size = int(getattr(net, "input_size", 196))
+    hidden_sizes = tuple(int(h) for h in net.hidden_sizes)
+    output_size = 5 if is_prob5 else 1
+    encoder_name = str(getattr(net, "encoder_name", "perspective196"))
+
+    n_layers = len(torch_layers)
+    layers_out = []
+    with torch.no_grad():
+        for i, t_layer in enumerate(torch_layers):
+            w_np = np.array(
+                t_layer.weight.detach().cpu().numpy(),
+                dtype=np.float32,
+                copy=True,
+                order="C",
+            )
+            b_np = np.array(
+                t_layer.bias.detach().cpu().numpy(),
+                dtype=np.float32,
+                copy=True,
+                order="C",
+            )
+            layer_act = act_id if i < n_layers - 1 else out_act
+            layers_out.append((w_np, b_np, layer_act))
+    return MemoryWeights(
+        layers=tuple(layers_out),
+        input_size=input_size,
+        hidden_sizes=hidden_sizes,
+        output_size=output_size,
+        activation=activation,
+        activation_id=act_id,
+        output_mode=output_mode,
+        output_mode_id=out_mode_id,
+        encoder_name=encoder_name,
+        version_id=next_weight_version(),
+    )
+
+
+def write_memory_weights_bgnn(mw: MemoryWeights, output_path: str) -> None:
+    """Fallback serializer writing `MemoryWeights` in format-2 BGNV binary."""
+    raw_enc = mw.encoder_name.encode("utf-8")
+    if not raw_enc or len(raw_enc) >= 64:
+        raise ValueError(f"Invalid encoder_name for BGNV header: {mw.encoder_name!r}")
+    enc_field = raw_enc.ljust(64, b"\0")
+    tmp = f"{output_path}.tmp"
+    with open(tmp, "wb") as f:
+        f.write(b"BGNV")
+        f.write(struct.pack("<i", 2))
+        f.write(enc_field)
+        f.write(struct.pack("<iiii", len(mw.hidden_sizes), mw.input_size, mw.activation_id, mw.output_mode_id))
+        for hs in mw.hidden_sizes:
+            f.write(struct.pack("<i", hs))
+        for w, b, _ in mw.layers:
+            f.write(np.ascontiguousarray(w, dtype=np.float32).tobytes())
+            f.write(np.ascontiguousarray(b, dtype=np.float32).tobytes())
+    os.replace(tmp, output_path)
 
 
 def _eval_every() -> int:
@@ -50,6 +251,41 @@ def _import_mlx():
             f"--device mlx requires Apple Silicon MLX with Metal access: {e}"
         ) from e
     return mx, mnn, mopt
+
+
+def _as_mx_f32(mx, arr):
+    """Return a float32 `mx.array`, reusing already-resident MLX arrays."""
+    if isinstance(arr, mx.array):
+        return arr if arr.dtype == mx.float32 else arr.astype(mx.float32)
+    return mx.array(np.ascontiguousarray(arr, dtype=np.float32))
+
+
+def _as_mx_i32(mx, arr):
+    """Return an int32 `mx.array`, reusing already-resident MLX arrays."""
+    if isinstance(arr, mx.array):
+        return arr if arr.dtype == mx.int32 else arr.astype(mx.int32)
+    return mx.array(np.ascontiguousarray(arr, dtype=np.int32))
+
+
+def _np_array_sig(arr: np.ndarray) -> Tuple:
+    """Cheap O(1) signature to guard NumPy-to-MLX dataset caches."""
+    n = arr.size
+    if n == 0:
+        sample = ()
+    else:
+        flat = arr.reshape(-1)
+        sample = (float(flat[0]), float(flat[n // 2]), float(flat[-1]))
+    return (arr.shape, str(arr.dtype), arr.__array_interface__["data"][0], sample)
+
+
+def _prob5_postprocess_mx(mx, probs):
+    """Clamp `(..., 5)` prob5 predictions to nested-event constraints."""
+    p0 = probs[:, 0]
+    p1 = mx.minimum(p0, probs[:, 1])
+    p2 = mx.minimum(p1, probs[:, 2])
+    p3 = mx.minimum(1.0 - p0, probs[:, 3])
+    p4 = mx.minimum(p3, probs[:, 4])
+    return mx.stack([p0, p1, p2, p3, p4], axis=-1)
 
 
 def _make_activation(mx, mnn, name: str):
@@ -120,6 +356,73 @@ def _torch_prob5_layers(net):
     return [m for m in net.trunk if isinstance(m, torch.nn.Linear)] + [net.head]
 
 
+def mlx_teacher_labels(
+    teacher,
+    x_data: Union[np.ndarray, "object"],
+    *,
+    chunk_size: int = 65536,
+    return_mx: bool = False,
+):
+    """Evaluate a PyTorch teacher network (`TDNetwork` or `ProbNetwork`) on MLX GPU.
+
+    Matches `tools.distill.teacher_labels`:
+      - `ProbNetwork`: sigmoid (if `raw_logits`) + `prob5_postprocess` -> `(N, 5)` float32.
+      - `TDNetwork`: forward (sigmoid for probability, linear for equity) -> `(N,)` float32.
+    """
+    mx, mnn, _ = _import_mlx()
+    is_prob5 = getattr(teacher, "output_mode", None) == "prob5"
+    n = int(x_data.shape[0]) if isinstance(x_data, mx.array) else len(x_data)
+    if n == 0:
+        empty = (
+            mx.zeros((0, 5), dtype=mx.float32)
+            if is_prob5 else mx.zeros((0,), dtype=mx.float32)
+        )
+        return empty if return_mx else np.asarray(empty, dtype=np.float32)
+
+    out_dim = 5 if is_prob5 else 1
+    dims = [int(teacher.input_size)] + [int(h) for h in teacher.hidden_sizes] + [out_dim]
+    if is_prob5:
+        final_sigmoid = True
+        torch_layers = _torch_prob5_layers(teacher)
+    else:
+        final_sigmoid = getattr(teacher, "output_mode", "probability") != "equity"
+        torch_layers = _torch_td_layers(teacher)
+
+    model = _build_mlp_module(
+        mx, mnn, dims, getattr(teacher, "activation", "relu"), final_sigmoid
+    )
+    _copy_torch_layers_to_mlx(mx, torch_layers, model.layers)
+    mx.eval(model.state)
+
+    def _fwd_eager(xb):
+        out = model(xb)
+        if is_prob5:
+            return _prob5_postprocess_mx(mx, out)
+        return out.squeeze(-1)
+
+    compiled_fwd = mx.compile(_fwd_eager, inputs=model.state)
+    is_mx_in = isinstance(x_data, mx.array)
+
+    outs = []
+    for i in range(0, n, chunk_size):
+        end = min(i + chunk_size, n)
+        if is_mx_in:
+            xb = x_data[i:end]
+            if xb.dtype != mx.float32:
+                xb = xb.astype(mx.float32)
+        else:
+            xb = mx.array(np.ascontiguousarray(x_data[i:end], dtype=np.float32))
+        y_chunk = compiled_fwd(xb) if (end - i == chunk_size) else _fwd_eager(xb)
+        mx.async_eval(y_chunk)
+        outs.append(y_chunk)
+
+    y_all = mx.concatenate(outs, axis=0) if len(outs) > 1 else outs[0]
+    mx.eval(y_all)
+    if return_mx:
+        return y_all
+    return np.asarray(y_all, dtype=np.float32)
+
+
 def _export_mlx_optimizer_state(mx, mopt, opt, n_layers: int) -> dict:
     """Export MLX Adam/SGD state into the portable `.resume.pt` format."""
     is_adam = isinstance(opt, mopt.Adam)
@@ -127,14 +430,10 @@ def _export_mlx_optimizer_state(mx, mopt, opt, n_layers: int) -> dict:
     opt_type = "adam" if is_adam else ("sgd" if is_sgd else type(opt).__name__.lower())
 
     step_arr = opt.state.get("step")
-    if step_arr is not None:
-        mx.eval(step_arr)
-        step_int = int(step_arr.item())
-    else:
-        step_int = 0
-
     layers_state = opt.state.get("layers", [])
     arrs_to_eval = []
+    if step_arr is not None:
+        arrs_to_eval.append(step_arr)
     for i in range(min(n_layers, len(layers_state))):
         ls = layers_state[i]
         for pname in ("weight", "bias"):
@@ -144,6 +443,7 @@ def _export_mlx_optimizer_state(mx, mopt, opt, n_layers: int) -> dict:
                     arrs_to_eval.append(ps[k])
     if arrs_to_eval:
         mx.eval(*arrs_to_eval)
+    step_int = int(step_arr.item()) if step_arr is not None else 0
 
     params_out = []
     for i in range(n_layers):
@@ -242,10 +542,17 @@ class MlxTDTrainer:
         self._compiled_bs: Optional[int] = None
         self._compiled_step = None
 
-        dims = [int(net.input_size)] + [int(h) for h in net.hidden_sizes] + [1]
-        final_sigmoid = getattr(net, "output_mode", "probability") != "equity"
+        self.input_size = int(net.input_size)
+        self.hidden_sizes = tuple(int(h) for h in net.hidden_sizes)
+        self.output_size = 1
+        self.activation = str(getattr(net, "activation", "relu")).lower()
+        self.output_mode = str(getattr(net, "output_mode", "probability")).lower()
+        self.encoder_name = str(getattr(net, "encoder_name", "perspective196"))
+
+        dims = [self.input_size] + list(self.hidden_sizes) + [1]
+        final_sigmoid = self.output_mode != "equity"
         self.model = _build_mlp_module(
-            mx, mnn, dims, getattr(net, "activation", "relu"), final_sigmoid
+            mx, mnn, dims, self.activation, final_sigmoid
         )
         _copy_torch_layers_to_mlx(mx, _torch_td_layers(net), self.model.layers)
 
@@ -300,8 +607,32 @@ class MlxTDTrainer:
     def set_lr(self, lr: float) -> None:
         self.opt.learning_rate = float(lr)
 
+    def to_device_pool(self, pool_enc: np.ndarray, pool_tgt: np.ndarray):
+        """Convert `(pool_enc, pool_tgt)` to resident float32 MLX arrays once
+        per round (useful when `epochs_per_round > 1`)."""
+        mx = self.mx
+        x_mx = _as_mx_f32(mx, pool_enc)
+        y_mx = _as_mx_f32(mx, pool_tgt)
+        mx.async_eval(x_mx, y_mx)
+        return x_mx, y_mx
+
     def sync_to_torch(self, net) -> None:
         _copy_mlx_layers_to_torch(self.mx, self.model.layers, _torch_td_layers(net))
+
+    def export_weights_memory(self) -> MemoryWeights:
+        """Export current MLX weights directly to contiguous float32 NumPy
+        tuples with a monotonic `version_id` in a single `mx.eval(...)` —
+        zero PyTorch copy and zero disk I/O."""
+        return _export_mlx_layers_memory(
+            self.mx,
+            self.model.layers,
+            input_size=self.input_size,
+            hidden_sizes=self.hidden_sizes,
+            output_size=self.output_size,
+            activation=self.activation,
+            output_mode=self.output_mode,
+            encoder_name=self.encoder_name,
+        )
 
     def export_optimizer_state(self) -> dict:
         return _export_mlx_optimizer_state(
@@ -318,50 +649,83 @@ class MlxTDTrainer:
 
     def train_epoch(
         self,
-        pool_enc: np.ndarray,
-        pool_tgt: np.ndarray,
-        perm: np.ndarray,
+        pool_enc,
+        pool_tgt,
+        perm,
         batch_size: int,
-    ) -> List[float]:
+        *,
+        return_batch_losses: bool = True,
+    ) -> Union[List[float], Tuple[float, int]]:
+        """Train one shuffled epoch over `(pool_enc, pool_tgt)`.
+
+        Accepts NumPy arrays or already-resident MLX arrays.
+        When `return_batch_losses=True` (default), returns the per-batch loss
+        list via a single host sync at epoch end.
+        When `return_batch_losses=False`, returns `(mean_loss, n_batches)`
+        without transferring individual batch floats.
+        """
         mx = self.mx
-        n = len(perm)
+        n = int(perm.shape[0]) if isinstance(perm, mx.array) else len(perm)
         if n == 0:
-            return []
-        x_pool = mx.array(np.ascontiguousarray(pool_enc, dtype=np.float32))
-        y_pool = mx.array(np.ascontiguousarray(pool_tgt, dtype=np.float32))
-        perm_mx = mx.array(np.ascontiguousarray(perm, dtype=np.int32))
+            return [] if return_batch_losses else (0.0, 0)
+        x_pool = _as_mx_f32(mx, pool_enc)
+        y_pool = _as_mx_f32(mx, pool_tgt)
+        perm_mx = _as_mx_i32(mx, perm)
+
+        # Pre-gather contiguous shuffled arrays once per epoch so inner
+        # minibatches are zero-copy slices instead of scattered gathers.
+        x_shuf = x_pool[perm_mx]
+        y_shuf = y_pool[perm_mx]
+        mx.async_eval(x_shuf, y_shuf)
+
         step_compiled = self._get_compiled_step(batch_size)
-
-        losses: List[float] = []
-        pending = []
         eval_every = self.eval_every
-
-        def _flush():
-            if not pending:
-                return
-            stacked = mx.stack(pending)
-            mx.eval(self.state, stacked)
-            losses.extend(np.asarray(stacked, dtype=np.float32).tolist())
-            pending.clear()
+        pending = []
+        loss_chunks = []
+        n_batches = 0
 
         for start in range(0, n, batch_size):
             end = min(start + batch_size, n)
-            idx = perm_mx[start:end]
-            xb = x_pool[idx]
-            yb = y_pool[idx]
+            xb = x_shuf[start:end]
+            yb = y_shuf[start:end]
             if end - start == batch_size:
                 loss = step_compiled(xb, yb)
-                pending.append(loss)
-                if len(pending) >= eval_every:
-                    _flush()
             else:
-                _flush()
                 loss = self._step_eager(xb, yb)
-                mx.eval(self.state, loss)
-                losses.append(float(loss.item()))
+            pending.append(loss)
+            n_batches += 1
+            if len(pending) >= eval_every:
+                chunk = (
+                    mx.stack(pending)
+                    if return_batch_losses
+                    else mx.sum(mx.stack(pending))
+                )
+                mx.async_eval(self.state, chunk)
+                loss_chunks.append(chunk)
+                pending.clear()
 
-        _flush()
-        return losses
+        if pending:
+            chunk = (
+                mx.stack(pending)
+                if return_batch_losses
+                else mx.sum(mx.stack(pending))
+            )
+            loss_chunks.append(chunk)
+            pending.clear()
+
+        if return_batch_losses:
+            all_losses = (
+                mx.concatenate(loss_chunks, axis=0)
+                if len(loss_chunks) > 1
+                else loss_chunks[0]
+            )
+            mx.eval(self.state, all_losses)
+            return np.asarray(all_losses, dtype=np.float32).tolist()
+
+        stacked_sums = mx.stack(loss_chunks)
+        mx.eval(self.state, stacked_sums)
+        total_loss = float(np.asarray(stacked_sums, dtype=np.float64).sum())
+        return total_loss / max(n_batches, 1), n_batches
 
 
 class MlxProb5Trainer:
@@ -387,10 +751,17 @@ class MlxProb5Trainer:
         self._compiled_bs: Optional[int] = None
         self._compiled_step = None
 
-        dims = [int(net.input_size)] + [int(h) for h in net.hidden_sizes] + [5]
+        self.input_size = int(net.input_size)
+        self.hidden_sizes = tuple(int(h) for h in net.hidden_sizes)
+        self.output_size = 5
+        self.activation = str(getattr(net, "activation", "relu")).lower()
+        self.output_mode = "prob5"
+        self.encoder_name = str(getattr(net, "encoder_name", "perspective196"))
+
+        dims = [self.input_size] + list(self.hidden_sizes) + [5]
         raw_logits = bool(net.raw_logits)
         self.model = _build_mlp_module(
-            mx, mnn, dims, getattr(net, "activation", "relu"), not raw_logits
+            mx, mnn, dims, self.activation, not raw_logits
         )
         _copy_torch_layers_to_mlx(mx, _torch_prob5_layers(net), self.model.layers)
 
@@ -454,6 +825,21 @@ class MlxProb5Trainer:
     def sync_to_torch(self, net) -> None:
         _copy_mlx_layers_to_torch(self.mx, self.model.layers, _torch_prob5_layers(net))
 
+    def export_weights_memory(self) -> MemoryWeights:
+        """Export current MLX weights directly to contiguous float32 NumPy
+        tuples with a monotonic `version_id` in a single `mx.eval(...)` —
+        zero PyTorch copy and zero disk I/O."""
+        return _export_mlx_layers_memory(
+            self.mx,
+            self.model.layers,
+            input_size=self.input_size,
+            hidden_sizes=self.hidden_sizes,
+            output_size=self.output_size,
+            activation=self.activation,
+            output_mode=self.output_mode,
+            encoder_name=self.encoder_name,
+        )
+
     def export_optimizer_state(self) -> dict:
         return _export_mlx_optimizer_state(
             self.mx, self.mopt, self.opt, len(self.model.layers)
@@ -469,58 +855,97 @@ class MlxProb5Trainer:
 
     def train_round(
         self,
-        pool_enc: np.ndarray,
-        pool_tgt: np.ndarray,
-        perm: np.ndarray,
+        pool_enc,
+        pool_tgt,
+        perm,
         batch_size: int,
-    ) -> Tuple[List[float], np.ndarray]:
-        mx = self.mx
-        n = len(perm)
-        if n == 0:
-            return [], np.zeros(5, dtype=np.float32)
-        x_pool = mx.array(np.ascontiguousarray(pool_enc, dtype=np.float32))
-        y_pool = mx.array(np.ascontiguousarray(pool_tgt, dtype=np.float32))
-        perm_mx = mx.array(np.ascontiguousarray(perm, dtype=np.int32))
-        step_compiled = self._get_compiled_step(batch_size)
+        *,
+        return_batch_losses: bool = True,
+    ) -> Union[Tuple[List[float], np.ndarray], Tuple[float, np.ndarray]]:
+        """Train one shuffled round over `(pool_enc, pool_tgt)`.
 
-        batch_losses: List[float] = []
-        per_out_sum = np.zeros(5, dtype=np.float64)
+        When `return_batch_losses=True` (default), returns
+        `(batch_losses, per_out_avg)` via one host sync at round end.
+        When `return_batch_losses=False`, returns `(avg_loss, per_out_avg)`
+        without transferring individual batch floats.
+        """
+        mx = self.mx
+        n = int(perm.shape[0]) if isinstance(perm, mx.array) else len(perm)
+        if n == 0:
+            z = np.zeros(5, dtype=np.float32)
+            return ([], z) if return_batch_losses else (0.0, z)
+        x_pool = _as_mx_f32(mx, pool_enc)
+        y_pool = _as_mx_f32(mx, pool_tgt)
+        perm_mx = _as_mx_i32(mx, perm)
+
+        # Pre-gather contiguous shuffled arrays once per round.
+        x_shuf = x_pool[perm_mx]
+        y_shuf = y_pool[perm_mx]
+        mx.async_eval(x_shuf, y_shuf)
+
+        step_compiled = self._get_compiled_step(batch_size)
+        eval_every = self.eval_every
         pending_l = []
         pending_p = []
-        eval_every = self.eval_every
-
-        def _flush():
-            if not pending_l:
-                return
-            l_vec = mx.stack(pending_l)
-            p_sum = mx.sum(mx.stack(pending_p), axis=0)
-            mx.eval(self.state, l_vec, p_sum)
-            batch_losses.extend(np.asarray(l_vec, dtype=np.float32).tolist())
-            per_out_sum[:] += np.asarray(p_sum, dtype=np.float64)
-            pending_l.clear()
-            pending_p.clear()
+        loss_chunks = []
+        per_out_chunks = []
+        n_batches = 0
 
         for start in range(0, n, batch_size):
             end = min(start + batch_size, n)
-            idx = perm_mx[start:end]
-            xb = x_pool[idx]
-            yb = y_pool[idx]
+            xb = x_shuf[start:end]
+            yb = y_shuf[start:end]
             if end - start == batch_size:
                 loss, per_out = step_compiled(xb, yb)
-                pending_l.append(loss)
-                pending_p.append(per_out)
-                if len(pending_l) >= eval_every:
-                    _flush()
             else:
-                _flush()
                 loss, per_out = self._step_eager(xb, yb)
-                mx.eval(self.state, loss, per_out)
-                batch_losses.append(float(loss.item()))
-                per_out_sum[:] += np.asarray(per_out, dtype=np.float64)
+            pending_l.append(loss)
+            pending_p.append(per_out)
+            n_batches += 1
+            if len(pending_l) >= eval_every:
+                l_chunk = (
+                    mx.stack(pending_l)
+                    if return_batch_losses
+                    else mx.sum(mx.stack(pending_l))
+                )
+                p_chunk = mx.sum(mx.stack(pending_p), axis=0)
+                mx.async_eval(self.state, l_chunk, p_chunk)
+                loss_chunks.append(l_chunk)
+                per_out_chunks.append(p_chunk)
+                pending_l.clear()
+                pending_p.clear()
 
-        _flush()
-        per_out_avg = (per_out_sum / max(len(batch_losses), 1)).astype(np.float32)
-        return batch_losses, per_out_avg
+        if pending_l:
+            l_chunk = (
+                mx.stack(pending_l)
+                if return_batch_losses
+                else mx.sum(mx.stack(pending_l))
+            )
+            p_chunk = mx.sum(mx.stack(pending_p), axis=0)
+            loss_chunks.append(l_chunk)
+            per_out_chunks.append(p_chunk)
+            pending_l.clear()
+            pending_p.clear()
+
+        p_all = mx.stack(per_out_chunks)
+        if return_batch_losses:
+            all_losses = (
+                mx.concatenate(loss_chunks, axis=0)
+                if len(loss_chunks) > 1
+                else loss_chunks[0]
+            )
+            mx.eval(self.state, all_losses, p_all)
+            batch_losses = np.asarray(all_losses, dtype=np.float32).tolist()
+            per_out_sum = np.asarray(p_all, dtype=np.float64).sum(axis=0)
+            per_out_avg = (per_out_sum / max(len(batch_losses), 1)).astype(np.float32)
+            return batch_losses, per_out_avg
+
+        l_all = mx.stack(loss_chunks)
+        mx.eval(self.state, l_all, p_all)
+        avg_loss = float(np.asarray(l_all, dtype=np.float64).sum()) / max(n_batches, 1)
+        per_out_sum = np.asarray(p_all, dtype=np.float64).sum(axis=0)
+        per_out_avg = (per_out_sum / max(n_batches, 1)).astype(np.float32)
+        return avg_loss, per_out_avg
 
 
 class MlxDistillTrainer:
@@ -528,7 +953,8 @@ class MlxDistillTrainer:
 
     Supports both `TDNetwork` (weighted MSE) and `ProbNetwork` (weighted BCE /
     BCEWithLogits), per-step linear or cosine LR scheduling inside `mx.compile`,
-    optional gradient norm clipping, and held-out validation evaluation.
+    optional gradient norm clipping, cross-epoch resident dataset caching, and
+    compiled held-out validation evaluation.
     """
 
     def __init__(
@@ -553,6 +979,9 @@ class MlxDistillTrainer:
         )
         self._compiled_bs: Optional[int] = None
         self._compiled_step = None
+        self._compiled_evals = {}
+        self._train_cache = None
+        self._val_cache = None
 
         out_dim = 5 if self.is_prob5 else 1
         dims = [int(net.input_size)] + [int(h) for h in net.hidden_sizes] + [out_dim]
@@ -592,7 +1021,8 @@ class MlxDistillTrainer:
         )
         self.opt.init(self.model.trainable_parameters())
         self.state = [self.model.state, self.opt.state]
-        mx.eval(self.state)
+        eq_w = mx.array([2.0, 1.0, 1.0, -1.0, -1.0], dtype=mx.float32)
+        mx.eval(self.state, eq_w)
 
         is_prob5 = self.is_prob5
         raw_logits = self.raw_logits
@@ -630,6 +1060,36 @@ class MlxDistillTrainer:
 
         self._step_eager = _step_eager
 
+        def _eval_chunk_eager(xb, yb, wb):
+            pred = self.model(xb)
+            if is_prob5:
+                if raw_logits:
+                    elem = (
+                        mx.maximum(pred, 0.0)
+                        - pred * yb
+                        + mx.log1p(mx.exp(-mx.abs(pred)))
+                    )
+                    probs = mx.sigmoid(pred)
+                else:
+                    log_p = mx.maximum(mx.log(mx.maximum(pred, 1e-38)), -100.0)
+                    log_1mp = mx.maximum(mx.log(mx.maximum(1.0 - pred, 1e-38)), -100.0)
+                    elem = -(yb * log_p + (1.0 - yb) * log_1mp)
+                    probs = pred
+                per_row = mx.mean(elem, axis=-1)
+                pp = _prob5_postprocess_mx(mx, probs)
+                p_eq = mx.sum(pp * eq_w, axis=-1) - 1.0
+                y_eq = mx.sum(yb * eq_w, axis=-1) - 1.0
+                ae = mx.sum(mx.abs(p_eq - y_eq))
+            else:
+                pred1 = pred.squeeze(-1)
+                per_row = mx.square(pred1 - yb)
+                ae = mx.sum(mx.abs(pred1 - yb))
+            l_chunk = mx.sum(per_row * wb)
+            w_chunk = mx.sum(wb)
+            return l_chunk, w_chunk, ae
+
+        self._eval_chunk_eager = _eval_chunk_eager
+
     def _get_compiled_step(self, batch_size: int):
         if self._compiled_step is None or self._compiled_bs != batch_size:
             self._compiled_bs = batch_size
@@ -637,6 +1097,44 @@ class MlxDistillTrainer:
                 self._step_eager, inputs=self.state, outputs=self.state
             )
         return self._compiled_step
+
+    def _get_compiled_eval(self, chunk_len: int):
+        fn = self._compiled_evals.get(chunk_len)
+        if fn is None:
+            if len(self._compiled_evals) >= 4:
+                self._compiled_evals.clear()
+            fn = self.mx.compile(self._eval_chunk_eager, inputs=self.model.state)
+            self._compiled_evals[chunk_len] = fn
+        return fn
+
+    def to_device_arrays(self, x, y, w):
+        """Convert `(x, y, w)` to resident float32 MLX arrays once."""
+        mx = self.mx
+        x_mx = _as_mx_f32(mx, x)
+        y_mx = _as_mx_f32(mx, y)
+        w_mx = _as_mx_f32(mx, w)
+        mx.async_eval(x_mx, y_mx, w_mx)
+        return x_mx, y_mx, w_mx
+
+    def _resolve_dataset(self, cache_attr: str, x, y, w):
+        mx = self.mx
+        if isinstance(x, mx.array) and isinstance(y, mx.array) and isinstance(w, mx.array):
+            return _as_mx_f32(mx, x), _as_mx_f32(mx, y), _as_mx_f32(mx, w)
+        if isinstance(x, np.ndarray) and isinstance(y, np.ndarray) and isinstance(w, np.ndarray):
+            cached = getattr(self, cache_attr)
+            sig = (_np_array_sig(x), _np_array_sig(y), _np_array_sig(w))
+            if (
+                cached is not None
+                and cached[0] is x
+                and cached[1] is y
+                and cached[2] is w
+                and cached[3] == sig
+            ):
+                return cached[4]
+            res = self.to_device_arrays(x, y, w)
+            setattr(self, cache_attr, (x, y, w, sig, res))
+            return res
+        return _as_mx_f32(mx, x), _as_mx_f32(mx, y), _as_mx_f32(mx, w)
 
     def sync_to_torch(self, net) -> None:
         torch_layers = (
@@ -664,116 +1162,111 @@ class MlxDistillTrainer:
 
     def train_epoch(
         self,
-        x_train: np.ndarray,
-        y_train: np.ndarray,
-        w_train: np.ndarray,
-        order: np.ndarray,
+        x_train,
+        y_train,
+        w_train,
+        order,
         batch_size: int,
     ) -> float:
-        """Train one shuffled epoch; returns mean per-row weighted loss."""
+        """Train one shuffled epoch; returns mean per-row weighted loss.
+
+        Accepts NumPy arrays (cached across epochs) or already-resident MLX arrays.
+        """
         mx = self.mx
-        n = len(order)
+        n = int(order.shape[0]) if isinstance(order, mx.array) else len(order)
         if n == 0:
             return float("nan")
-        x_mx = mx.array(np.ascontiguousarray(x_train, dtype=np.float32))
-        y_mx = mx.array(np.ascontiguousarray(y_train, dtype=np.float32))
-        w_mx = mx.array(np.ascontiguousarray(w_train, dtype=np.float32))
-        ord_mx = mx.array(np.ascontiguousarray(order, dtype=np.int32))
+        x_mx, y_mx, w_mx = self._resolve_dataset("_train_cache", x_train, y_train, w_train)
+        ord_mx = _as_mx_i32(mx, order)
+
+        # Pre-gather contiguous shuffled arrays once per epoch.
+        x_shuf = x_mx[ord_mx]
+        y_shuf = y_mx[ord_mx]
+        w_shuf = w_mx[ord_mx]
+        mx.async_eval(x_shuf, y_shuf, w_shuf)
+
         step_compiled = self._get_compiled_step(batch_size)
-
-        run_sum = 0.0
-        pending = []
-        pending_sizes: List[int] = []
         eval_every = self.eval_every
-
-        def _flush():
-            nonlocal run_sum
-            if not pending:
-                return
-            stacked = mx.stack(pending)
-            mx.eval(self.state, stacked)
-            vals = np.asarray(stacked, dtype=np.float64)
-            for v, sz in zip(vals, pending_sizes):
-                run_sum += float(v) * sz
-            pending.clear()
-            pending_sizes.clear()
+        pending_full = []
+        full_chunks = []
+        tail_loss = None
+        tail_sz = 0
 
         for start in range(0, n, batch_size):
             end = min(start + batch_size, n)
-            idx = ord_mx[start:end]
-            xb = x_mx[idx]
-            yb = y_mx[idx]
-            wb = w_mx[idx]
+            xb = x_shuf[start:end]
+            yb = y_shuf[start:end]
+            wb = w_shuf[start:end]
             sz = end - start
             if sz == batch_size:
                 loss = step_compiled(xb, yb, wb)
-                pending.append(loss)
-                pending_sizes.append(sz)
-                if len(pending) >= eval_every:
-                    _flush()
+                pending_full.append(loss)
+                if len(pending_full) >= eval_every:
+                    chunk_sum = mx.sum(mx.stack(pending_full))
+                    mx.async_eval(self.state, chunk_sum)
+                    full_chunks.append(chunk_sum)
+                    pending_full.clear()
             else:
-                _flush()
-                loss = self._step_eager(xb, yb, wb)
-                mx.eval(self.state, loss)
-                run_sum += float(loss.item()) * sz
+                tail_loss = self._step_eager(xb, yb, wb)
+                tail_sz = sz
 
-        _flush()
+        if pending_full:
+            full_chunks.append(mx.sum(mx.stack(pending_full)))
+            pending_full.clear()
+
+        to_eval = [self.state]
+        full_stacked = None
+        if full_chunks:
+            full_stacked = mx.stack(full_chunks)
+            to_eval.append(full_stacked)
+        if tail_loss is not None:
+            to_eval.append(tail_loss)
+        mx.eval(*to_eval)
+
+        run_sum = 0.0
+        if full_stacked is not None:
+            run_sum += float(np.asarray(full_stacked, dtype=np.float64).sum()) * batch_size
+        if tail_loss is not None:
+            run_sum += float(tail_loss.item()) * tail_sz
         return run_sum / n
 
     def evaluate(
         self,
-        x_val: np.ndarray,
-        y_val: np.ndarray,
-        w_val: np.ndarray,
+        x_val,
+        y_val,
+        w_val,
         chunk_size: int = 65536,
     ) -> Tuple[float, float]:
-        """Return (weighted_val_loss, val_mae_x1000) on held-out rows."""
+        """Return (weighted_val_loss, val_mae_x1000) on held-out rows.
+
+        Accepts NumPy arrays (cached across epochs) or already-resident MLX arrays.
+        """
         mx = self.mx
-        nv = len(x_val)
+        x_mx, y_mx, w_mx = self._resolve_dataset("_val_cache", x_val, y_val, w_val)
+        nv = int(x_mx.shape[0])
         if nv == 0:
             return float("nan"), float("nan")
 
-        eq_w = mx.array([2.0, 1.0, 1.0, -1.0, -1.0], dtype=mx.float32)
-        loss_num = 0.0
-        w_tot = 0.0
-        ae_sum = 0.0
+        l_chunks = []
+        w_chunks = []
+        ae_chunks = []
         for i in range(0, nv, chunk_size):
-            xb = mx.array(np.ascontiguousarray(x_val[i:i + chunk_size], dtype=np.float32))
-            yb = mx.array(np.ascontiguousarray(y_val[i:i + chunk_size], dtype=np.float32))
-            wb = mx.array(np.ascontiguousarray(w_val[i:i + chunk_size], dtype=np.float32))
-            pred = self.model(xb)
-            if self.is_prob5:
-                if self.raw_logits:
-                    elem = (
-                        mx.maximum(pred, 0.0)
-                        - pred * yb
-                        + mx.log1p(mx.exp(-mx.abs(pred)))
-                    )
-                    probs = mx.sigmoid(pred)
-                else:
-                    log_p = mx.maximum(mx.log(mx.maximum(pred, 1e-38)), -100.0)
-                    log_1mp = mx.maximum(mx.log(mx.maximum(1.0 - pred, 1e-38)), -100.0)
-                    elem = -(yb * log_p + (1.0 - yb) * log_1mp)
-                    probs = pred
-                per_row = mx.mean(elem, axis=-1)
-                # prob5_postprocess nested constraints
-                p0 = probs[:, 0]
-                p1 = mx.minimum(p0, probs[:, 1])
-                p2 = mx.minimum(p1, probs[:, 2])
-                p3 = mx.minimum(1.0 - p0, probs[:, 3])
-                p4 = mx.minimum(p3, probs[:, 4])
-                pp = mx.stack([p0, p1, p2, p3, p4], axis=-1)
-                p_eq = mx.sum(pp * eq_w, axis=-1) - 1.0
-                y_eq = mx.sum(yb * eq_w, axis=-1) - 1.0
-                ae = mx.sum(mx.abs(p_eq - y_eq))
-            else:
-                pred1 = pred.squeeze(-1)
-                per_row = mx.square(pred1 - yb)
-                ae = mx.sum(mx.abs(pred1 - yb))
-            l_chunk = mx.sum(per_row * wb)
-            w_chunk = mx.sum(wb)
-            mx.eval(l_chunk, w_chunk, ae)
-            loss_num += float(l_chunk.item())
-            w_tot += float(w_chunk.item())
-            ae_sum += float(ae.item())
+            end = min(i + chunk_size, nv)
+            xb = x_mx[i:end]
+            yb = y_mx[i:end]
+            wb = w_mx[i:end]
+            eval_fn = self._get_compiled_eval(end - i)
+            l_c, w_c, ae_c = eval_fn(xb, yb, wb)
+            mx.async_eval(l_c, w_c, ae_c)
+            l_chunks.append(l_c)
+            w_chunks.append(w_c)
+            ae_chunks.append(ae_c)
+
+        l_all = mx.stack(l_chunks)
+        w_all = mx.stack(w_chunks)
+        ae_all = mx.stack(ae_chunks)
+        mx.eval(l_all, w_all, ae_all)
+        loss_num = float(np.asarray(l_all, dtype=np.float64).sum())
+        w_tot = float(np.asarray(w_all, dtype=np.float64).sum())
+        ae_sum = float(np.asarray(ae_all, dtype=np.float64).sum())
         return loss_num / max(w_tot, 1e-12), 1000.0 * ae_sum / nv

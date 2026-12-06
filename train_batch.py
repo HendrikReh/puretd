@@ -21,20 +21,12 @@ Examples:
         --save money_60k.pt --eval-vs-random 200
 """
 
-# Pin BLAS / PyTorch threads BEFORE importing torch: collection workers
-# must be single-threaded.
-import os
-if "OMP_NUM_THREADS" not in os.environ:
-    os.environ["OMP_NUM_THREADS"] = "1"
-if "VECLIB_MAXIMUM_THREADS" not in os.environ:
-    os.environ["VECLIB_MAXIMUM_THREADS"] = "1"
-
 import argparse
+import os
 import sys
 import time
 
 import torch
-torch.set_num_threads(1)
 
 from c_api.puretd_py import BACKENDS as CAPI_BACKENDS, PLAY_BACKEND as DEFAULT_C_COLLECT_BACKEND
 from td_agent import TDAgent
@@ -44,12 +36,12 @@ from train_cli import (
 )
 from trainer import (DEFAULT_MAX_EPISODE_PLIES, CCollectUnavailable, Trainer,
                      _unique_ckpt_path, c_collect_fallbacks, c_collect_library,
-                     set_macos_qos_user_initiated)
+                     configure_master_torch_threads, set_macos_qos_user_interactive)
 from tools.metrics_log import (
     InterruptGuard, MetricsLogger, build_network_from_meta, load_resume_state,
     remove_resume_state, resume_sidecar_path, validate_resume_model_meta,
 )
-set_macos_qos_user_initiated()
+set_macos_qos_user_interactive()
 
 
 def c_collect_default_fallbacks(args, net, mode):
@@ -203,6 +195,29 @@ def _non_c_routing(args, oneply_cuda):
     return notes
 
 
+def resolve_default_pipeline_collect(args):
+    """Auto-enable `--pipeline-collect` on Apple Silicon MLX (`--device mlx`)
+    with `--workers > 1` unless `--no-pipeline-collect` or an incompatible
+    vectorized GPU collector was selected."""
+    if getattr(args, "pipeline_collect", False) and getattr(args, "no_pipeline_collect", False):
+        raise SystemExit(
+            "ERROR: --pipeline-collect and --no-pipeline-collect are mutually exclusive"
+        )
+    if (
+        not getattr(args, "pipeline_collect", False)
+        and not getattr(args, "no_pipeline_collect", False)
+        and str(getattr(args, "device", "cpu")) == "mlx"
+        and int(getattr(args, "workers", 1)) > 1
+        and not getattr(args, "vectorized_collect", False)
+    ):
+        args.pipeline_collect = True
+        return [
+            f"AUTO: --device mlx with --workers {args.workers} -> enabling "
+            f"--pipeline-collect (--no-pipeline-collect to disable)."
+        ]
+    return []
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Batch TD(0) self-play training for backgammon.",
@@ -265,7 +280,11 @@ def main():
                          help="Overlap worker collection of round N+1 with the "
                               "master training step of round N: workers see "
                               "one-round-stale weights. Requires --workers > 1; "
-                              "no-op otherwise.")
+                              "auto-enabled by default for --device mlx with "
+                              "--workers > 1.")
+    g_batch.add_argument("--no-pipeline-collect", action="store_true",
+                         help="Disable automatic --pipeline-collect when "
+                              "--device mlx and --workers > 1.")
     g_batch.add_argument("--max-episode-plies", type=int,
                          default=DEFAULT_MAX_EPISODE_PLIES, metavar="N",
                          help="Safety bound on self-play episode length, in "
@@ -369,10 +388,18 @@ def main():
                               "--oneply --device cuda the vectorized GPU "
                               "collector. --python-api "
                               "is the same flag (play_models.py's name).")
-    g_batch.add_argument("--c-collect-backend", choices=CAPI_BACKENDS,
+    g_batch.add_argument("--c-collect-backend", "--c-api-backend",
+                         dest="c_collect_backend",
+                         choices=CAPI_BACKENDS,
                          default=DEFAULT_C_COLLECT_BACKEND,
                          help="libpuretd_<backend>.so the C collection "
-                              "workers load (c_api/build.sh <backend>).")
+                              "workers load (c_api/build.sh <backend>; e.g. "
+                              "neon or cblas for Apple Accelerate AMX).")
+    g_batch.add_argument("--collect-batch-games", type=int, default=0,
+                         metavar="K",
+                         help="Cross-game lockstep batch size per worker for "
+                              "0-ply C collection (bgc_collect_batched; 0 = "
+                              "sequential per-worker games, e.g. 32 for AMX/cblas).")
     g_batch.add_argument("--save-every", type=int, default=0, metavar="N",
                          help="Checkpoint at the first round boundary on "
                               "or after every N episodes (effective "
@@ -410,6 +437,9 @@ def main():
                   else None)   # None -> gpu_context.VEC_SHARED_CONTEXT_DEFAULT
 
     apply_cubeful_money_upgrades(args)
+    configure_master_torch_threads(
+        args.device, pipeline_collect=args.pipeline_collect, workers=args.workers,
+    )
 
     if args.torch_seed is not None:
         torch.manual_seed(args.torch_seed)
@@ -435,6 +465,11 @@ def main():
     for note in resolve_cuda_oneply_collector(
             args, c_collect_default_fallbacks(args, net, mode)):
         print(note, flush=True)
+    for note in resolve_default_pipeline_collect(args):
+        print(note, flush=True)
+    configure_master_torch_threads(
+        args.device, pipeline_collect=args.pipeline_collect, workers=args.workers,
+    )
 
     # Equity output is unbounded. A high lr can blow up to NaN. SGD is
     # more sensitive than Adam.
@@ -592,6 +627,8 @@ def main():
                 resume_state_path=sidecar_path,
                 interrupt_guard=iguard,
                 resume_argv=sys.argv,
+                max_loss_history=0,
+                collect_batch_games=args.collect_batch_games,
             )
     except CCollectUnavailable as e:
         mlog.run_end(status="error", elapsed_s=round(time.perf_counter() - t0, 3), error=str(e))
@@ -626,9 +663,10 @@ def main():
         return
 
     eps_per_s = args.num_episodes / elapsed if elapsed > 0 else 0.0
+    total_batches = int(train_status.get("total_batches", len(losses)))
     print(
         f"Done in {elapsed:.1f}s ({eps_per_s:.1f} ep/s, "
-        f"{len(losses)} batches)"
+        f"{total_batches} batches)"
     )
 
     if resolved_save:
