@@ -68,7 +68,11 @@ Key targeted checks when touching sensitive areas:
 | When working on… | Read |
 |---|---|
 | Repo overview, current `best_models/` benchmarks, quick-start commands | [README.md](README.md) |
-| Apple Silicon training (`train_batch.py`, `train_prob5.py`, `--device mlx`, `threaded_collect.py`, flags, LR schedules) | [docs/training-guide.md](docs/training-guide.md) |
+| Documentation sitemap & Apple Silicon setup | [docs/README.md](docs/README.md) · [docs/getting-started.md](docs/getting-started.md) |
+| Apple Silicon training (`train_batch.py`, `train_prob5.py`, `--device mlx`, `--auto-resume`, SWA, `distill.py`) | [docs/training-guide.md](docs/training-guide.md) |
+| Super-Grandmaster 4-phase roadmap, Rust ExIt (`label_bank.rs`), L2-fit 5L-wide scaling | [docs/grandmaster-roadmap.md](docs/grandmaster-roadmap.md) |
+| Grandmaster Control Room web app (`tools/training_dashboard.py`, `tools/dashboard/`, SSE, Steering Advisor) | [docs/dashboard.md](docs/dashboard.md) |
+| Statistical power, Tier 1–3 promotion gates, `variance.py --backend neon`, NeonDojo deployment | [docs/evaluation-and-gates.md](docs/evaluation-and-gates.md) |
 | Multi-stage training curriculum (DMP → cubeless → cubeful / prob5) & production recipes | [experiments/retraining/README.md](experiments/retraining/README.md) |
 | C API (`libpuretd`), backends, ABI versioning, Prob5Jan, dice-luck VR, encoders | [c_api/README.md](c_api/README.md) |
 | Rust analysis engine architecture (`puretd-sys`, `puretd-nn`, `puretd-search`), `W`/`V` recursion, parity gates, Phase 6 cube-only 3-ply | [experiments/rust_nply/PLAN.md](experiments/rust_nply/PLAN.md) |

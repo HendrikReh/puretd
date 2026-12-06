@@ -11,7 +11,7 @@ import re
 import pytest
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-DOCS = sorted(REPO.glob("experiments/**/README.md")) + [REPO / "README.md"]
+DOCS = sorted(REPO.glob("experiments/**/README.md")) + sorted(REPO.glob("docs/**/*.md")) + [REPO / "README.md"]
 
 
 def _lines(p):
