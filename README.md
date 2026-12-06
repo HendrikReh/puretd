@@ -7,7 +7,7 @@
 
 A backgammon AI trained entirely through self-play [reinforcement learning](https://en.wikipedia.org/wiki/Reinforcement_learning). The core method is temporal-difference learning with a neural network over Tesauro's original feature encoding ([TD-Gammon](https://en.wikipedia.org/wiki/TD-Gammon)). Besides sampled Bellman backups, the trainer implements exact Bellman backups (1-ply backups), a step toward AlphaZero-style targets, with multiprocess and GPU training.
 
-The RL training pipeline covers 1-point matches (DMP) and money games (direct RL match-play training is in progress on the experimental `matchplay` branch). This fork (`HendrikReh/puretd`) also adds a native **Rust analysis engine (`rust/`)** for Apple Silicon Macs delivering bit-exact 0- to 2-ply expectimax, full **match play** (via `prob5` + Kazaross-XG2 MET + Janowski), and 14-core **truncated cubeful VR rollouts** for money and match play.
+The RL training pipeline covers 1-point matches (DMP) and money games (direct RL match-play training is in progress on the experimental `matchplay` branch). This fork (`HendrikReh/puretd`) also adds a native **Rust analysis engine (`rust/`)** for Apple Silicon Macs delivering bit-exact 0- to 2-ply expectimax, **cube-only 3-ply (`Analysis3PlyCube`)**, full **match play** (via `prob5` + Kazaross-XG2 MET + Janowski), and 14-core **truncated cubeful VR rollouts** for money and match play.
 
 **Key results:** A 563k-parameter network scores **+36.7 mEq/game** against gnubg 1-ply¹ (400k luck-adjusted games, 95% CI [+36.0, +37.5]) in cubeful money games. XG++ analysis of 1,000 self-play games gives this model a Performance Rating (PR) of **0.72** (95% CI [0.68, 0.76]).
 
@@ -19,12 +19,12 @@ To our knowledge this is the first open-source backgammon AI trained entirely th
 
 > **Apple Silicon fork.** This repository ([HendrikReh/puretd](https://github.com/HendrikReh/puretd)) forks [alexstrehl/puretd](https://github.com/alexstrehl/puretd) to add:
 > 1. Embeddable Rust analysis crates under [`rust/`](#rust-analysis-engine-apple-silicon) (`puretd-sys`, `puretd-nn`, `puretd-search`), zero-torch `BGNV` weight export (`tools/export_bgnv_stdlib.py`), and native macOS Accelerate support in `c_engine/bg_nply.c` for desktop study apps such as [NeonDojo](https://github.com/HendrikReh/neondojo).
-> 2. A native **Apple Silicon training & Super-Grandmaster ExIt stack** (`rust/puretd-capi-neon` + `c_api/backend_neon.c` for 41×–74× faster NEON self-play collection, in-process 14-core threading in [`threaded_collect.py`](threaded_collect.py), compiled Metal GPU training via [`mlx_trainer.py`](mlx_trainer.py) `--device mlx`, 14-core native Rust ExIt labeling via `label_bank.rs`, SWA checkpoint averaging, and bulletproof `SIGINT`/`SIGTERM` `--auto-resume`).
-> 3. The local **[Grandmaster Control Room](docs/dashboard.md)** web app (`tools/training_dashboard.py`) for visualizing the training pipeline, live telemetry, model Pareto comparison, steering diagnostics, and one-click pause/resume.
+> 2. A native **Apple Silicon training & Super-Grandmaster ExIt stack**: `rust/puretd-capi-neon` (`neon`, 41×–74× faster 0-ULP self-play) and Apple Accelerate AMX/SME (`cblas`, L2-tuned for `5L-wide`/`1024`-wide batches), ABI v6 zero-disk O(1) weight reload & atomic work-stealing, page-aligned double-buffered `mmap` arenas in [`threaded_collect.py`](threaded_collect.py), K-step compiled Metal GPU training with SLC-resident windowed gather via [`mlx_trainer.py`](mlx_trainer.py) (`--device mlx`), 14-core native Rust ExIt labeling via `label_bank.rs`, in-process Rust/NEON/Accelerate H2H (`play_batch_vr`), SWA checkpoint averaging, and bulletproof `SIGINT`/`SIGTERM` `--auto-resume`.
+> 3. The local **[Grandmaster Control Room](docs/dashboard.md)** web app (`tools/training_dashboard.py`) for visualizing the training pipeline, live telemetry, CPU/GPU job concurrency & DAG chaining, model Pareto comparison, steering diagnostics, and one-click pause/resume.
 >
-> Explore the full **[Documentation Hub](docs/README.md)** ([Getting Started](docs/getting-started.md) · [Training Guide](docs/training-guide.md) · [Grandmaster Roadmap](docs/grandmaster-roadmap.md) · [Control Room Web App](docs/dashboard.md) · [Evaluation & Gates](docs/evaluation-and-gates.md)). All upstream Python training scripts, C APIs, models, and paper reproductions remain intact.
+> Explore the full **[Documentation Hub](docs/README.md)** ([Getting Started](docs/getting-started.md) · [Training Guide](docs/training-guide.md) · [Grandmaster Roadmap](docs/grandmaster-roadmap.md) · [Control Room Web App](docs/dashboard.md) · [Evaluation & Gates](docs/evaluation-and-gates.md) · [Changelog](CHANGELOG.md)). All upstream Python training scripts, C APIs, models, and paper reproductions remain intact.
 
-[Models & Results](#current-models-and-results) · [Rust Analysis Engine](#rust-analysis-engine-apple-silicon) · [Apple Silicon Training](#apple-silicon-training-macos-arm64) · [Control Room](docs/dashboard.md) · [Docs Hub](docs/README.md) · [How It Works](#how-it-works) · [Quick Start](#quick-start) · [File Overview](#file-overview) · [Key Findings](#key-findings) · [Attribution](#attribution) · [License](#license)
+[Models & Results](#current-models-and-results) · [Rust Analysis Engine](#rust-analysis-engine-apple-silicon) · [Apple Silicon Training](#apple-silicon-training-macos-arm64) · [Control Room](docs/dashboard.md) · [Docs Hub](docs/README.md) · [Changelog](CHANGELOG.md) · [How It Works](#how-it-works) · [Quick Start](#quick-start) · [File Overview](#file-overview) · [Key Findings](#key-findings) · [Attribution](#attribution) · [License](#license)
 
 ## Current Models and Results
 
@@ -49,17 +49,17 @@ The [`rust/`](rust/Cargo.toml) workspace provides an embeddable, deterministic R
 | Crate | Responsibility |
 |-------|----------------|
 | [`rust/puretd-sys`](rust/puretd-sys/Cargo.toml) | Zero-alloc C FFI bindings to `c_engine/bg_engine.c`, board encoders, Janowski money-cube math, mmapped bearoff tables, and an opt-in `oracle` feature linking `libpuretd` for parity tests |
-| [`rust/puretd-nn`](rust/puretd-nn/Cargo.toml) | Format-2 `"BGNV"` weight loader, 0-ULP batch-invariant sparse k-list NEON forward pass with cube-only layer-0 sharing (`cols 196..199`), reusable `EvalScratch`, and `prob5` post-processing |
-| [`rust/puretd-search`](rust/puretd-search/Cargo.toml) | Pure-Rust 0- to 2-ply expectimax (`W`/`V` recursion, `expand21` cross-roll dedup, GNUbg-style `MoveFilter`), zero-alloc mmap bearoff store (`examples/build_bearoff.rs`), 32 MiB L2/SLC transposition cache, macOS P-core / all-core `rayon` pools + `CancelToken`, full **match play** (`prob5` + built-in 25×25 Kazaross-XG2 MET + recursive match Janowski), and 14-core **truncated cubeful VR rollouts** (`RolloutPreset::{Fast, Std, Deep}`) |
-| [`rust/puretd-capi-neon`](rust/puretd-capi-neon/Cargo.toml) | C-ABI `staticlib` exposing `puretd-nn` to `c_api/backend_neon.c` (`libpuretd_neon.so`) with process-wide `Arc<Model>` L2 weight sharing across threaded collectors |
-| [`rust/puretd-py`](rust/puretd-py/README.md) | Optional localized PyO3/maturin dev & benchmarking harness (`puretd_rs`) exposing `RustEngine` and `RustAgent(agents.Agent)` to `play_models.py --rust-api`, `variance.py --backend rust`, and `pytest` (excluded from core Cargo workspace builds) |
+| [`rust/puretd-nn`](rust/puretd-nn/Cargo.toml) | Format-2 `"BGNV"` weight loader (tiled 4×4 NEON packing), 0-ULP batch-invariant sparse/dense NEON forward pass (`MR=3` cube-only Layer-0 sharing across `cols 196..199`, adaptive L2 chunking up to `1024`-wide, unrolled output layers, fused NEON `LeakyRelu`/`Hardsigmoid`), reusable `EvalScratch`, and integer `prob5` board sanity masking |
+| [`rust/puretd-search`](rust/puretd-search/Cargo.toml) | Pure-Rust 0- to 2-ply expectimax + **cube-only 3-ply** (`AnalysisPreset::Analysis3PlyCube`), pure-Rust LUT board encoding, `expand21` cross-roll dedup, GNUbg-style `MoveFilter`, single-pass zero-alloc mmap bearoff store (`examples/build_bearoff.rs`), 32 MiB L2/SLC shared cache + 512 KiB thread-local cache, macOS P-core / all-core `rayon` pools + `CancelToken`, full **match play** (`prob5` + Kazaross-XG2 MET + recursive match Janowski), 14-core lockstep micro-batched **truncated cubeful VR rollouts** (`RolloutPreset::{Fast, Std, Deep}`), native VR match runner (`vr_match.rs`), and ExIt bank labeler (`examples/label_bank.rs`) |
+| [`rust/puretd-capi-neon`](rust/puretd-capi-neon/Cargo.toml) | C-ABI `staticlib` exposing `puretd-nn` (including `forward_cubeful_contexts_batch` and versioned O(1) reload) to `c_api/backend_neon.c` (`libpuretd_neon.so`) with process-wide `Arc<Model>` L2 weight sharing across threaded collectors |
+| [`rust/puretd-py`](rust/puretd-py/README.md) | Optional localized PyO3/maturin dev & benchmarking harness (`puretd_rs`) exposing `RustEngine`, `RustAgent(agents.Agent)`, and multi-threaded in-process `play_batch_vr` to `play_models.py --rust-api`, `variance.py --backend rust`, and `pytest` (excluded from core Cargo workspace builds) |
 
 ### Highlights & M4 Pro Performance
 
-- **All money & DMP modes:** `PROB` (DMP), `EQUITY` (cubeless money), `CUBEFUL` (cubeful money), `PROB5`, and `PROB5JAN` (money Janowski), verified against the C `ref` oracle (0/1-ply) and native `libbg_nply.so` (2-ply, max diff ≤ `1.73e-7`).
+- **All money & DMP modes + cube-only 3-ply:** `PROB` (DMP), `EQUITY` (cubeless money), `CUBEFUL` (cubeful money), `PROB5`, and `PROB5JAN` (money Janowski), verified against the C `ref` oracle (0/1-ply) and native `libbg_nply.so` (2-ply, max diff ≤ `1.73e-7`), plus Phase 6 `AnalysisPreset::Analysis3PlyCube` for deeper money and match cube decisions.
 - **First-class match play:** Single-forward multi-cube-value match `W`/`V` recursion using `prob5` + Kazaross-XG2 MET (pre- and post-Crawford, arbitrary scores up to 25-away) and match-safe bearoff routing (`ts_win_prob` / `exact_probs5`).
-- **Truncated cubeful VR rollouts (money & match):** Deterministic per-trial Xoshiro256\*\* RNG, `36×36` opening stratification with common random dice, exact unbiased 1-ply luck control variate (`87×–319×` variance reduction), streaming `on_progress` callbacks, and `< 5 ms` cancellation across all 14 M4 Pro cores (`10P + 4E`).
-- **Deterministic across cache & threads:** Fixed `0..21` `f64` roll accumulation, strict ascending trial-index reduction, and row-exact sparse NEON give 0-ULP cache, 10-thread expectimax, and 14-thread rollout invariance.
+- **Truncated cubeful VR rollouts (money & match):** Deterministic per-trial Xoshiro256\*\* RNG, `36×36` opening stratification with common random dice, exact unbiased 1-ply luck control variate (`87×–319×` variance reduction), lockstep micro-batched trials (`B ≤ 16`) + ply-1 cube sharing, streaming `on_progress` callbacks, and `< 5 ms` cancellation across all 14 M4 Pro cores (`10P + 4E`).
+- **Deterministic across cache & threads:** Fixed `0..21` `f64` roll accumulation, strict ascending trial-index/pair-index reduction, and row-exact sparse/dense NEON give 0-ULP cache, 10-thread expectimax, 14-thread rollout, and `play_batch_vr` invariance.
 
 | Workload (M4 Pro) | Result |
 |-------------------|--------|
@@ -97,11 +97,11 @@ Architecture details, parity gates, and optional gated 3-ply expectimax criteria
 
 On Apple Silicon Macs, PureTD uses a native training stack tuned for unified memory and heterogeneous P+E cores (measured on Mac mini M4 Pro, 10P + 4E cores, 64 GB RAM). See the **[Documentation Hub](docs/README.md)** for [Getting Started](docs/getting-started.md), the [Training Guide](docs/training-guide.md), the [Super-Grandmaster Roadmap](docs/grandmaster-roadmap.md), and the [Control Room Web App](docs/dashboard.md).
 
-- **NEON C-API collector (`--c-collect-backend neon`, default on arm64):** Bridges `rust/puretd-nn` into `c_api/libpuretd_neon.so` via `rust/puretd-capi-neon`, delivering **41×–74× faster** self-play collection than the scalar `ref` backend while remaining strictly 0-ULP batch-invariant (`row_exact=1`, adaptive `CHUNK_ROWS=72` for `max_dim >= 768` so 5L-wide stays L2-resident).
-- **In-process 14-core dynamic-chunked threading ([`threaded_collect.py`](threaded_collect.py), default on macOS):** Runs `bgc_collect` across an in-process thread pool (GIL released in C) sharing a single immutable `Arc<Model>` in M4 Pro's 16 MB L2 cache, using small dynamic work chunks (`<=64` eps 0-ply, `<=8` eps 1-ply; set `BG_COLLECT_CHUNK_EPS=4` for 5L+ 1-ply). Opt out with `BG_COLLECT_THREADS=0`.
-- **Compiled MLX GPU master step ([`mlx_trainer.py`](mlx_trainer.py), `--device mlx`):** Runs forward, loss, backward, gradient clipping (`--grad-clip`), and Adam (`bias_correction=True`) / SGD in compiled Metal graphs (`mx.compile`) for `train_batch.py`, `train_prob5.py`, and `tools/distill.py`.
-- **Bulletproof interruption & exact resume (`--auto-resume`, `--save-every-minutes`):** Graceful `SIGINT`/`SIGTERM` handlers atomically flush interrupt checkpoints plus `.resume.pt` sidecars (portable CPU ↔ MLX Adam state + exact LR schedule position) and `.partial.npz` banks in `label_bank.rs`.
-- **Local Control Room Web App ([`tools/training_dashboard.py`](tools/training_dashboard.py)):** Zero-dependency browser dashboard for pipeline DAG tracking, live SSE metrics, model Pareto comparison, Steering Advisor diagnostics, and one-click Save & Pause / Resume.
+- **NEON (`neon`, default) & Accelerate AMX/SME (`cblas`) C-API backends (ABI v6):** `rust/puretd-capi-neon` bridges `puretd-nn` into `c_api/libpuretd_neon.so` (**41×–74× faster** than scalar `ref`, strictly 0-ULP `row_exact=1`, adaptive L2 chunking for `512`/`768`/`1024`-wide), while `c_api/libpuretd_cblas.so` uses single-threaded Apple Accelerate AMX/SME (adaptive `CHUNK=128/256`, NEON ReLU epilogue, auto `--collect-batch-games 32` in 0-ply) for wide `768`/`1024` training batches. Both share L2-cached weights across threads with zero-disk O(1) `prewarm_weights` / `reload_version` and `bgc_backend_forward_cubeful2` Layer-0 sharing, compiled with `-mcpu=native` on Darwin arm64 (`PORTABLE=1` opts out).
+- **In-process threaded C collector ([`threaded_collect.py`](threaded_collect.py), default on macOS):** Runs `bgc_collect` / `bgc_collect_batched` / atomic work-stealing `bgc_collect_shared_counter` across an in-process thread pool (GIL released in C, 2 MB worker stacks, macOS QoS pinning) backed by 16 KiB page-aligned double-buffered `mmap` arenas and zero-`memmove` MLX indexing. Uses `14` workers on `<= 2.5 MB` `neon` models (`4L`) and recommends `9–10` P-cores on `> 3 MB` wide models (`5L-wide`/`1024`) or `cblas` so weights stay inside the 16 MiB P-cluster L2. Opt out with `BG_COLLECT_THREADS=0`.
+- **Compiled MLX Metal GPU master ([`mlx_trainer.py`](mlx_trainer.py), `--device mlx`):** Runs forward, loss, backward, gradient clipping (`--grad-clip`), and Adam (`bias_correction=True`) / SGD in compiled K-step Metal super-steps (`BG_MLX_SUPERSTEP_K=8`, `mx.compile(..., shapeless=True)` tail, SLC-resident windowed gather, zero-copy `mx.from_dlpack` arena ingestion) for `train_batch.py`, `train_prob5.py`, and GPU-resident `tools/distill.py`. Opt-in flags (`--epochs-per-round`, `--replay-rounds`, `--online-swa-tail`, `--amp-bf16`) unlock extra GPU utilization in 1-ply and distillation without changing default training semantics.
+- **Async checkpoints, bulletproof `--auto-resume` & ExIt resumption:** Non-blocking background `.pt` writers, graceful `SIGINT`/`SIGTERM` handlers atomically flushing `.resume.pt` sidecars (portable CPU ↔ MLX Adam state + exact LR schedule), and append-only `.partial.shards`/`.partial.npz` resume in `label_bank.rs` with per-worker 512 KiB L2 caches and trial-level tail work-splitting.
+- **Local Control Room Web App ([`tools/training_dashboard.py`](tools/training_dashboard.py)):** Zero-dependency browser dashboard for pipeline DAG tracking & chaining, CPU/GPU concurrent job scheduling, live SSE metrics, model Pareto comparison, Steering Advisor diagnostics, `utility`-QoS background `auto_eval`, and one-click Save & Pause / Resume.
 
 ![PureTD Grandmaster Control Room](docs/assets/dashboard-command-center.png)
 
@@ -116,7 +116,7 @@ On Apple Silicon Macs, PureTD uses a native training stack tuned for unified mem
 # One-time Apple Silicon setup (uv + Rust toolchain required)
 uv venv --python python3 .venv
 uv pip install --python .venv/bin/python numpy pytest torch mlx
-bash c_api/build.sh neon
+bash c_api/build.sh neon cblas ref
 
 # Example: cubeful 0-ply, cubeful 1-ply, or prob5 on M4 Pro (14 cores + MLX GPU, interrupt-safe)
 BG_ROUND_TIMING=1 .venv/bin/python train_batch.py --game-mode cubeful-money \
@@ -304,9 +304,10 @@ Prints architecture, parameter count, encoder, and output mode of a saved `.pt` 
 ### Tests
 
 ```bash
-pytest                                              # Python default tier (~8 min on 4 threads; no CUDA needed)
+pytest                                              # Python default tier (no CUDA; OMP/BLAS/VECLIB pinned to 4 threads)
 pytest --slow                                       # full Python suite (or BG_TESTS_SLOW=1)
 pytest tests/test_apple_silicon_pipeline.py         # Apple Silicon threaded C collector & MLX GPU parity
+pytest tests/test_perf_capi_fixes.py tests/test_perf_mlx_fixes.py tests/test_perf_eval_fixes.py
 cargo test --release --manifest-path rust/Cargo.toml  # Apple Silicon Rust engine & parity tests
 ```
 
@@ -314,20 +315,22 @@ cargo test --release --manifest-path rust/Cargo.toml  # Apple Silicon Rust engin
 
 | Path | Description |
 |------|-------------|
+| `CHANGELOG.md` | Release history, ABI v6 changes, and Apple Silicon performance milestones |
+| `AGENTS.md` | Agent repository guide: build commands, domain invariants, ABI lockstep rules, and Apple Silicon gotchas |
 | `docs/` | Structured Apple Silicon documentation hub ([Index](docs/README.md), [Getting Started](docs/getting-started.md), [Training Guide](docs/training-guide.md), [Grandmaster Roadmap](docs/grandmaster-roadmap.md), [Control Room Web App](docs/dashboard.md), [Evaluation & Gates](docs/evaluation-and-gates.md)) |
-| `tools/training_dashboard.py` & `tools/dashboard/` | Zero-dependency local Grandmaster Control Room web app (HTTP + SSE live metrics, DAG pipeline, Steering Advisor, Pareto comparison, Save & Pause / One-Click Resume) |
+| `tools/training_dashboard.py` & `tools/dashboard/` | Zero-dependency local Grandmaster Control Room web app (HTTP + SSE live metrics, DAG pipeline & chaining, CPU/GPU concurrency, Steering Advisor, Pareto comparison, Save & Pause / One-Click Resume) |
 | `tools/metrics_log.py` | Shared JSONL telemetry logger, atomic `.resume.pt` sidecars, portable CPU ↔ MLX Adam state, and `SIGINT`/`SIGTERM` `InterruptGuard` |
 | `tools/average_checkpoints.py` | Float64 SWA tail-checkpoint averager for `TDNetwork` and `ProbNetwork` |
-| `rust/puretd-search/examples/label_bank.rs` | 14-core native Rust ExIt position miner & `.npz` labeler (2-ply, 3-ply cube, VR rollouts, `--resume` `.partial.npz`) |
-| `threaded_collect.py` | In-process dynamic-chunked threaded C collector for Apple Silicon P+E cores (L2-shared `Arc<Model>`) |
-| `mlx_trainer.py` | Compiled MLX Metal GPU master trainers (`--device mlx`) for `TDNetwork`, `ProbNetwork`, and `distill.py` |
-| `rust/puretd-capi-neon/` | C-ABI `staticlib` bridging `puretd-nn` to `c_api/backend_neon.c` (`libpuretd_neon.so`) |
-| `rust/puretd-search/` | Pure-Rust 0–2 ply expectimax engine, mmap bearoff store, 32 MiB cache, P-core / all-core rayon, match play (`prob5` + Kazaross-XG2 MET + Janowski), and 14-core truncated cubeful VR rollouts |
-| `rust/puretd-py/` | Localized PyO3/maturin Python harness (`puretd_rs`) for `play_models.py --rust-api`, `variance.py --backend rust`, and `pytest`; see [`rust/puretd-py/README.md`](rust/puretd-py/README.md) |
-| `rust/puretd-nn/` | Format-2 `BGNV` loader and 0-ULP batch-invariant sparse k-list NEON forward pass |
+| `rust/puretd-search/examples/label_bank.rs` | 14-core native Rust ExIt position miner & `.npz` labeler (2-ply, 3-ply cube, VR rollouts, per-worker L2 cache, tail trial splitting, `--resume` `.partial.shards`/`.partial.npz`) |
+| `threaded_collect.py` | In-process threaded C collector for Apple Silicon P+E cores (L2-shared weights, 16 KiB `mmap` double-buffered arenas, ABI v6 O(1) reload & work-stealing) |
+| `mlx_trainer.py` | Compiled MLX Metal GPU master trainers (`--device mlx`, K-step super-steps, windowed gather, zero-copy `from_dlpack`, opt-in `--amp-bf16`/SWA/replay) for `TDNetwork`, `ProbNetwork`, and `distill.py` |
+| `rust/puretd-capi-neon/` | C-ABI `staticlib` bridging `puretd-nn` (including `forward_cubeful_contexts_batch` & versioned reload) to `c_api/backend_neon.c` (`libpuretd_neon.so`) |
+| `rust/puretd-search/` | Pure-Rust 0–2 ply expectimax + cube-only 3-ply (`Analysis3PlyCube`), mmap bearoff store, 32 MiB shared / 512 KiB local cache, P-core / all-core rayon, match play (`prob5` + Kazaross-XG2 MET + Janowski), native VR match runner (`vr_match.rs`), and 14-core lockstep micro-batched VR rollouts |
+| `rust/puretd-py/` | Localized PyO3/maturin Python harness (`puretd_rs`, incl. in-process `play_batch_vr`) for `play_models.py --rust-api`, `variance.py --backend rust`, and `pytest`; see [`rust/puretd-py/README.md`](rust/puretd-py/README.md) |
+| `rust/puretd-nn/` | Format-2 `BGNV` loader (tiled NEON pack) and 0-ULP batch-invariant sparse/dense NEON forward pass |
 | `rust/puretd-sys/` | C FFI bindings to `bg_engine.c`, encoders, bearoff/Janowski math, and opt-in `oracle` parity bindings |
 | `tools/export_bgnv_stdlib.py` | Pure-stdlib (zero-torch, zero-numpy) `.pt` → `BGNV` v2 binary exporter |
-| `experiments/rust_nply/PLAN.md` | Architecture specification, parity gates, and roadmap for the Apple Silicon Rust analysis engine |
+| `experiments/rust_nply/PLAN.md` | Architecture specification, parity gates, and Phase 6 cube-only 3-ply report for the Apple Silicon Rust analysis engine |
 | `backgammon_engine.py` | Board representation and move generation (Python) |
 | `encoding.py` | Perspective encoding (196 features) |
 | `model.py` | PyTorch network: configurable hidden layers, sigmoid/linear scalar output, or 5-output `prob5` head |
@@ -342,12 +345,12 @@ cargo test --release --manifest-path rust/Cargo.toml  # Apple Silicon Rust engin
 | `play_models.py` | Head-to-head evaluation with parallel workers |
 | `third_party_opponents/` | Opponent adapters: gnubg (game recording, `.mat` export, binary preflight), HedgeHog, Open Sage; see [`third_party_opponents/README.md`](third_party_opponents/README.md) |
 | `tools/describe_model.py` | Print architecture and training info of a saved `.pt` model |
-| `tools/collect_positions.py` | Self-play position banks (`.npz`) for distillation via the trainers' episode collectors |
-| `tools/distill.py` | Distil a student net from a teacher's 0-ply labels on collected position banks |
+| `tools/collect_positions.py` | Self-play position banks (`.npz`) for distillation via single-round progressive assembly |
+| `tools/distill.py` | Distil a student net from teacher 0-ply or ExIt `.npz` labels (GPU-resident MLX / PyTorch fused Adam, async autosave) |
 | `tools/gpu_eval_server_validity.py` | Validity checks for the `prob5` GPU eval server (requires CUDA) |
-| `c_engine/` | C move generation (~20× faster) and `bg_nply.c` 2-ply value reference (with macOS Accelerate support) |
+| `c_engine/` | C move generation (`CompactBoard`/bitmask DFS, LUT+NEON `encode_state`, `-O3 -mcpu=native`) and `bg_nply.c` 2-ply value reference (with macOS Accelerate support) |
 | `c_inference/` | C loader and forward pass for exported weights (`nn_eval.c/h`, `prob5` included) |
-| `c_api/` | PureTD C API (`libpuretd`): 0/1-ply checker play, money cube, self-play, Python binding; see [`c_api/README.md`](c_api/README.md) |
+| `c_api/` | PureTD C API (`libpuretd`, ABI v6): 0/1-ply checker play, money cube, self-play (`neon`, Accelerate `cblas`, `simd`, `ref`), Python binding; see [`c_api/README.md`](c_api/README.md) |
 | `experiments/benchmarks/` | Single-core per-decision compute benchmarks (PureTD vs official gnubg binary vs Open Sage); see [`experiments/benchmarks/README.md`](experiments/benchmarks/README.md) |
 | `experiments/gpu_1ply_bench/` | GPU 1-ply training collector: topology/VRAM benchmark and NVIDIA setup; see [`experiments/gpu_1ply_bench/README.md`](experiments/gpu_1ply_bench/README.md) |
 | `experiments/retraining/` | Training recipe for the current `best_models/` (chain order, leg sizes, LR schedules) |
@@ -364,13 +367,13 @@ Paper tables → code, commands, and results: [EXPERIMENTS.md](EXPERIMENTS.md).
 
 ## TODO
 
-- Evaluate optional gated 3-ply expectimax in `rust/puretd-search` against a contact+cube position-PR benchmark
 - Extend direct self-play RL training to match play (work in progress on upstream branch `matchplay`)
-- Replace 1-ply training targets with deeper lookahead (AlphaZero-style MCTS or Jacob Hilton's "amplified" equity estimator)
+- Scale Super-Grandmaster ExIt cycles (2-ply / 3-ply cube / VR rollout banks distilled into `5L-wide` nets)
+- Evaluate an optional unified-memory MLX GPU eval server for `5L-wide`/`1024`-wide 1-ply training inference
 
 ## Attribution
 
-PureTD, its training pipeline, models, and paper were written by **Alexander Strehl** ([alexstrehl/puretd](https://github.com/alexstrehl/puretd)), with coding assistance from Claude (Anthropic). The Apple Silicon Rust analysis engine (`rust/`, `tools/export_bgnv_stdlib.py`, macOS Accelerate `bg_nply` support) and Apple Silicon training pipeline (`rust/puretd-capi-neon`, `threaded_collect.py`, `mlx_trainer.py`) in this fork are maintained by **Hendrik Reh**.
+PureTD, its training pipeline, models, and paper were written by **Alexander Strehl** ([alexstrehl/puretd](https://github.com/alexstrehl/puretd)), with coding assistance from Claude (Anthropic). The Apple Silicon Rust analysis engine (`rust/`, `tools/export_bgnv_stdlib.py`, macOS Accelerate `bg_nply` support), Apple Silicon training stack (`rust/puretd-capi-neon`, `c_api/backend_cblas.c`, `threaded_collect.py`, `mlx_trainer.py`), and Grandmaster Control Room (`tools/training_dashboard.py`) in this fork are maintained by **Hendrik Reh**.
 
 Inspired by and references:
 - **Øystein Schønning-Johansen**: discussions, bugs found in the backgammon engine, and the conceptual fix treating cube actions as state transitions
