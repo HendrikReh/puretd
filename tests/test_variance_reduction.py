@@ -10,20 +10,21 @@ from c_api import puretd_py as P
 from experiments.head_to_head import variance as V
 from model import ProbNetwork, TDNetwork
 
+BACKEND = P.PLAY_BACKEND
 DICE = [(a, b) for a in range(1, 7) for b in range(a, 7)]
 WEIGHTS = np.array([1 if a == b else 2 for a, b in DICE]) / 36
 
 
 @pytest.fixture(scope="module")
 def engines():
-    P.ensure_lib("simd")
+    P.ensure_lib(BACKEND)
     models = []
     for seed in (3, 9):
         torch.manual_seed(seed)
         models.append(ProbNetwork(hidden_sizes=[12, 8]))
     torch.manual_seed(17)
     models.append(TDNetwork(hidden_sizes=[12], output_mode="equity"))
-    es = [P.Engine(m, "simd") for m in models]
+    es = [P.Engine(m, BACKEND) for m in models]
     yield es
     for e in es:
         e.close()
@@ -97,7 +98,7 @@ def test_correction_matches_record_replay_and_does_not_change_game(engines, ever
     a, b, _ = engines
     ref = engines[reference_index]
     opts = P.game_opts(cubeful=False)
-    r0, r1 = P.Rng(41, "simd"), P.Rng(41, "simd")
+    r0, r1 = P.Rng(41, BACKEND), P.Rng(41, BACKEND)
     base, records0 = P.play_game(a, b, opts, r0, record=True)
     vr, records1 = P.play_game(a, b, opts, r1, record=True, reference=ref, vr_every=every)
     assert len(records0) == len(records1)
@@ -130,7 +131,7 @@ def test_selfplay_pairs_cancel_raw_and_adjusted(engines):
 
 def test_invalid_modes_and_intervals_fail_before_play(engines):
     a, b, ref = engines
-    rng = P.Rng(9, "simd")
+    rng = P.Rng(9, BACKEND)
     before = rng.getstate()
     with pytest.raises(ValueError, match="cubeless money"):
         P.play_game(a, b, P.game_opts(cubeful=True), rng, reference=ref)
@@ -216,12 +217,12 @@ def test_capped_target_is_clipped_before_subtracting_luck():
 
 @pytest.fixture(scope="module")
 def cubeful_engines():
-    P.ensure_lib("simd")
+    P.ensure_lib(BACKEND)
     torch.manual_seed(170)
     ref = P.Engine(TDNetwork(hidden_sizes=[12], encoder_name="cubeful_perspective196",
-                             output_mode="equity"), "simd")
-    a = P.Engine(str(V.DEFAULT_CF_4L), "simd")
-    b = P.Engine(str(V.DEFAULT_CF_3L), "simd")
+                             output_mode="equity"), BACKEND)
+    a = P.Engine(str(V.DEFAULT_CF_4L), BACKEND)
+    b = P.Engine(str(V.DEFAULT_CF_3L), BACKEND)
     yield a, b, ref
     for e in (a, b, ref):
         e.close()
@@ -255,10 +256,10 @@ def test_cubeful_dice_values_route_bearoff_like_best_move(owner):
     # successors exactly as the engine's own move choice does.
     from modes import MatchState, CubeOwner
     try:
-        e = P.Engine(str(V.DEFAULT_CF_4L), "simd", bearoff=True)
+        e = P.Engine(str(V.DEFAULT_CF_4L), BACKEND, bearoff=True)
     except FileNotFoundError as exc:
         pytest.skip(f"bearoff tables not built: {exc}")
-    plain = P.Engine(str(V.DEFAULT_CF_4L), "simd")
+    plain = P.Engine(str(V.DEFAULT_CF_4L), BACKEND)
     try:
         points = [0] * 24
         points[2], points[4], points[7] = 3, 4, 2       # White: 2 checkers outside home
@@ -303,7 +304,7 @@ def test_cubeful_game_phase_units_and_full_replay(cubeful_engines, jacoby, every
     # Deterministic seed bank exercises actual production cube policies.
     for seed in range(12):
         opts = P.game_opts(cubeful=True, jacoby=jacoby)
-        r0, r1 = P.Rng(seed, "simd"), P.Rng(seed, "simd")
+        r0, r1 = P.Rng(seed, BACKEND), P.Rng(seed, BACKEND)
         base, records0 = P.play_game(a, b, opts, r0, record=True)
         vr, records = P.play_game(a, b, opts, r1, record=True, reference=ref, vr_every=every)
         assert r0.getstate() == r1.getstate()
@@ -417,7 +418,7 @@ def test_python_roll_hook_matches_native_game(engines, cubeful_engines, cubeful,
     a, b, ref = cubeful_engines if cubeful else engines
     aw, ab = P.CAgent(None, engine=a), P.CAgent(None, engine=b)
     for seed in (7, 19, 41):
-        r0, r1, rc = [P.Rng(seed, "simd") for _ in range(3)]
+        r0, r1, rc = [P.Rng(seed, BACKEND) for _ in range(3)]
         base, base_obs = observed_game(aw, ab, r0, cubeful, jacoby, record_moves=True)
         rec, obs = observed_game(aw, ab, r1, cubeful, jacoby, ref, every, record_moves=True)
         native, _ = P.play_game(a, b, P.game_opts(cubeful=cubeful, jacoby=jacoby),
@@ -458,7 +459,7 @@ def test_live_gnubg_two_ply_variance_chunk(cubeful):
     assert provenance['version'] == '1.08.003'
     model = V.DEFAULT_CF_4L if cubeful else V.DEFAULT_4L
     path = P.export_bin(str(model))
-    runner = ExternalRunner([path, 'gnubg-ext', path], 'simd', 1, cubeful, True, 2)
+    runner = ExternalRunner([path, 'gnubg-ext', path], BACKEND, 1, cubeful, True, 2)
     try:
         c0 = time.process_time()
         _, d = runner.chunk((20261031, 0, 1), V.pair_seed)
@@ -486,7 +487,7 @@ def test_correction_uses_only_pre_roll_state_at_one_ply(engines, cubeful_engines
     a, b, ref = cubeful_engines if cubeful else engines
     opts = P.game_opts(cubeful=cubeful, plies_white=plies[0], plies_black=plies[1])
     for seed in (5, 23):
-        r0, r1 = P.Rng(seed, "simd"), P.Rng(seed, "simd")
+        r0, r1 = P.Rng(seed, BACKEND), P.Rng(seed, BACKEND)
         base, records0 = P.play_game(a, b, opts, r0, record=True)
         vr, records = P.play_game(a, b, opts, r1, record=True, reference=ref)
         assert r0.getstate() == r1.getstate()
@@ -515,7 +516,7 @@ def test_chunk_plays_native_sides_at_their_ply(engines):
         for leg, (w, bl, pw, pb) in enumerate(((a, b, 1, 0), (b, a, 0, 1))):
             res, _ = P.play_game(w, bl, P.game_opts(cubeful=False, plies_white=pw,
                                                     plies_black=pb),
-                                 P.Rng(V.pair_seed(8, pid), "simd"), reference=ref)
+                                 P.Rng(V.pair_seed(8, pid), BACKEND), reference=ref)
             sign = 1 if leg == 0 else -1
             assert d["luck"][i, leg] == pytest.approx(sign * res["luck_white"], abs=1e-12)
             assert d["turns"][i, leg] == res["n_turns"]

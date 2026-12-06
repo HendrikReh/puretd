@@ -81,7 +81,8 @@ def _load_c_agent(path: str, oneply: bool = False, twoply_k: int = 0,
         raise ValueError("the C API plays 0- and 1-ply sides only (2-ply: "
                          "--twoply-k)")
     from c_api.puretd_py import CAgent, KIND_PROB5, play_backend
-    agent = CAgent(path, plies=1 if oneply else 0, backend=play_backend(backend))
+    agent = CAgent(_export_c_bin_fast(path), plies=1 if oneply else 0,
+                   backend=play_backend(backend))
     if agent.kind == KIND_PROB5 and bf16:
         agent.engine.close()
         raise ValueError("the C API is fp32 only (--bf16)")
@@ -109,7 +110,8 @@ def _load_c_janowski(path: str, oneply: bool = False, backend: str = None,
         raise ValueError(f"janowski-c: requires a prob5 checkpoint (got {path})")
     from c_api.puretd_py import CAgent, play_backend
     x_env = os.environ.get("JANOWSKI_X", "")
-    return CAgent(path, plies=1 if oneply else 0, backend=play_backend(backend),
+    return CAgent(_export_c_bin_fast(path), plies=1 if oneply else 0,
+                  backend=play_backend(backend),
                   janowski=True,
                   x=float(x_env) if x_env else None,
                   board_sanity=board_sanity_from_env("JANOWSKI_BOARD_SANITY", True),
@@ -662,6 +664,206 @@ def _seed_worker_rng():
     random.seed(int.from_bytes(os.urandom(16), "little"))
 
 
+def _export_c_bin_fast(path: str, out_dir: str | None = None,
+                       cache: dict | None = None) -> str:
+    """Export a .pt checkpoint to a format-2 BGNV .bin file using the
+    zero-torch stdlib exporter when possible, falling back to export_bin."""
+    if not isinstance(path, str) or path.lower().endswith(".bin") or not os.path.isfile(path):
+        return path
+    abs_p = os.path.abspath(path)
+    if cache is not None and abs_p in cache:
+        return cache[abs_p]
+    stem = os.path.splitext(os.path.basename(abs_p))[0]
+    if out_dir is not None:
+        out_path = os.path.join(out_dir, f"{stem}_{len(cache) if cache is not None else 0}.bin")
+    else:
+        from c_api.puretd_py import _private_export_path
+        out_path = _private_export_path(stem)
+    try:
+        from tools.export_bgnv_stdlib import export_pt_to_bgnv
+        export_pt_to_bgnv(abs_p, out_path)
+    except Exception:
+        from c_api.puretd_py import export_bin
+        out_path = export_bin(abs_p)
+    if cache is not None:
+        cache[abs_p] = out_path
+    return out_path
+
+
+def _preexport_c_side(spec: str, spec_type: str, *, c_api: bool,
+                      out_dir: str, cache: dict) -> str:
+    """Pre-export a C-API checkpoint side once in the parent so workers open
+    the .bin directly without repeating torch load + weight export."""
+    if spec_type == "model" and c_api:
+        return _export_c_bin_fast(spec, out_dir=out_dir, cache=cache)
+    if spec_type == "janowski-c" or (spec_type == "janowski" and c_api):
+        pfx, raw = spec.split(":", 1)
+        return f"{pfx}:{_export_c_bin_fast(raw, out_dir=out_dir, cache=cache)}"
+    return spec
+
+
+def _plan_dynamic_chunks(total_units: int, workers: int,
+                         max_chunk: int = 250) -> list:
+    """Split ``total_units`` into guided/tapering ``(start, count)`` chunks.
+
+    Starts with larger chunks (capped at ``max_chunk``) and tapers down to
+    size 1 at the tail so fast P-cores absorb straggler work from slower
+    E-cores while preserving contiguous global index coverage.
+    """
+    if total_units <= 0:
+        return []
+    if workers <= 1 or total_units <= 1:
+        return [(0, total_units)]
+    chunks = []
+    pos = 0
+    remaining = total_units
+    denom = max(2 * workers, 2)
+    while remaining > 0:
+        sz = min(max_chunk, max(1, (remaining + denom - 1) // denom))
+        chunks.append((pos, sz))
+        pos += sz
+        remaining -= sz
+    return chunks
+
+
+_WORKER_AGENTS = None
+
+
+def _close_worker_agents():
+    global _WORKER_AGENTS
+    agents = _WORKER_AGENTS
+    _WORKER_AGENTS = None
+    if agents is None:
+        return
+    for ag in agents:
+        if ag is not None and hasattr(ag, "close"):
+            try:
+                ag.close()
+            except Exception:
+                pass
+        elif ag is not None and getattr(ag, "_server", None) is not None:
+            try:
+                ag._server.close()
+            except Exception:
+                pass
+        elif ag is not None and hasattr(ag, "engine"):
+            try:
+                ag.engine.close()
+            except Exception:
+                pass
+
+
+def _init_match_worker(worker_cfg):
+    """Pool initializer: seed RNG and build both side agents once per worker."""
+    global _WORKER_AGENTS
+    import atexit
+    _seed_worker_rng()
+    os.environ["OMP_NUM_THREADS"] = "1"
+    if "torch" in sys.modules:
+        sys.modules["torch"].set_num_threads(1)
+    (model1_path, model2_path, model1_type, model2_type, plies, sage_plies,
+     cubeless_money, cubeful, oneply1, oneply2, twoply_k1, twoply_k2, bf16,
+     c_api, c_api_backend, rust_api, plies1, plies2, rust_preset,
+     rust_threads, rust_cache_mb) = worker_cfg
+    agent1 = _build_side(
+        model1_path, model1_type, plies=plies, sage_plies=sage_plies,
+        cubeless_money=cubeless_money, cubeful=cubeful,
+        oneply=oneply1, twoply_k=twoply_k1, bf16=bf16,
+        c_api=c_api, c_api_backend=c_api_backend,
+        rust_api=rust_api, side_plies=plies1, rust_preset=rust_preset,
+        rust_threads=rust_threads, rust_cache_mb=rust_cache_mb,
+    )
+    try:
+        agent2 = _build_side(
+            model2_path, model2_type, plies=plies, sage_plies=sage_plies,
+            cubeless_money=cubeless_money, cubeful=cubeful,
+            oneply=oneply2, twoply_k=twoply_k2, bf16=bf16,
+            c_api=c_api, c_api_backend=c_api_backend,
+            rust_api=rust_api, side_plies=plies2, rust_preset=rust_preset,
+            rust_threads=rust_threads, rust_cache_mb=rust_cache_mb,
+        )
+    except BaseException:
+        _WORKER_AGENTS = (agent1, None)
+        _close_worker_agents()
+        raise
+    _WORKER_AGENTS = (agent1, agent2)
+    atexit.register(_close_worker_agents)
+
+
+def _run_match_games(agent1, agent2, num_games, *, cubeful, jacoby,
+                     extreme_threshold, paired, cube_cap):
+    """Play ``num_games`` games (independent or paired-dice) between two agents."""
+    a1_wins = 0
+    a2_wins = 0
+    a1_equity = 0
+    per_game = []
+    extremes = []
+    capture_extremes = extreme_threshold > 0 and cubeful
+    if paired is None:
+        for _ in range(num_games):
+            signed, rec = _play_one_signed(
+                agent1, agent2, cubeful, jacoby, record=capture_extremes,
+                cube_cap=cube_cap,
+            )
+            if signed > 0:
+                a1_wins += 1
+            else:
+                a2_wins += 1
+            a1_equity += signed
+            per_game.append(signed)
+            if capture_extremes and abs(signed) >= extreme_threshold:
+                extremes.append((signed, rec))
+        return a1_wins, a2_wins, a1_equity, per_game, extremes, None
+
+    # Paired dice: games come in pairs (2p, 2p+1) that share one dice
+    # stream (pair seed = f(run base, global pair index)). agent1 sits
+    # WHITE in the first game and BLACK in the second, so the opening
+    # roll and every later roll k go to the other net in the mirror
+    # game. Each game is a fair game on its own.
+    seed_base, pair_start = paired
+    assert num_games % 2 == 0, num_games
+    diag = {"pair_id": [], "a1_is_white": [], "n_rolls": [],
+            "cube_value": [], "ended_by_drop": []}
+    for p in range(num_games // 2):
+        pid = pair_start + p
+        seed = pair_seed(seed_base, pid)
+        for a1_white in (True, False):
+            stream = DiceStream(seed)
+            st = {}
+            signed, rec = _play_one_signed(
+                agent1, agent2, cubeful, jacoby, record=capture_extremes,
+                a1_is_white=a1_white, dice_rng=stream, stats=st,
+                cube_cap=cube_cap,
+            )
+            if signed > 0:
+                a1_wins += 1
+            else:
+                a2_wins += 1
+            a1_equity += signed
+            per_game.append(signed)
+            diag["pair_id"].append(pid)
+            diag["a1_is_white"].append(a1_white)
+            diag["n_rolls"].append(stream.n_dice // 2)
+            diag["cube_value"].append(st["cube_value"])
+            diag["ended_by_drop"].append(st["ended_by_drop"])
+            if capture_extremes and abs(signed) >= extreme_threshold:
+                extremes.append((signed, rec))
+    return a1_wins, a2_wins, a1_equity, per_game, extremes, diag
+
+
+def _play_matches_chunk(task):
+    """Pool worker task: execute one dynamic chunk using persistent worker agents."""
+    chunk_idx, num_games, paired, cubeful, jacoby, extreme_threshold, cube_cap = task
+    agent1, agent2 = _WORKER_AGENTS
+    res = _run_match_games(
+        agent1, agent2, num_games,
+        cubeful=cubeful, jacoby=jacoby,
+        extreme_threshold=extreme_threshold,
+        paired=paired, cube_cap=cube_cap,
+    )
+    return (chunk_idx, *res)
+
+
 def _play_matches_worker(args):
     """Pool worker: build both sides and play `num_games` games."""
     os.environ["OMP_NUM_THREADS"] = "1"
@@ -695,68 +897,22 @@ def _play_matches_worker(args):
             rust_api=rust_api, side_plies=plies2, rust_preset=rust_preset,
             rust_threads=rust_threads, rust_cache_mb=rust_cache_mb,
         )
-
-        a1_wins = 0
-        a2_wins = 0
-        a1_equity = 0
-        per_game = []
-        extremes = []
-        capture_extremes = extreme_threshold > 0 and cubeful
-        if paired is None:
-            for _ in range(num_games):
-                signed, rec = _play_one_signed(
-                    agent1, agent2, cubeful, jacoby, record=capture_extremes,
-                    cube_cap=cube_cap,
-                )
-                if signed > 0:
-                    a1_wins += 1
-                else:
-                    a2_wins += 1
-                a1_equity += signed
-                per_game.append(signed)
-                if capture_extremes and abs(signed) >= extreme_threshold:
-                    extremes.append((signed, rec))
-            return a1_wins, a2_wins, a1_equity, per_game, extremes, None
-
-        # Paired dice: games come in pairs (2p, 2p+1) that share one dice
-        # stream (pair seed = f(run base, global pair index)). agent1 sits
-        # WHITE in the first game and BLACK in the second, so the opening
-        # roll and every later roll k go to the other net in the mirror
-        # game. Each game is a fair game on its own.
-        seed_base, pair_start = paired
-        assert num_games % 2 == 0, num_games
-        diag = {"pair_id": [], "a1_is_white": [], "n_rolls": [],
-                "cube_value": [], "ended_by_drop": []}
-        for p in range(num_games // 2):
-            pid = pair_start + p
-            seed = pair_seed(seed_base, pid)
-            for a1_white in (True, False):
-                stream = DiceStream(seed)
-                st = {}
-                signed, rec = _play_one_signed(
-                    agent1, agent2, cubeful, jacoby, record=capture_extremes,
-                    a1_is_white=a1_white, dice_rng=stream, stats=st,
-                    cube_cap=cube_cap,
-                )
-                if signed > 0:
-                    a1_wins += 1
-                else:
-                    a2_wins += 1
-                a1_equity += signed
-                per_game.append(signed)
-                diag["pair_id"].append(pid)
-                diag["a1_is_white"].append(a1_white)
-                diag["n_rolls"].append(stream.n_dice // 2)
-                diag["cube_value"].append(st["cube_value"])
-                diag["ended_by_drop"].append(st["ended_by_drop"])
-                if capture_extremes and abs(signed) >= extreme_threshold:
-                    extremes.append((signed, rec))
-        return a1_wins, a2_wins, a1_equity, per_game, extremes, diag
+        return _run_match_games(
+            agent1, agent2, num_games,
+            cubeful=cubeful, jacoby=jacoby,
+            extreme_threshold=extreme_threshold,
+            paired=paired, cube_cap=cube_cap,
+        )
     finally:
         for ag in (agent1, agent2):
             if ag is not None and hasattr(ag, "close"):
                 try:
                     ag.close()
+                except Exception:
+                    pass
+            elif ag is not None and hasattr(ag, "engine"):
+                try:
+                    ag.engine.close()
                 except Exception:
                     pass
 
@@ -876,6 +1032,7 @@ def _play_matches_parallel_ex(
     bf16=False, paired_dice=False, cube_cap=None, c_api=False,
     c_api_backend=None, rust_api=False, plies1=None, plies2=None,
     rust_preset=None, rust_threads=None, rust_cache_mb=32,
+    _seed_base=None,
 ):
     """:func:`play_matches_parallel` plus a 6th element: ``None`` for
     independent games, or, with ``paired_dice``, a dict of per-game
@@ -883,10 +1040,14 @@ def _play_matches_parallel_ex(
     ``n_rolls``, ``cube_value``, ``ended_by_drop``) aligned with
     ``per_game``, where games ``2p`` and ``2p+1`` form pair ``p``.
 
-    Paired dice needs an even ``num_games``. Pairs are split across
-    workers (each worker gets a contiguous range of global pair indices)
-    and every worker's games are appended in pair order.
+    Paired dice needs an even ``num_games``. Work is dispatched in dynamic
+    tapering chunks via ``imap_unordered`` (eliminating E-core stragglers on
+    heterogeneous Apple Silicon CPUs) and reassembled in exact deterministic
+    chunk / global pair index order.
     """
+    import tempfile
+
+    workers = max(1, int(workers))
     if paired_dice:
         if num_games % 2:
             raise ValueError(
@@ -894,45 +1055,60 @@ def _play_matches_parallel_ex(
                 f"(got {num_games})")
         # High-entropy per-run base: distinct pairs across chunks, workers
         # and machines even when the same command is replayed everywhere.
-        seed_base = os.urandom(16).hex()
+        seed_base = _seed_base if _seed_base is not None else os.urandom(16).hex()
         n_pairs = num_games // 2
-        base_p = n_pairs // workers
-        rem_p = n_pairs % workers
-        pair_counts = [base_p + (1 if i < rem_p else 0) for i in range(workers)]
-        game_counts = [2 * n for n in pair_counts]
-        starts, acc = [], 0
-        for n in pair_counts:
-            starts.append(acc)
-            acc += n
-        paired_args = [(seed_base, st) for st in starts]
+        chunks = _plan_dynamic_chunks(n_pairs, workers, max_chunk=250)
+        chunk_tasks = [
+            (idx, 2 * cnt, (seed_base, st), cubeful, jacoby,
+             extreme_threshold, cube_cap)
+            for idx, (st, cnt) in enumerate(chunks)
+        ]
     else:
-        # Split games across workers
-        base = num_games // workers
-        remainder = num_games % workers
-        game_counts = [base + (1 if i < remainder else 0) for i in range(workers)]
-        paired_args = [None] * workers
-
-    args_list = [
-        (model1_path, model2_path, n, model1_type, model2_type, plies,
-         sage_plies, cubeless_money, cubeful, jacoby, oneply1, oneply2,
-         twoply_k1, twoply_k2, extreme_threshold, bf16, pa, cube_cap,
-         c_api, c_api_backend, rust_api, plies1, plies2, rust_preset,
-         rust_threads, rust_cache_mb)
-        for n, pa in zip(game_counts, paired_args)
-    ]
+        chunks = _plan_dynamic_chunks(num_games, workers, max_chunk=500)
+        chunk_tasks = [
+            (idx, cnt, None, cubeful, jacoby, extreme_threshold, cube_cap)
+            for idx, (_, cnt) in enumerate(chunks)
+        ]
 
     if cubeful and "gnubg-nn" in (model1_type, model2_type):
         from third_party_opponents.gnubg.gnubg_nn_agent import warn_gnubg_nn_cubeful
         warn_gnubg_nn_cubeful()     # here, not once per worker
+
+    effective_workers = max(1, min(workers, len(chunk_tasks)))
     ctx = mp.get_context('spawn')
     start_time = time.time()
-    with ctx.Pool(workers, initializer=_seed_worker_rng) as pool:
-        results = pool.map(_play_matches_worker, args_list)
-        # close+join so workers exit normally and atexit runs (gnubg
-        # close). The with-block alone would terminate() and skip it.
-        pool.close()
-        pool.join()
+    ordered = [None] * len(chunk_tasks)
+    with tempfile.TemporaryDirectory(prefix="puretd_hh_bin_") as bin_dir:
+        export_cache = {}
+        worker_m1 = (
+            model1_path if rust_api
+            else _preexport_c_side(model1_path, model1_type, c_api=c_api,
+                                   out_dir=bin_dir, cache=export_cache)
+        )
+        worker_m2 = (
+            model2_path if rust_api
+            else _preexport_c_side(model2_path, model2_type, c_api=c_api,
+                                   out_dir=bin_dir, cache=export_cache)
+        )
+        worker_cfg = (
+            worker_m1, worker_m2, model1_type, model2_type, plies, sage_plies,
+            cubeless_money, cubeful, oneply1, oneply2, twoply_k1, twoply_k2,
+            bf16, c_api, c_api_backend, rust_api, plies1, plies2, rust_preset,
+            rust_threads, rust_cache_mb,
+        )
+        with ctx.Pool(
+            effective_workers,
+            initializer=_init_match_worker,
+            initargs=(worker_cfg,),
+        ) as pool:
+            for item in pool.imap_unordered(_play_matches_chunk, chunk_tasks, chunksize=1):
+                ordered[item[0]] = item[1:]
+            # close+join so workers exit normally and atexit runs (gnubg
+            # close). The with-block alone would terminate() and skip it.
+            pool.close()
+            pool.join()
 
+    results = ordered
     elapsed = time.time() - start_time
     total_a1 = sum(r[0] for r in results)
     total_a2 = sum(r[1] for r in results)
@@ -945,7 +1121,7 @@ def _play_matches_parallel_ex(
     for r in results:
         extremes.extend(r[4])
     print(f"  {num_games} games completed in {elapsed:.1f}s "
-          f"({num_games/elapsed:.0f} games/sec, {workers} workers"
+          f"({num_games/max(elapsed, 1e-9):.0f} games/sec, {workers} workers"
           f"{', paired dice' if paired_dice else ''})")
 
     diag = None
@@ -1016,12 +1192,24 @@ class _OnPairs:
         import numpy as np
         return self.statistic(np.asarray(rows).ravel())
 
+    def _bootstrap_linear_vec(self, arr):
+        from stats import _vectorized_linear_spec
+        return _vectorized_linear_spec(arr, self.statistic)
+
 
 def _paired_win_shift(rows):
     """Win-rate statistic for the pair bootstrap, shifted by the 0.5 null
     so the generic bootstrap p-value (relative to 0) applies."""
     import numpy as np
     return float(np.asarray(rows).ravel().mean()) - 0.5
+
+
+def _paired_win_shift_linear_vec(arr):
+    import numpy as np
+    return np.ascontiguousarray(arr.mean(axis=1), dtype=np.float64), -0.5
+
+
+_paired_win_shift._bootstrap_linear_vec = _paired_win_shift_linear_vec
 
 
 def paired_variance_ratio(pairs, transform=None):
@@ -1444,8 +1632,15 @@ def _c_api_provenance(c_api, backend, *sides, rust_api=False,
     b = play_backend(backend)
     model = next((s.split(":", 1)[1] if t != "model" else s for s, t in sides
                   if t in ("model", "janowski", "janowski-c")), None)
+    desc = ""
+    if model:
+        eng = Engine(_export_c_bin_fast(model), b)
+        try:
+            desc = eng.describe
+        finally:
+            eng.close()
     return {"c_api": "1" if c_api else "0", "c_api_backend": b,
-            "c_api_describe": Engine(model, b).describe if model else ""}
+            "c_api_describe": desc}
 
 
 def _sage_version(*sides) -> str:
@@ -2035,6 +2230,8 @@ def main():
         help="Per-agent transposition cache MiB under --rust-api (default: 16 when --workers > 1, else 32).",
     )
     args = parser.parse_args()
+    if args.c_api and args.python_api and not args.rust_api:
+        parser.error("--c-api and --python-api are mutually exclusive")
     if sum(bool(x) for x in (args.c_api, args.python_api, args.rust_api)) > 1:
         parser.error("--c-api, --python-api, and --rust-api are mutually exclusive")
     if args.python_api and (args.c_api_backend or args.c_api_root_filter is not None):
@@ -2107,42 +2304,110 @@ def main():
                 cubeful=cubeful, bf16=args.bf16, backend=args.c_api_backend)
         except (ValueError, RuntimeError) as e:
             parser.error(str(e))
-    if model1_type == "model":
-        print(f"Loading model1: {args.model1}")
-        try:
-            if args.rust_api:
-                eff_p1 = (args.plies1 if args.plies1 is not None
-                          else (2 if args.twoply_k1 else (1 if args.oneply1 else 0)))
-                agent1 = _load_rust_agent(
-                    args.model1, "model", plies=eff_p1, twoply_k=args.twoply_k1,
-                    preset=args.rust_preset, threads=rust_threads,
-                    cache_mb=rust_cache_mb, bf16=args.bf16,
-                    board_sanity=board_sanity_from_env("PROB5_BOARD_SANITY", False),
+    save_games = args.save_games is not None
+    will_run_parallel = (args.workers > 1 or args.paired_dice) and not save_games
+    agent1 = agent2 = None
+    rust_describe = ""
+    if will_run_parallel:
+        # Validate mode compatibility in the parent without redundantly
+        # loading models or spawning external engine servers that workers
+        # will build themselves.
+        for spec, stype in ((args.model1, model1_type), (args.model2, model2_type)):
+            if stype == "opensage" and cubeful:
+                parser.error(
+                    "opensage is cubeless/DMP only; for cubeful-money use "
+                    "'opensage-analyzer' (Sage's self-play-identical, cube-aware config)."
                 )
-            elif args.c_api:
-                agent1 = _load_c_agent(args.model1, oneply=args.oneply1,
-                                       twoply_k=args.twoply_k1,
-                                       backend=args.c_api_backend,
-                                       bf16=args.bf16)
-            else:
-                agent1 = _load_agent(args.model1, oneply=args.oneply1,
-                                     twoply_k=args.twoply_k1, bf16=args.bf16)
-        except ValueError as e:
-            parser.error(str(e))
+            if stype in ("opensage-analyzer", "opensage-native") and not cubeful:
+                parser.error(f"{stype} is cubeful-money only; use 'opensage' for cubeless/DMP")
+            if stype == "opensage-native" and _sage_filter_kw():
+                parser.error("opensage-native: cubeful decisions do not depend on SAGE_UNPRUNED; unset it")
+            if stype == "hedgehog" and not (cubeful or cubeless_money):
+                parser.error("hedgehog sides are money-only (cubeful-money or cubeless-money)")
+            if stype in ("bo", "janowski", "janowski-c") and not cubeful:
+                parser.error(f"{stype}: sides are cubeful-money only")
+            if stype in ("janowski", "janowski-c") and not _is_prob5_checkpoint(spec.split(":", 1)[1]):
+                parser.error(f"{stype}: requires a prob5 checkpoint (got {spec})")
+            if cubeful and stype == "model" and _is_prob5_checkpoint(spec):
+                parser.error("prob5 (ProbAgent) is cubeless-only and has no cube policy; "
+                             "drop cubeful mode for prob5 models.")
+        if args.rust_api and args.save_hh:
+            probe_spec = next(
+                ((s, t) for s, t in ((args.model1, model1_type), (args.model2, model2_type))
+                 if t in ("model", "janowski", "bo")),
+                None,
+            )
+            if probe_spec is not None:
+                try:
+                    ag = _load_rust_agent(
+                        probe_spec[0], probe_spec[1], plies=0, preset=args.rust_preset,
+                        threads=1, cache_mb=1, bf16=args.bf16,
+                    )
+                    rust_describe = ag.describe
+                    ag.close()
+                except ValueError as e:
+                    parser.error(str(e))
     else:
+        if model1_type == "model":
+            print(f"Loading model1: {args.model1}")
+            try:
+                if args.rust_api:
+                    eff_p1 = (args.plies1 if args.plies1 is not None
+                              else (2 if args.twoply_k1 else (1 if args.oneply1 else 0)))
+                    agent1 = _load_rust_agent(
+                        args.model1, "model", plies=eff_p1, twoply_k=args.twoply_k1,
+                        preset=args.rust_preset, threads=rust_threads,
+                        cache_mb=rust_cache_mb, bf16=args.bf16,
+                        board_sanity=board_sanity_from_env("PROB5_BOARD_SANITY", False),
+                    )
+                elif args.c_api:
+                    agent1 = _load_c_agent(args.model1, oneply=args.oneply1,
+                                           twoply_k=args.twoply_k1,
+                                           backend=args.c_api_backend,
+                                           bf16=args.bf16)
+                else:
+                    agent1 = _load_agent(args.model1, oneply=args.oneply1,
+                                         twoply_k=args.twoply_k1, bf16=args.bf16)
+            except ValueError as e:
+                parser.error(str(e))
+        else:
+            try:
+                agent1 = _build_side(
+                    args.model1, model1_type, plies=args.plies,
+                    sage_plies=args.sage_plies, cubeless_money=cubeless_money,
+                    cubeful=cubeful, oneply=args.oneply1,
+                    twoply_k=args.twoply_k1, bf16=args.bf16,
+                    c_api=args.c_api, c_api_backend=args.c_api_backend,
+                    rust_api=args.rust_api, side_plies=args.plies1,
+                    rust_preset=args.rust_preset, rust_threads=rust_threads,
+                    rust_cache_mb=rust_cache_mb,
+                )
+            except ValueError as e:
+                parser.error(str(e))
+        # model2: same dispatch as the parallel workers.
+        if model2_type == "model":
+            print(f"Loading model2: {args.model2}")
         try:
-            agent1 = _build_side(
-                args.model1, model1_type, plies=args.plies,
+            agent2 = _build_side(
+                args.model2, model2_type, plies=args.plies,
                 sage_plies=args.sage_plies, cubeless_money=cubeless_money,
-                cubeful=cubeful, oneply=args.oneply1,
-                twoply_k=args.twoply_k1, bf16=args.bf16,
-                c_api=args.c_api, c_api_backend=args.c_api_backend,
-                rust_api=args.rust_api, side_plies=args.plies1,
+                cubeful=cubeful, oneply=args.oneply2, twoply_k=args.twoply_k2,
+                bf16=args.bf16, c_api=args.c_api, c_api_backend=args.c_api_backend,
+                rust_api=args.rust_api, side_plies=args.plies2,
                 rust_preset=args.rust_preset, rust_threads=rust_threads,
                 rust_cache_mb=rust_cache_mb,
             )
         except ValueError as e:
             parser.error(str(e))
+        # A janowski: side is a ProbAgent with a cube policy (is_cubeful).
+        _has_prob5 = any(((ProbAgent is not None and isinstance(a, ProbAgent)) and not a.is_cubeful)
+                         or getattr(a, "output_mode", None) == "prob5"
+                         for a in (agent1, agent2))
+        if cubeful and _has_prob5:
+            parser.error("prob5 (ProbAgent) is cubeless-only and has no cube policy; "
+                         "drop cubeful mode for prob5 models.")
+        rust_describe = getattr(agent1, "describe", "") or getattr(agent2, "describe", "")
+
     if args.twoply_k1 > 0:
         print(f"  Model1 using 2-ply lookahead (K={args.twoply_k1})")
     elif args.plies1 == 2:
@@ -2150,21 +2415,6 @@ def main():
     elif args.oneply1 or args.plies1 == 1:
         print("  Model1 using 1-ply lookahead")
 
-    # model2: same dispatch as the parallel workers.
-    if model2_type == "model":
-        print(f"Loading model2: {args.model2}")
-    try:
-        agent2 = _build_side(
-            args.model2, model2_type, plies=args.plies,
-            sage_plies=args.sage_plies, cubeless_money=cubeless_money,
-            cubeful=cubeful, oneply=args.oneply2, twoply_k=args.twoply_k2,
-            bf16=args.bf16, c_api=args.c_api, c_api_backend=args.c_api_backend,
-            rust_api=args.rust_api, side_plies=args.plies2,
-            rust_preset=args.rust_preset, rust_threads=rust_threads,
-            rust_cache_mb=rust_cache_mb,
-        )
-    except ValueError as e:
-        parser.error(str(e))
     mode_tag = ", cubeless-money" if cubeless_money else ""
     model2_label = {
         "random": "RandomAgent",
@@ -2182,17 +2432,8 @@ def main():
     if model2_type == "model":
         if args.twoply_k2 > 0:
             print(f"  Model2 using 2-ply lookahead (K={args.twoply_k2})")
-        elif args.oneply2:
+        elif args.oneply2 or args.plies2 == 1:
             print("  Model2 using 1-ply lookahead")
-
-    # A janowski: side is a ProbAgent with a cube policy (is_cubeful).
-    _has_prob5 = any(((ProbAgent is not None and isinstance(a, ProbAgent)) and not a.is_cubeful)
-                     or getattr(a, "output_mode", None) == "prob5"
-                     for a in (agent1, agent2))
-    if cubeful and _has_prob5:
-        parser.error("prob5 (ProbAgent) is cubeless-only and has no cube policy; "
-                     "drop cubeful mode for prob5 models.")
-    rust_describe = getattr(agent1, "describe", "") or getattr(agent2, "describe", "")
 
     print(f"\nPlaying {args.games} games...")
     print(f"  Model1: {args.model1}")
@@ -2202,7 +2443,6 @@ def main():
     print()
 
     # Play all games
-    save_games = args.save_games is not None
     diag = None
     if args.workers > 1 or args.paired_dice:
         if save_games:
@@ -2306,9 +2546,14 @@ def main():
         )
         print(f"Saved {len(per_game)} raw per-game equities -> {path}")
     for ag in (agent1, agent2):
-        if hasattr(ag, "close"):
+        if ag is not None and hasattr(ag, "close"):
             try:
                 ag.close()
+            except Exception:
+                pass
+        elif ag is not None and hasattr(ag, "engine"):
+            try:
+                ag.engine.close()
             except Exception:
                 pass
 

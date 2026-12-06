@@ -65,7 +65,7 @@ def main():
     ap.add_argument("--game-mode", default="cubeless-money",
                     choices=["dmp", "cubeless-money", "cubeful-money"])
     ap.add_argument("--games", type=int, default=1_000_000)
-    ap.add_argument("--workers", type=int, default=32)
+    ap.add_argument("--workers", type=int, default=os.cpu_count() or 8)
     ap.add_argument("--save", default=None,
                     help="Directory to save raw per-game results (one .npz per "
                          "run) so runs can be pooled/extended later.")

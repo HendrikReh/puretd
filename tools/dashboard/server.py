@@ -298,6 +298,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             snap = self.server.job_manager.snapshot()
             self._send_json(200, {
                 "active_job": self.server.job_manager.active_job(),
+                "active_jobs": self.server.job_manager.active_jobs(),
+                "queued_jobs": self.server.job_manager.queued_jobs(),
                 "jobs": list(snap.values()),
             })
             return
@@ -331,6 +333,15 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/jobs/start":
             status, res = self.server.job_manager.start_job(body)
+            self._send_json(status, res)
+            return
+
+        if path == "/api/jobs/chain":
+            steps = body.get("steps") if "steps" in body else body.get("chain")
+            if not isinstance(steps, list):
+                self._send_json(400, {"ok": False, "error": "Expected 'steps' (or 'chain') list of job payloads"})
+                return
+            status, res = self.server.job_manager.start_chain(steps)
             self._send_json(status, res)
             return
 

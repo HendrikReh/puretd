@@ -52,6 +52,7 @@
     sse: null,
     sseReconnectMs: 1500,
     chartRenderScheduled: false,
+    logRenderScheduled: false,
     pendingConfirmFn: null,
     stoppingRunId: null,
   };
@@ -537,13 +538,18 @@
     }
 
     $("kpi-round").textContent =
-      run && run.current_round != null ? `Round ${run.current_round}${run.total_rounds ? "/" + run.total_rounds : ""}` : "Round —";
+      run && run.current_round != null
+        ? `Round ${run.current_round}${run.total_rounds ? "/" + run.total_rounds : ""}`
+        : run && run.phase
+          ? `Phase: ${run.phase}`
+          : "Round —";
     $("kpi-eta").textContent = run && Number.isFinite(run.eta_s) && run.eta_s > 0 ? `ETA ${fmtDuration(run.eta_s)}` : run && run.status === "completed" ? "Completed" : "ETA —";
 
     // Throughput
     $("kpi-backend").textContent = run && run.collector_backend ? run.collector_backend : "neon";
     $("kpi-backend").className = `badge ${run && run.collector_backend === "python" ? "rose" : "cyan"}`;
-    $("kpi-eps").textContent = run && Number.isFinite(run.ep_per_sec) && run.ep_per_sec > 0 ? `${C.fmtCompact(run.ep_per_sec)} ep/s` : "—";
+    const rateUnit = run && run.tool === "label_bank" ? "pos/s" : "ep/s";
+    $("kpi-eps").textContent = run && Number.isFinite(run.ep_per_sec) && run.ep_per_sec > 0 ? `${C.fmtCompact(run.ep_per_sec)} ${rateUnit}` : "—";
     $("kpi-pool").textContent = run && Number.isFinite(run.pool_size) ? `Pool ${C.fmtCompact(run.pool_size)}` : "Pool —";
     $("kpi-gamelen").textContent = run && Number.isFinite(run.avg_game_len) ? `Len ${run.avg_game_len.toFixed(1)}` : "Len —";
 
@@ -676,6 +682,20 @@
     if (/saved|checkpoint|eval|promoted|mean=/i.test(l)) return "ckpt";
     if (/round|epoch|starting|mlx|neon/i.test(l)) return "info";
     return "";
+  }
+
+  function scheduleLogTerminalRender() {
+    if (state.logRenderScheduled) return;
+    state.logRenderScheduled = true;
+    const flush = () => {
+      state.logRenderScheduled = false;
+      renderLogTerminal();
+    };
+    if (typeof window.requestAnimationFrame === "function") {
+      window.requestAnimationFrame(flush);
+    } else {
+      setTimeout(flush, 32);
+    }
   }
 
   function renderLogTerminal() {
@@ -1967,7 +1987,7 @@
         if (!msg || msg.run_id !== state.selectedRunId || typeof msg.line !== "string") return;
         state.logLines.push(msg.line);
         if (state.logLines.length > 1500) state.logLines.splice(0, state.logLines.length - 1200);
-        renderLogTerminal();
+        scheduleLogTerminalRender();
       } catch {}
     });
 
@@ -2116,7 +2136,7 @@
     });
     $("chk-loss-log").addEventListener("change", () => renderCommandCharts((state.runDetail && state.runDetail.series) || []));
     $("throughput-secondary-mode").addEventListener("change", () => renderCommandCharts((state.runDetail && state.runDetail.series) || []));
-    $("log-filter-input").addEventListener("input", renderLogTerminal);
+    $("log-filter-input").addEventListener("input", scheduleLogTerminalRender);
     $("btn-copy-log").addEventListener("click", () => copyText(state.logLines.slice(-200).join("\n"), "Copied log tail"));
 
     // Composer controls

@@ -38,13 +38,90 @@ ALLOWED_TOOLS: frozenset[str] = frozenset({
     "export_bgnv",
 })
 
-HEAVY_TOOLS: frozenset[str] = frozenset({
+CPU_HEAVY_TOOLS: frozenset[str] = frozenset({
+    "train_batch",
+    "train_prob5",
+    "collect_positions",
+    "label_bank",
+    "variance",
+    "play_models",
+})
+
+GPU_HEAVY_TOOLS: frozenset[str] = frozenset({
     "train_batch",
     "train_prob5",
     "distill",
-    "collect_positions",
-    "label_bank",
 })
+
+# Backward-compatible union of all resource-heavy tools
+HEAVY_TOOLS: frozenset[str] = CPU_HEAVY_TOOLS | GPU_HEAVY_TOOLS
+
+
+def _extract_cli_flag(tokens: list[str], flag: str) -> str | None:
+    """Return value for `--flag val` or `--flag=val` in a tokenized command."""
+    prefix = flag + "="
+    for idx, tok in enumerate(tokens):
+        if tok == flag and idx + 1 < len(tokens):
+            return tokens[idx + 1]
+        if tok.startswith(prefix):
+            return tok[len(prefix):]
+    return None
+
+
+def _job_resource_classes(
+    tool: str,
+    cmd: list[str] | tuple[str, ...] | str | None = None,
+) -> frozenset[str]:
+    """Classify the compute resources (`cpu` / `gpu`) claimed by a job.
+
+    - `distill` on `--device mlx` (or default Apple Silicon MLX) claims `{"gpu"}` only,
+      allowing concurrent CPU-bound `label_bank`, `collect_positions`, `variance`,
+      `play_models`, or 1-ply training without artificial HTTP 409 conflicts.
+    - `distill` on `--device cpu` claims `{"cpu"}`.
+    - `train_batch` / `train_prob5`:
+      - 0-ply with `--device mlx` claims `{"cpu", "gpu"}`.
+      - 1-ply (`--oneply` or `--plies 1`) is ~96% CPU NEON with only brief end-of-round
+        MLX steps, so it claims `{"cpu"}` (allowing GPU-only `distill --device mlx` to run
+        concurrently).
+      - `--device cpu` claims `{"cpu"}`.
+    - `label_bank`, `collect_positions`, `variance`, `play_models` claim `{"cpu"}`.
+    - Lightweight utilities (`export_bgnv`, `average_checkpoints`) claim no locks.
+    """
+    t = str(tool or "").strip()
+    if t not in HEAVY_TOOLS:
+        return frozenset()
+
+    if cmd is None:
+        tokens: list[str] = []
+    elif isinstance(cmd, str):
+        try:
+            tokens = shlex.split(cmd)
+        except ValueError:
+            tokens = cmd.split()
+    else:
+        tokens = [str(x) for x in cmd]
+
+    default_dev = "mlx" if sys.platform == "darwin" else "cpu"
+    device = (_extract_cli_flag(tokens, "--device") or default_dev).strip().lower()
+    uses_gpu = device in ("mlx", "mps", "cuda")
+
+    if t == "distill":
+        return frozenset({"gpu"}) if uses_gpu else frozenset({"cpu"})
+
+    if t in ("train_batch", "train_prob5"):
+        plies_raw = _extract_cli_flag(tokens, "--plies")
+        is_oneply = ("--oneply" in tokens) or (
+            plies_raw is not None and plies_raw.strip() not in ("", "0")
+        )
+        if uses_gpu and not is_oneply:
+            return frozenset({"cpu", "gpu"})
+        return frozenset({"cpu"})
+
+    if t in CPU_HEAVY_TOOLS:
+        return frozenset({"cpu"})
+    if t in GPU_HEAVY_TOOLS:
+        return frozenset({"gpu"})
+    return frozenset()
 
 # Environment variable keys permitted via env_overrides (strict allowlist)
 ALLOWED_ENV_KEYS: frozenset[str] = frozenset({
@@ -176,6 +253,7 @@ def estimate_job(
             "bottleneck": "—",
             "warnings": warnings,
             "errors": errors,
+            "resources": [],
             "auto_resume": bool(payload.get("auto_resume", True)),
             "save_every_minutes": float(payload.get("save_every_minutes") if payload.get("save_every_minutes") not in (None, "") else 15.0),
         }
@@ -279,7 +357,7 @@ def estimate_job(
     grad_clip = float(payload.get("grad_clip") if payload.get("grad_clip") not in (None, "") else 1.0)
     save_every = int(float(payload.get("save_every") or 0))
     warmup_cycles = int(float(payload.get("warmup_cycles") or 0))
-    workers = max(1, min(64, int(float(payload.get("workers") or 14))))
+    workers = max(1, min(64, int(float(payload.get("workers") or (os.cpu_count() or 14)))))
     device = str(payload.get("device") or "mlx").strip().lower()
     pipeline_collect = bool(payload.get("pipeline_collect", True))
     boltzmann_temp = float(payload.get("boltzmann_temp") or 0.0)
@@ -710,6 +788,7 @@ def estimate_job(
         "bottleneck": bottleneck,
         "warnings": warnings,
         "errors": errors,
+        "resources": sorted(_job_resource_classes(tool, argv)),
         "auto_resume": auto_resume,
         "save_every_minutes": save_every_minutes,
     }
@@ -752,8 +831,100 @@ class EventBroadcaster:
                     pass
 
 
+def _is_terminal_success(info: dict[str, Any] | None) -> bool:
+    if not info:
+        return False
+    return (not info.get("active")) and info.get("status") == "completed" and info.get("exit_code") in (0, None)
+
+
+def _is_terminal_failure(info: dict[str, Any] | None) -> bool:
+    if not info:
+        return False
+    status = str(info.get("status") or "")
+    if status in ("failed", "stopped", "interrupted", "killed", "cancelled"):
+        return True
+    if not info.get("active") and status not in ("queued", "starting", "running", "stopping", "completed"):
+        return True
+    if not info.get("active") and status == "completed" and info.get("exit_code") not in (0, None):
+        return True
+    return False
+
+
+def _normalize_depends_on(raw: Any) -> tuple[list[str], str | None]:
+    if raw is None or raw == "" or raw == []:
+        return [], None
+    if isinstance(raw, str):
+        s = raw.strip()
+        return ([s] if s else []), None
+    if isinstance(raw, (list, tuple)):
+        out: list[str] = []
+        seen: set[str] = set()
+        for item in raw:
+            if not isinstance(item, str) or not item.strip():
+                return [], f"Invalid depends_on entry: {item!r}"
+            s = item.strip()
+            if s not in seen:
+                seen.add(s)
+                out.append(s)
+        return out, None
+    return [], f"depends_on must be a string or list of run_ids, got {type(raw).__name__}"
+
+
+def _parse_post_checkpoint_eval(
+    payload: dict[str, Any],
+    repo_root: Path,
+    tool: str,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Parse opt-in post-checkpoint Tier-1 NEON VR eval configuration."""
+    raw_cfg = payload.get("post_checkpoint_eval")
+    auto_ref = payload.get("auto_eval_ref")
+    if not raw_cfg and not auto_ref:
+        return None, None
+
+    cfg_in = raw_cfg if isinstance(raw_cfg, dict) else {}
+    is_prob5 = (tool == "train_prob5") or (
+        str(payload.get("game_mode") or "").strip() in ("cubeless-money", "cubeless_prob5")
+    )
+    default_ref = (
+        "best_models/cubeless_prob5_512_512_256_256.pt"
+        if is_prob5
+        else "best_models/cubeful_money_512_512_256_256.pt"
+    )
+    ref_raw = cfg_in.get("reference") or cfg_in.get("ref") or auto_ref or default_ref
+    side2_raw = cfg_in.get("side2") or payload.get("auto_eval_side2") or ref_raw
+
+    ref_rel, err1 = _safe_rel_path(ref_raw, repo_root)
+    if err1 or not ref_rel:
+        return None, err1 or f"Invalid auto_eval_ref: {ref_raw!r}"
+    side2_rel, err2 = _safe_rel_path(side2_raw, repo_root)
+    if err2 or not side2_rel:
+        return None, err2 or f"Invalid auto_eval_side2: {side2_raw!r}"
+
+    pairs_raw = cfg_in.get("pairs", payload.get("auto_eval_pairs", 5000))
+    workers_raw = cfg_in.get("workers", payload.get("auto_eval_workers", 4))
+    backend = str(cfg_in.get("backend") or payload.get("auto_eval_backend") or "neon").strip().lower()
+    if backend not in ("neon", "rust", "ref", "cblas", "torch"):
+        backend = "neon"
+    raw_kinds = cfg_in.get("kinds") or payload.get("auto_eval_kinds") or ["periodic", "final"]
+    if isinstance(raw_kinds, str):
+        kinds = [k.strip() for k in raw_kinds.split(",") if k.strip()]
+    elif isinstance(raw_kinds, (list, tuple)):
+        kinds = [str(k).strip() for k in raw_kinds if str(k).strip()]
+    else:
+        kinds = ["periodic", "final"]
+
+    return {
+        "reference": ref_rel,
+        "side2": side2_rel,
+        "pairs": max(10, min(1_000_000, int(float(pairs_raw or 5000)))),
+        "workers": max(1, min(64, int(float(workers_raw or 4)))),
+        "backend": backend,
+        "kinds": kinds,
+    }, None
+
+
 class JobManager:
-    """Manages allowlisted background jobs with stdout capture, JSONL tailing, and SSE streaming."""
+    """Manages allowlisted background jobs with resource-aware concurrency, DAG chaining, and SSE streaming."""
 
     def __init__(self, repo_root: Path, broadcaster: EventBroadcaster) -> None:
         self.repo_root = repo_root
@@ -761,6 +932,9 @@ class JobManager:
         self._lock = threading.Lock()
         self._jobs: dict[str, dict[str, Any]] = {}
         self._procs: dict[str, subprocess.Popen[str]] = {}
+        self._queue_order: list[str] = []
+        self._verified_completed_deps: dict[str, set[str]] = {}
+        self._shutting_down = False
 
     def snapshot(self) -> dict[str, dict[str, Any]]:
         with self._lock:
@@ -773,6 +947,87 @@ class JobManager:
                     return dict(info)
         return None
 
+    def active_jobs(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(info) for info in self._jobs.values() if info.get("active")]
+
+    def queued_jobs(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [
+                dict(self._jobs[rid])
+                for rid in self._queue_order
+                if rid in self._jobs and self._jobs[rid].get("status") == "queued"
+            ]
+
+    def _find_resource_conflict_locked(
+        self,
+        req_resources: frozenset[str],
+        *,
+        exclude_run_id: str | None = None,
+    ) -> tuple[dict[str, Any], set[str]] | None:
+        """Return `(conflicting_job, overlapping_resources)` if any active job holds overlapping resources."""
+        if not req_resources:
+            return None
+        for rid, running in self._jobs.items():
+            if rid == exclude_run_id:
+                continue
+            if not running.get("active") and running.get("status") != "starting":
+                continue
+            running_res = frozenset(
+                running.get("resources")
+                if running.get("resources") is not None
+                else _job_resource_classes(running.get("tool", ""), running.get("argv"))
+            )
+            overlap = set(req_resources & running_res)
+            if overlap:
+                return running, overlap
+        return None
+
+    def _allocate_run_id_locked(self, tool: str, raw_rid: str) -> str:
+        if raw_rid:
+            base = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw_rid)[:64]
+        else:
+            ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+            base = f"{ts}_{tool}"
+        cand = base
+        suffix = 0
+        while cand in self._jobs or (self.repo_root / "runs" / cand).exists():
+            suffix += 1
+            cand = f"{base}_{int(time.time() * 1000) % 10000}_{suffix}" if suffix > 1 else f"{base}_{int(time.time() * 1000) % 10000}"
+        return cand
+
+    def _write_job_meta(self, run_id: str, info: dict[str, Any]) -> None:
+        meta_path = self.repo_root / "runs" / run_id / "job_meta.json"
+        try:
+            meta_path.parent.mkdir(parents=True, exist_ok=True)
+            meta_path.write_text(json.dumps(info, indent=2), encoding="utf-8")
+        except OSError:
+            pass
+
+    def _inspect_dep_status_locked(self, dep_id: str) -> tuple[str, dict[str, Any] | None]:
+        """Classify a dependency `run_id` as 'completed', 'pending', 'failed', or 'missing'."""
+        dep = self._jobs.get(dep_id)
+        if dep is not None:
+            if _is_terminal_success(dep):
+                return "completed", dep
+            if _is_terminal_failure(dep):
+                return "failed", dep
+            return "pending", dep
+
+        # Fallback: check historical run directory on disk
+        run_dir = self.repo_root / "runs" / dep_id
+        if run_dir.is_dir():
+            detail = read_run_detail(self.repo_root, dep_id, {})
+            if detail and detail.get("run"):
+                run = detail["run"]
+                st = str(run.get("status") or "")
+                if st == "completed":
+                    return "completed", run
+                if st in ("failed", "stopped", "interrupted", "killed", "cancelled"):
+                    return "failed", run
+                return "pending", run
+        return "missing", None
+
     def start_job(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         tool = str(payload.get("tool") or "").strip()
         if tool not in ALLOWED_TOOLS:
@@ -782,30 +1037,158 @@ class JobManager:
                 "errors": [{"code": "disallowed_tool", "message": f"Tool {tool!r} is not in allowlist."}],
             }
 
+        dep_ids, dep_err = _normalize_depends_on(payload.get("depends_on"))
+        if dep_err is not None:
+            return 400, {"ok": False, "error": dep_err}
+
+        pce_cfg, pce_err = _parse_post_checkpoint_eval(payload, self.repo_root, tool)
+        if pce_err is not None:
+            return 400, {"ok": False, "error": pce_err}
+
         allow_concurrent = bool(payload.get("allow_concurrent", False))
+
+        # Validate dependencies & reserve run_id under lock
+        verified_done: set[str] = set()
+        has_pending_deps = False
         with self._lock:
-            if not allow_concurrent and tool in HEAVY_TOOLS:
-                for running in self._jobs.values():
-                    if running.get("active") and running.get("tool") in HEAVY_TOOLS:
-                        return 409, {
-                            "ok": False,
-                            "error": f"Training job `{running['run_id']}` is already running. Stop it before starting another.",
-                            "active_run_id": running["run_id"],
-                        }
+            for dep_id in dep_ids:
+                dep_state, dep_info = self._inspect_dep_status_locked(dep_id)
+                if dep_state == "missing":
+                    return 400, {
+                        "ok": False,
+                        "error": f"Unknown parent job in depends_on: {dep_id!r}",
+                    }
+                if dep_state == "failed":
+                    st_lbl = (dep_info or {}).get("status", "failed")
+                    return 400, {
+                        "ok": False,
+                        "error": f"Cannot depend on job `{dep_id}` with terminal status `{st_lbl}`.",
+                    }
+                if dep_state == "completed":
+                    verified_done.add(dep_id)
+                else:
+                    has_pending_deps = True
 
-        # Generate safe run_id
-        raw_rid = str(payload.get("run_id") or "").strip()
-        if raw_rid:
-            safe_rid = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw_rid)[:64]
-        else:
-            ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-            safe_rid = f"{ts}_{tool}"
+            raw_rid = str(payload.get("run_id") or "").strip()
+            safe_rid = self._allocate_run_id_locked(tool, raw_rid)
+            metrics_rel = f"runs/{safe_rid}/metrics.jsonl"
+
+        # Soft validation first (catches path traversal / invalid params & builds argv for resource class)
+        est_soft = estimate_job(
+            self.repo_root,
+            payload,
+            metrics_log_path=metrics_rel,
+            strict_inputs=False,
+        )
+        if not est_soft["ok"]:
+            return 400, {
+                "ok": False,
+                "error": est_soft["errors"][0]["message"] if est_soft["errors"] else "Validation failed",
+                "errors": est_soft["errors"],
+            }
+
+        req_resources = _job_resource_classes(tool, est_soft["argv"])
         run_dir = self.repo_root / "runs" / safe_rid
-        if run_dir.exists():
-            safe_rid = f"{safe_rid}_{int(time.time() * 1000) % 10000}"
-            run_dir = self.repo_root / "runs" / safe_rid
+        metrics_abs = self.repo_root / metrics_rel
+        log_abs = run_dir / "stdout.log"
+        track = (
+            "cubeless_prob5"
+            if (tool == "train_prob5" or payload.get("game_mode") in ("cubeless-money", "cubeless_prob5"))
+            else "cubeful-money"
+        )
 
-        metrics_rel = f"runs/{safe_rid}/metrics.jsonl"
+        # If parent jobs are still pending, enqueue cleanly (strict_inputs deferred until parent succeeds)
+        if has_pending_deps:
+            queued_iso = datetime.now(timezone.utc).isoformat()
+            meta = {
+                "run_id": safe_rid,
+                "tool": tool,
+                "status": "queued",
+                "active": False,
+                "pid": None,
+                "stage_id": payload.get("stage_id"),
+                "track": track,
+                "started_at": queued_iso,
+                "queued_at": queued_iso,
+                "started_epoch": None,
+                "ended_at": None,
+                "exit_code": None,
+                "command": est_soft["command"],
+                "argv": est_soft["argv"],
+                "env": est_soft["env"],
+                "resources": sorted(req_resources),
+                "depends_on": list(dep_ids),
+                "cancel_reason": None,
+                "allow_concurrent": allow_concurrent,
+                "post_checkpoint_eval": pce_cfg,
+                "auto_eval_jobs": [],
+                "arch_label": f"{len(est_soft['hidden_sizes'])}L [{','.join(str(x) for x in est_soft['hidden_sizes'])}]",
+                "base_ckpt": payload.get("base_ckpt"),
+                "save_path": payload.get("save_path"),
+                "device": payload.get("device"),
+                "oneply": bool(payload.get("oneply", False)),
+                "metrics_path": str(metrics_abs),
+                "log_path": str(log_abs),
+                "resumed_from": payload.get("resumed_from"),
+                "original_payload": dict(payload),
+            }
+            self._write_job_meta(safe_rid, meta)
+            with self._lock:
+                self._jobs[safe_rid] = meta
+                self._queue_order.append(safe_rid)
+                if verified_done:
+                    self._verified_completed_deps[safe_rid] = verified_done
+
+            self.broadcaster.publish("job_status", {
+                "run_id": safe_rid,
+                "status": "queued",
+                "pid": None,
+                "exit_code": None,
+                "tool": tool,
+                "stage_id": payload.get("stage_id"),
+                "depends_on": list(dep_ids),
+                "resources": sorted(req_resources),
+                "resumed_from": payload.get("resumed_from"),
+                "graceful": False,
+                "ts": queued_iso,
+            })
+
+            # Re-check queue in case parent completed between validation and enqueue
+            self._process_queue()
+
+            with self._lock:
+                cur = dict(self._jobs.get(safe_rid, meta))
+            return (202 if cur.get("status") == "queued" else 201), {
+                "ok": True,
+                "run_id": safe_rid,
+                "pid": cur.get("pid"),
+                "command": cur.get("command"),
+                "argv": cur.get("argv"),
+                "env": cur.get("env"),
+                "metrics_path": metrics_rel,
+                "log_path": f"runs/{safe_rid}/stdout.log",
+                "status": cur.get("status"),
+                "depends_on": list(dep_ids),
+                "resources": sorted(req_resources),
+            }
+
+        # Immediate start: enforce resource-aware concurrency check before launching
+        with self._lock:
+            if not allow_concurrent:
+                conflict = self._find_resource_conflict_locked(req_resources)
+                if conflict is not None:
+                    running, overlap = conflict
+                    res_lbl = ", ".join(sorted(overlap))
+                    return 409, {
+                        "ok": False,
+                        "error": (
+                            f"Resource conflict ({res_lbl}) with running job `{running['run_id']}` "
+                            f"({running.get('tool')}). Stop it or pass allow_concurrent=true."
+                        ),
+                        "active_run_id": running["run_id"],
+                        "conflicting_resources": sorted(overlap),
+                    }
+
         est = estimate_job(
             self.repo_root,
             payload,
@@ -819,6 +1202,60 @@ class JobManager:
                 "errors": est["errors"],
             }
 
+        # Re-check under lock and reserve resource slot before spawning
+        with self._lock:
+            if not allow_concurrent:
+                conflict = self._find_resource_conflict_locked(req_resources)
+                if conflict is not None:
+                    running, overlap = conflict
+                    res_lbl = ", ".join(sorted(overlap))
+                    return 409, {
+                        "ok": False,
+                        "error": (
+                            f"Resource conflict ({res_lbl}) with running job `{running['run_id']}` "
+                            f"({running.get('tool')}). Stop it or pass allow_concurrent=true."
+                        ),
+                        "active_run_id": running["run_id"],
+                        "conflicting_resources": sorted(overlap),
+                    }
+            self._jobs[safe_rid] = {
+                "run_id": safe_rid,
+                "tool": tool,
+                "status": "starting",
+                "active": True,
+                "resources": sorted(req_resources),
+                "argv": est["argv"],
+            }
+
+        return self._spawn_job_process(
+            safe_rid=safe_rid,
+            tool=tool,
+            payload=payload,
+            est=est,
+            req_resources=req_resources,
+            dep_ids=dep_ids,
+            allow_concurrent=allow_concurrent,
+            pce_cfg=pce_cfg,
+            metrics_rel=metrics_rel,
+            track=track,
+        )
+
+    def _spawn_job_process(
+        self,
+        *,
+        safe_rid: str,
+        tool: str,
+        payload: dict[str, Any],
+        est: dict[str, Any],
+        req_resources: frozenset[str],
+        dep_ids: list[str],
+        allow_concurrent: bool,
+        pce_cfg: dict[str, Any] | None,
+        metrics_rel: str,
+        track: str,
+        queued_at: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        run_dir = self.repo_root / "runs" / safe_rid
         run_dir.mkdir(parents=True, exist_ok=True)
         (self.repo_root / "working_models").mkdir(parents=True, exist_ok=True)
         metrics_abs = self.repo_root / metrics_rel
@@ -842,10 +1279,11 @@ class JobManager:
                 start_new_session=True,
             )
         except OSError as exc:
+            with self._lock:
+                self._jobs.pop(safe_rid, None)
             return 500, {"ok": False, "error": f"Failed to launch process: {exc}"}
 
         started_iso = datetime.now(timezone.utc).isoformat()
-        track = "cubeless_prob5" if (tool == "train_prob5" or payload.get("game_mode") in ("cubeless-money", "cubeless_prob5")) else "cubeful-money"
         meta = {
             "run_id": safe_rid,
             "tool": tool,
@@ -855,12 +1293,19 @@ class JobManager:
             "stage_id": payload.get("stage_id"),
             "track": track,
             "started_at": started_iso,
+            "queued_at": queued_at,
             "started_epoch": time.time(),
             "ended_at": None,
             "exit_code": None,
             "command": est["command"],
             "argv": est["argv"],
             "env": est["env"],
+            "resources": sorted(req_resources),
+            "depends_on": list(dep_ids),
+            "cancel_reason": None,
+            "allow_concurrent": allow_concurrent,
+            "post_checkpoint_eval": pce_cfg,
+            "auto_eval_jobs": [],
             "arch_label": f"{len(est['hidden_sizes'])}L [{','.join(str(x) for x in est['hidden_sizes'])}]",
             "base_ckpt": payload.get("base_ckpt"),
             "save_path": payload.get("save_path"),
@@ -871,7 +1316,7 @@ class JobManager:
             "resumed_from": payload.get("resumed_from"),
             "original_payload": dict(payload),
         }
-        (run_dir / "job_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        self._write_job_meta(safe_rid, meta)
 
         with self._lock:
             self._jobs[safe_rid] = meta
@@ -884,6 +1329,8 @@ class JobManager:
             "exit_code": None,
             "tool": tool,
             "stage_id": payload.get("stage_id"),
+            "depends_on": list(dep_ids),
+            "resources": sorted(req_resources),
             "resumed_from": payload.get("resumed_from"),
             "graceful": False,
             "ts": started_iso,
@@ -910,7 +1357,248 @@ class JobManager:
             "metrics_path": metrics_rel,
             "log_path": f"runs/{safe_rid}/stdout.log",
             "status": "running",
+            "depends_on": list(dep_ids),
+            "resources": sorted(req_resources),
         }
+
+    def start_chain(self, steps: list[dict[str, Any]]) -> tuple[int, dict[str, Any]]:
+        """Launch a multi-step DAG / sequential pipeline cleanly.
+
+        Unless a step specifies its own `depends_on`, step `i > 0` automatically depends on
+        step `i - 1`. Integer indices in `depends_on` resolve to earlier steps in the chain.
+        """
+        if not isinstance(steps, list) or not steps:
+            return 400, {"ok": False, "error": "Chain requires a non-empty list of job payloads."}
+
+        # Pre-validate all steps before starting step 0
+        for idx, step in enumerate(steps):
+            if not isinstance(step, dict):
+                return 400, {"ok": False, "error": f"Chain step {idx} must be a JSON object."}
+            tool = str(step.get("tool") or "").strip()
+            if tool not in ALLOWED_TOOLS:
+                return 400, {
+                    "ok": False,
+                    "error": f"Chain step {idx} has disallowed tool: {tool!r}",
+                    "step_index": idx,
+                }
+            _, pce_err = _parse_post_checkpoint_eval(step, self.repo_root, tool)
+            if pce_err is not None:
+                return 400, {"ok": False, "error": f"Chain step {idx}: {pce_err}", "step_index": idx}
+            est = estimate_job(self.repo_root, step, strict_inputs=False)
+            if not est["ok"]:
+                return 400, {
+                    "ok": False,
+                    "error": f"Chain step {idx}: {est['errors'][0]['message']}",
+                    "errors": est["errors"],
+                    "step_index": idx,
+                }
+
+        launched_ids: list[str] = []
+        results: list[dict[str, Any]] = []
+        for idx, step in enumerate(steps):
+            step_payload = dict(step)
+            raw_deps = step_payload.get("depends_on")
+            if raw_deps is None:
+                if idx > 0:
+                    step_payload["depends_on"] = [launched_ids[idx - 1]]
+            elif isinstance(raw_deps, list):
+                resolved_deps: list[str] = []
+                for item in raw_deps:
+                    if isinstance(item, int):
+                        if 0 <= item < idx:
+                            resolved_deps.append(launched_ids[item])
+                        else:
+                            return 400, {
+                                "ok": False,
+                                "error": f"Chain step {idx} has invalid integer depends_on index: {item}",
+                                "step_index": idx,
+                                "launched_run_ids": launched_ids,
+                            }
+                    else:
+                        resolved_deps.append(str(item))
+                step_payload["depends_on"] = resolved_deps
+
+            status, res = self.start_job(step_payload)
+            if status not in (201, 202):
+                if idx == 0:
+                    return status, res
+                return status, {
+                    "ok": False,
+                    "error": res.get("error") or f"Chain step {idx} failed to enqueue",
+                    "step_index": idx,
+                    "launched_run_ids": launched_ids,
+                }
+            launched_ids.append(res["run_id"])
+            results.append(res)
+
+        return 201, {
+            "ok": True,
+            "run_ids": launched_ids,
+            "jobs": results,
+        }
+
+    def _launch_queued_job(self, run_id: str) -> None:
+        with self._lock:
+            info = self._jobs.get(run_id)
+            if not info:
+                return
+            payload = dict(info.get("original_payload") or {})
+            tool = str(info.get("tool") or payload.get("tool") or "")
+            dep_ids = list(info.get("depends_on") or [])
+            allow_concurrent = bool(info.get("allow_concurrent", False))
+            pce_cfg = info.get("post_checkpoint_eval")
+            track = str(info.get("track") or "cubeful-money")
+            queued_at = info.get("queued_at")
+
+        metrics_rel = f"runs/{run_id}/metrics.jsonl"
+        est = estimate_job(
+            self.repo_root,
+            payload,
+            metrics_log_path=metrics_rel,
+            strict_inputs=True,
+        )
+        if not est["ok"]:
+            err_msg = est["errors"][0]["message"] if est["errors"] else "Queued job validation failed"
+            now_iso = datetime.now(timezone.utc).isoformat()
+            with self._lock:
+                cur = self._jobs.get(run_id)
+                if cur:
+                    cur["active"] = False
+                    cur["status"] = "failed"
+                    cur["exit_code"] = -1
+                    cur["ended_at"] = now_iso
+                    cur["error"] = err_msg
+                    self._write_job_meta(run_id, cur)
+            self.broadcaster.publish("job_status", {
+                "run_id": run_id,
+                "status": "failed",
+                "pid": None,
+                "exit_code": -1,
+                "tool": tool,
+                "stage_id": payload.get("stage_id"),
+                "error": err_msg,
+                "graceful": False,
+                "ts": now_iso,
+            })
+            self._process_queue()
+            return
+
+        req_resources = _job_resource_classes(tool, est["argv"])
+        status, res = self._spawn_job_process(
+            safe_rid=run_id,
+            tool=tool,
+            payload=payload,
+            est=est,
+            req_resources=req_resources,
+            dep_ids=dep_ids,
+            allow_concurrent=allow_concurrent,
+            pce_cfg=pce_cfg,
+            metrics_rel=metrics_rel,
+            track=track,
+            queued_at=queued_at,
+        )
+        if status != 201:
+            now_iso = datetime.now(timezone.utc).isoformat()
+            err_msg = res.get("error") or "Failed to launch queued job"
+            with self._lock:
+                failed_meta = {
+                    **(info if isinstance(info, dict) else {}),
+                    "run_id": run_id,
+                    "tool": tool,
+                    "status": "failed",
+                    "active": False,
+                    "exit_code": -1,
+                    "ended_at": now_iso,
+                    "error": err_msg,
+                }
+                self._jobs[run_id] = failed_meta
+                self._write_job_meta(run_id, failed_meta)
+            self.broadcaster.publish("job_status", {
+                "run_id": run_id,
+                "status": "failed",
+                "pid": None,
+                "exit_code": -1,
+                "tool": tool,
+                "error": err_msg,
+                "graceful": False,
+                "ts": now_iso,
+            })
+            self._process_queue()
+
+    def _process_queue(self) -> None:
+        """Advance queued DAG jobs: cascade-cancel on parent failure, auto-launch when ready."""
+        cancelled_events: list[dict[str, Any]] = []
+        ready_ids: list[str] = []
+
+        with self._lock:
+            # 1. Fixed-point cascade cancellation for failed/stopped/cancelled parents
+            changed = True
+            while changed:
+                changed = False
+                for rid in list(self._queue_order):
+                    info = self._jobs.get(rid)
+                    if not info or info.get("status") != "queued":
+                        continue
+                    verified_done = self._verified_completed_deps.get(rid, set())
+                    bad_dep: dict[str, Any] | None = None
+                    for dep_id in info.get("depends_on") or []:
+                        if dep_id in verified_done:
+                            continue
+                        dep = self._jobs.get(dep_id)
+                        if _is_terminal_failure(dep):
+                            bad_dep = dep
+                            break
+                    if bad_dep is not None:
+                        now_iso = datetime.now(timezone.utc).isoformat()
+                        reason = (
+                            f"Parent job `{bad_dep['run_id']}` ended with status "
+                            f"`{bad_dep.get('status')}` (exit_code={bad_dep.get('exit_code')})"
+                        )
+                        info["status"] = "cancelled"
+                        info["active"] = False
+                        info["ended_at"] = now_iso
+                        info["cancel_reason"] = reason
+                        self._write_job_meta(rid, info)
+                        cancelled_events.append({
+                            "run_id": rid,
+                            "status": "cancelled",
+                            "pid": None,
+                            "exit_code": None,
+                            "tool": info.get("tool"),
+                            "stage_id": info.get("stage_id"),
+                            "depends_on": list(info.get("depends_on") or []),
+                            "cancel_reason": reason,
+                            "graceful": False,
+                            "ts": now_iso,
+                        })
+                        changed = True
+
+            # 2. Launch queued jobs whose parents all succeeded with exit_code == 0
+            if not self._shutting_down:
+                for rid in list(self._queue_order):
+                    info = self._jobs.get(rid)
+                    if not info or info.get("status") != "queued":
+                        continue
+                    verified_done = self._verified_completed_deps.get(rid, set())
+                    deps = info.get("depends_on") or []
+                    all_ok = all(
+                        (d in verified_done) or _is_terminal_success(self._jobs.get(d))
+                        for d in deps
+                    )
+                    if not all_ok:
+                        continue
+                    req_res = frozenset(info.get("resources") or [])
+                    if not info.get("allow_concurrent") and self._find_resource_conflict_locked(req_res, exclude_run_id=rid) is not None:
+                        continue
+                    info["status"] = "starting"
+                    info["active"] = True
+                    ready_ids.append(rid)
+
+        for ev in cancelled_events:
+            self.broadcaster.publish("job_status", ev)
+
+        for rid in ready_ids:
+            self._launch_queued_job(rid)
 
     def stop_job(
         self,
@@ -919,10 +1607,42 @@ class JobManager:
         force: bool = False,
         timeout_s: float = GRACEFUL_STOP_TIMEOUT_S,
     ) -> tuple[int, dict[str, Any]]:
-        """Graceful Save & Pause (`SIGTERM` with 20s flush watchdog) or immediate `SIGKILL` (`force=True`)."""
+        """Graceful Save & Pause (`SIGTERM` with 20s flush watchdog), `SIGKILL` (`force=True`), or cancel queued job."""
         with self._lock:
             proc = self._procs.get(run_id)
             info = self._jobs.get(run_id)
+            if info and info.get("status") == "queued":
+                now_iso = datetime.now(timezone.utc).isoformat()
+                info["status"] = "cancelled"
+                info["active"] = False
+                info["ended_at"] = now_iso
+                info["cancel_reason"] = "Cancelled by user"
+                self._write_job_meta(run_id, info)
+                cancelled_queued = True
+            else:
+                cancelled_queued = False
+
+        if cancelled_queued:
+            self.broadcaster.publish("job_status", {
+                "run_id": run_id,
+                "status": "cancelled",
+                "pid": None,
+                "exit_code": None,
+                "tool": info.get("tool") if info else None,
+                "stage_id": info.get("stage_id") if info else None,
+                "cancel_reason": "Cancelled by user",
+                "graceful": True,
+                "ts": datetime.now(timezone.utc).isoformat(),
+            })
+            self._process_queue()
+            return 200, {
+                "ok": True,
+                "run_id": run_id,
+                "status": "cancelled",
+                "forced": force,
+                "timeout_s": 0,
+            }
+
         if not info or not proc:
             return 404, {"ok": False, "error": f"Active job {run_id!r} not found"}
         if not info.get("active"):
@@ -1028,6 +1748,8 @@ class JobManager:
             "save_every_minutes": orig_payload.get("save_every_minutes", 15.0),
             "resumed_from": old_run_id,
         }
+        payload.pop("depends_on", None)
+        payload.pop("run_id", None)
         if resume_kind == "exact_state" and resume_state:
             payload["resume_state_path"] = resume_state
             payload.pop("expand", None)
@@ -1102,11 +1824,7 @@ class JobManager:
                 info["status"] = final_status
                 info["exit_code"] = rc
                 info["ended_at"] = ended_iso
-                meta_path = self.repo_root / "runs" / run_id / "job_meta.json"
-                try:
-                    meta_path.write_text(json.dumps(info, indent=2), encoding="utf-8")
-                except OSError:
-                    pass
+                self._write_job_meta(run_id, info)
                 tool = info.get("tool")
                 stage_id = info.get("stage_id")
                 resumed_from = info.get("resumed_from")
@@ -1128,19 +1846,108 @@ class JobManager:
             "ts": ended_iso,
         })
 
+        # Advance any queued DAG children or resource-waiting jobs
+        self._process_queue()
+
+    def _maybe_trigger_post_checkpoint_eval(
+        self,
+        run_id: str,
+        ev: dict[str, Any],
+        seen_ckpts: set[str],
+    ) -> None:
+        """Optionally trigger a non-blocking Tier-1 NEON VR eval (`--single-pass`) on checkpoint events."""
+        if self._shutting_down:
+            return
+        with self._lock:
+            info = self._jobs.get(run_id)
+            if not info:
+                return
+            cfg = info.get("post_checkpoint_eval")
+            if not isinstance(cfg, dict):
+                return
+            track = str(info.get("track") or "cubeful-money")
+            stage_id = info.get("stage_id")
+            prev_eval_ids = list(info.get("auto_eval_jobs") or [])
+
+        kind = ev.get("kind")
+        allowed_kinds = cfg.get("kinds") or ["periodic", "final"]
+        if kind is not None and str(kind) not in allowed_kinds:
+            return
+
+        raw_path = ev.get("path") or ev.get("save_path")
+        if not isinstance(raw_path, str) or not raw_path.strip().endswith(".pt"):
+            return
+        ckpt_rel, err = _safe_rel_path(raw_path, self.repo_root)
+        if err or not ckpt_rel or ckpt_rel in seen_ckpts:
+            return
+        if not (self.repo_root / ckpt_rel).is_file():
+            return
+        seen_ckpts.add(ckpt_rel)
+
+        # Serialize multiple auto-evals for the same training run if a prior one is still pending
+        depends_on: list[str] = []
+        if prev_eval_ids:
+            last_eval_id = prev_eval_ids[-1]
+            with self._lock:
+                last_info = self._jobs.get(last_eval_id)
+                if last_info and (last_info.get("active") or last_info.get("status") in ("queued", "starting")):
+                    depends_on = [last_eval_id]
+
+        eval_seq = len(prev_eval_ids) + 1
+        eval_payload: dict[str, Any] = {
+            "tool": "variance",
+            "game_mode": "cubeless-money" if track == "cubeless_prob5" else "cubeful-money",
+            "side1": ckpt_rel,
+            "side2": cfg["side2"],
+            "reference": cfg["reference"],
+            "pairs": cfg["pairs"],
+            "backend": cfg["backend"],
+            "workers": cfg["workers"],
+            "allow_concurrent": True,
+            "caffeinate": False,
+            "run_id": f"{run_id}_eval_{eval_seq}",
+            "stage_id": stage_id,
+        }
+        if depends_on:
+            eval_payload["depends_on"] = depends_on
+
+        status, res = self.start_job(eval_payload)
+        if status in (201, 202) and res.get("run_id"):
+            eval_rid = res["run_id"]
+            with self._lock:
+                cur = self._jobs.get(run_id)
+                if cur is not None:
+                    cur.setdefault("auto_eval_jobs", []).append(eval_rid)
+                    self._write_job_meta(run_id, cur)
+            self.broadcaster.publish("auto_eval", {
+                "parent_run_id": run_id,
+                "eval_run_id": eval_rid,
+                "checkpoint": ckpt_rel,
+                "status": res.get("status"),
+                "pairs": cfg["pairs"],
+                "ts": datetime.now(timezone.utc).isoformat(),
+            })
+
     def _tail_metrics(self, run_id: str, metrics_abs: Path) -> None:
         offset = 0
+        seen_eval_ckpts: set[str] = set()
         while True:
             with self._lock:
                 info = self._jobs.get(run_id)
                 active = bool(info and info.get("active"))
-            if metrics_abs.is_file():
+            try:
+                file_size = metrics_abs.stat().st_size
+            except OSError:
+                file_size = -1
+            if file_size > offset:
                 try:
                     with metrics_abs.open("r", encoding="utf-8", errors="replace") as mf:
                         mf.seek(offset)
                         while True:
                             line = mf.readline()
                             if not line:
+                                break
+                            if not line.endswith("\n") and active:
                                 break
                             offset = mf.tell()
                             s = line.strip()
@@ -1151,14 +1958,25 @@ class JobManager:
                             except json.JSONDecodeError:
                                 continue
                             self.broadcaster.publish("metric", {"run_id": run_id, "data": ev})
+                            if isinstance(ev, dict) and ev.get("event") == "checkpoint":
+                                self._maybe_trigger_post_checkpoint_eval(run_id, ev, seen_eval_ckpts)
                 except OSError:
                     pass
+            elif 0 <= file_size < offset:
+                offset = 0
             if not active:
                 break
             time.sleep(0.2)
 
     def shutdown(self) -> None:
         with self._lock:
+            self._shutting_down = True
+            queued_ids = [
+                rid for rid in self._queue_order
+                if rid in self._jobs and self._jobs[rid].get("status") == "queued"
+            ]
             active_ids = [rid for rid, info in self._jobs.items() if info.get("active")]
+        for rid in queued_ids:
+            self.stop_job(rid)
         for rid in active_ids:
             self.stop_job(rid)

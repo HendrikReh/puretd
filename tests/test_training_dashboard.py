@@ -16,14 +16,29 @@ import pytest
 
 from tools.dashboard.advisor import build_advisor, calculate_power
 from tools.dashboard.registry import (
+    _read_tail_lines,
     build_pipeline,
+    clear_caches,
     compute_l2_footprint,
+    diff_models,
+    inspect_system,
+    load_benchmarks,
     parse_metrics_jsonl,
     scan_models,
     scan_runs,
 )
-from tools.dashboard.runner import ALLOWED_TOOLS, estimate_job
+from tools.dashboard.runner import (
+    ALLOWED_TOOLS,
+    CPU_HEAVY_TOOLS,
+    GPU_HEAVY_TOOLS,
+    HEAVY_TOOLS,
+    EventBroadcaster,
+    JobManager,
+    _job_resource_classes,
+    estimate_job,
+)
 from tools.dashboard.server import create_server
+from tools.metrics_log import MetricsLogger
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -801,5 +816,611 @@ for _ in range(200):
         srv.shutdown()
         srv.server_close()
         t.join(timeout=3)
+
+
+# ---------------------------------------------------------------------------
+# 4. Track 4: Resource-Aware Concurrency, DAG Chaining, Post-Checkpoint Eval & I/O Hygiene
+# ---------------------------------------------------------------------------
+
+
+def test_resource_class_classification_and_backward_compat():
+    assert {"train_batch", "train_prob5", "collect_positions", "label_bank", "variance"} <= CPU_HEAVY_TOOLS
+    assert {"train_batch", "train_prob5", "distill"} <= GPU_HEAVY_TOOLS
+    assert HEAVY_TOOLS == (CPU_HEAVY_TOOLS | GPU_HEAVY_TOOLS)
+
+    # Disjoint GPU vs CPU classification
+    assert _job_resource_classes("distill", ["python", "tools/distill.py", "--device", "mlx"]) == frozenset({"gpu"})
+    assert _job_resource_classes("distill", ["python", "tools/distill.py", "--device=cpu"]) == frozenset({"cpu"})
+    assert _job_resource_classes("label_bank", ["label_bank", "--threads", "14"]) == frozenset({"cpu"})
+    assert _job_resource_classes("variance", ["python", "variance.py", "--backend", "neon"]) == frozenset({"cpu"})
+    assert _job_resource_classes("collect_positions", ["python", "tools/collect_positions.py"]) == frozenset({"cpu"})
+    assert _job_resource_classes("play_models", ["python", "play_models.py"]) == frozenset({"cpu"})
+
+    # 0-ply MLX training claims cpu+gpu; 1-ply training (~96% CPU NEON) claims cpu only
+    assert _job_resource_classes("train_batch", ["python", "train_batch.py", "--device", "mlx"]) == frozenset({"cpu", "gpu"})
+    assert _job_resource_classes("train_batch", ["python", "train_batch.py", "--device", "mlx", "--plies", "0"]) == frozenset({"cpu", "gpu"})
+    assert _job_resource_classes("train_batch", ["python", "train_batch.py", "--device", "mlx", "--oneply"]) == frozenset({"cpu"})
+    assert _job_resource_classes("train_prob5", ["python", "train_prob5.py", "--device", "mlx", "--plies", "1"]) == frozenset({"cpu"})
+    assert _job_resource_classes("train_batch", ["python", "train_batch.py", "--device", "cpu"]) == frozenset({"cpu"})
+
+    # Lightweight utilities claim no locks
+    assert _job_resource_classes("export_bgnv", ["python", "tools/export_bgnv_stdlib.py"]) == frozenset()
+    assert _job_resource_classes("average_checkpoints", ["python", "tools/average_checkpoints.py"]) == frozenset()
+
+
+def test_resource_aware_concurrent_gpu_and_cpu_jobs(tmp_path: Path):
+    """GPU-only `distill --device mlx` runs concurrently with CPU-bound `variance`/`label_bank`,
+    while CPU+CPU and GPU+GPU still return HTTP 409 conflict."""
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "experiments" / "head_to_head").mkdir(parents=True)
+    (tmp_path / "working_models").mkdir()
+    (tmp_path / "best_models").mkdir()
+
+    # Stub scripts that sleep until terminated
+    sleeper = "import time; print('STARTED', flush=True); time.sleep(30)\n"
+    (tmp_path / "tools" / "distill.py").write_text(sleeper, encoding="utf-8")
+    (tmp_path / "tools" / "collect_positions.py").write_text(sleeper, encoding="utf-8")
+    (tmp_path / "experiments" / "head_to_head" / "variance.py").write_text(sleeper, encoding="utf-8")
+    (tmp_path / "working_models" / "bank.npz").write_bytes(b"stub")
+    (tmp_path / "best_models" / "m.pt").write_bytes(b"stub")
+
+    jm = JobManager(tmp_path, EventBroadcaster())
+    try:
+        # 1. Start CPU-bound variance job
+        st1, r1 = jm.start_job({
+            "tool": "variance",
+            "side1": "best_models/m.pt",
+            "side2": "best_models/m.pt",
+            "reference": "best_models/m.pt",
+            "pairs": 100,
+            "backend": "neon",
+            "caffeinate": False,
+            "run_id": "cpu_var_1",
+        })
+        assert st1 == 201 and r1["ok"] is True
+        assert r1["resources"] == ["cpu"]
+
+        # 2. Second CPU-bound job (`collect_positions`) must return 409 conflict on `cpu`
+        st_cpu2, r_cpu2 = jm.start_job({
+            "tool": "collect_positions",
+            "base_ckpt": "best_models/m.pt",
+            "games": 100,
+            "caffeinate": False,
+            "run_id": "cpu_collect_2",
+        })
+        assert st_cpu2 == 409 and r_cpu2["ok"] is False
+        assert r_cpu2["active_run_id"] == "cpu_var_1"
+        assert r_cpu2["conflicting_resources"] == ["cpu"]
+
+        # 3. `distill --device cpu` also conflicts on `cpu`
+        st_dcpu, r_dcpu = jm.start_job({
+            "tool": "distill",
+            "teacher_ckpt": "best_models/m.pt",
+            "bank_path": "working_models/bank.npz",
+            "device": "cpu",
+            "caffeinate": False,
+            "run_id": "distill_cpu",
+        })
+        assert st_dcpu == 409 and r_dcpu["conflicting_resources"] == ["cpu"]
+
+        # 4. `distill --device mlx` claims `gpu` only -> ALLOWED concurrently with CPU `variance`!
+        st_gpu, r_gpu = jm.start_job({
+            "tool": "distill",
+            "teacher_ckpt": "best_models/m.pt",
+            "bank_path": "working_models/bank.npz",
+            "device": "mlx",
+            "caffeinate": False,
+            "run_id": "gpu_distill_1",
+        })
+        assert st_gpu == 201 and r_gpu["ok"] is True
+        assert r_gpu["resources"] == ["gpu"]
+        assert len(jm.active_jobs()) == 2
+
+        # 5. A second `distill --device mlx` conflicts on `gpu`!
+        st_gpu2, r_gpu2 = jm.start_job({
+            "tool": "distill",
+            "teacher_ckpt": "best_models/m.pt",
+            "bank_path": "working_models/bank.npz",
+            "device": "mlx",
+            "caffeinate": False,
+            "run_id": "gpu_distill_2",
+        })
+        assert st_gpu2 == 409 and r_gpu2["ok"] is False
+        assert r_gpu2["active_run_id"] == "gpu_distill_1"
+        assert r_gpu2["conflicting_resources"] == ["gpu"]
+    finally:
+        jm.shutdown()
+
+
+def test_job_chaining_auto_launch_on_success_and_cancel_on_failure(tmp_path: Path):
+    """Queued child jobs auto-launch when parent exits 0 and auto-cancel (cascading) on parent failure."""
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "working_models").mkdir()
+    (tmp_path / "best_models").mkdir()
+    (tmp_path / "best_models" / "seed.pt").write_bytes(b"seed")
+
+    # Step 1 stub (collect_positions): writes --out file and exits 0 (or exits 2 if --seed 999)
+    (tmp_path / "tools" / "collect_positions.py").write_text(
+        """
+import pathlib, sys, time
+argv = sys.argv[1:]
+seed = argv[argv.index("--seed") + 1] if "--seed" in argv else "1"
+out_p = argv[argv.index("--out") + 1]
+time.sleep(0.15)
+if seed == "999":
+    print("SIMULATED FAILURE", flush=True)
+    sys.exit(2)
+pathlib.Path(out_p).parent.mkdir(parents=True, exist_ok=True)
+pathlib.Path(out_p).write_bytes(b"bank-data")
+print("COLLECT DONE", flush=True)
+""",
+        encoding="utf-8",
+    )
+    # Step 2 stub (distill): verifies --rows exists, writes --out file, exits 0
+    (tmp_path / "tools" / "distill.py").write_text(
+        """
+import pathlib, sys
+argv = sys.argv[1:]
+rows_p = argv[argv.index("--rows") + 1]
+out_p = argv[argv.index("--out") + 1]
+assert pathlib.Path(rows_p).is_file(), f"missing rows: {rows_p}"
+pathlib.Path(out_p).parent.mkdir(parents=True, exist_ok=True)
+pathlib.Path(out_p).write_bytes(b"distilled-pt")
+print("DISTILL DONE", flush=True)
+""",
+        encoding="utf-8",
+    )
+    # Step 3 stub (export_bgnv): verifies input .pt exists, writes output .bin
+    (tmp_path / "tools" / "export_bgnv_stdlib.py").write_text(
+        """
+import pathlib, sys
+in_p, out_p = sys.argv[1], sys.argv[2]
+assert pathlib.Path(in_p).is_file(), f"missing input: {in_p}"
+pathlib.Path(out_p).parent.mkdir(parents=True, exist_ok=True)
+pathlib.Path(out_p).write_bytes(b"bgnv-bin")
+print("EXPORT DONE", flush=True)
+""",
+        encoding="utf-8",
+    )
+
+    jm = JobManager(tmp_path, EventBroadcaster())
+    try:
+        # --- Scenario A: 3-stage overnight chain succeeds end-to-end ---
+        # Notice bank_ok.npz and dist_ok.pt do NOT exist yet when the chain is submitted!
+        st, chain_res = jm.start_chain([
+            {
+                "tool": "collect_positions",
+                "base_ckpt": "best_models/seed.pt",
+                "save_path": "working_models/bank_ok.npz",
+                "seed": 1,
+                "games": 100,
+                "caffeinate": False,
+                "run_id": "ok_step1",
+            },
+            {
+                "tool": "distill",
+                "teacher_ckpt": "best_models/seed.pt",
+                "bank_path": "working_models/bank_ok.npz",
+                "save_path": "working_models/dist_ok.pt",
+                "device": "mlx",
+                "caffeinate": False,
+                "run_id": "ok_step2",
+            },
+            {
+                "tool": "export_bgnv",
+                "base_ckpt": "working_models/dist_ok.pt",
+                "save_path": "local-exports/dist_ok.bin",
+                "caffeinate": False,
+                "run_id": "ok_step3",
+            },
+        ])
+        assert st == 201 and chain_res["ok"] is True
+        assert chain_res["run_ids"] == ["ok_step1", "ok_step2", "ok_step3"]
+        assert chain_res["jobs"][1]["depends_on"] == ["ok_step1"]
+        assert chain_res["jobs"][2]["depends_on"] == ["ok_step2"]
+
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            snap = jm.snapshot()
+            if snap["ok_step3"]["status"] in ("completed", "failed", "cancelled"):
+                break
+            time.sleep(0.05)
+
+        snap = jm.snapshot()
+        assert snap["ok_step1"]["status"] == "completed" and snap["ok_step1"]["exit_code"] == 0
+        assert snap["ok_step2"]["status"] == "completed" and snap["ok_step2"]["exit_code"] == 0
+        assert snap["ok_step3"]["status"] == "completed" and snap["ok_step3"]["exit_code"] == 0
+        assert (tmp_path / "local-exports" / "dist_ok.bin").is_file()
+
+        # --- Scenario B: Parent fails -> child & grandchild auto-cancel cleanly ---
+        st_f, fail_res = jm.start_chain([
+            {
+                "tool": "collect_positions",
+                "base_ckpt": "best_models/seed.pt",
+                "save_path": "working_models/bank_fail.npz",
+                "seed": 999,
+                "games": 100,
+                "caffeinate": False,
+                "run_id": "fail_step1",
+            },
+            {
+                "tool": "distill",
+                "teacher_ckpt": "best_models/seed.pt",
+                "bank_path": "working_models/bank_fail.npz",
+                "save_path": "working_models/dist_fail.pt",
+                "device": "mlx",
+                "caffeinate": False,
+                "run_id": "fail_step2",
+            },
+            {
+                "tool": "export_bgnv",
+                "base_ckpt": "working_models/dist_fail.pt",
+                "save_path": "local-exports/dist_fail.bin",
+                "caffeinate": False,
+                "run_id": "fail_step3",
+            },
+        ])
+        assert st_f == 201 and fail_res["ok"] is True
+
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            snap = jm.snapshot()
+            if snap["fail_step3"]["status"] in ("completed", "failed", "cancelled"):
+                break
+            time.sleep(0.05)
+
+        snap = jm.snapshot()
+        assert snap["fail_step1"]["status"] == "failed" and snap["fail_step1"]["exit_code"] == 2
+        assert snap["fail_step2"]["status"] == "cancelled"
+        assert "fail_step1" in (snap["fail_step2"].get("cancel_reason") or "")
+        assert snap["fail_step3"]["status"] == "cancelled"
+        assert "fail_step2" in (snap["fail_step3"].get("cancel_reason") or "")
+        assert not (tmp_path / "working_models" / "dist_fail.pt").exists()
+    finally:
+        jm.shutdown()
+
+
+def test_post_checkpoint_eval_hook_triggers_single_pass_neon_vr(tmp_path: Path):
+    """Opt-in `auto_eval_ref` / `auto_eval_pairs` launches a non-blocking Tier-1 NEON VR eval
+    when a `checkpoint` event appears in `metrics.jsonl`."""
+    (tmp_path / "working_models").mkdir()
+    (tmp_path / "best_models").mkdir()
+    (tmp_path / "experiments" / "head_to_head").mkdir(parents=True)
+    (tmp_path / "best_models" / "ref.pt").write_bytes(b"ref")
+
+    # Stub train_batch writes a periodic checkpoint + metrics event, then waits briefly
+    (tmp_path / "train_batch.py").write_text(
+        """
+import json, os, pathlib, time
+m = pathlib.Path(os.environ["BG_METRICS_LOG"])
+ckpt = pathlib.Path("working_models/auto_ep1000.pt")
+ckpt.write_bytes(b"ckpt-weights")
+with m.open("a", encoding="utf-8") as f:
+    f.write(json.dumps({"event": "run_start", "tool": "train_batch", "total_episodes": 2000}) + "\\n")
+    f.write(json.dumps({"event": "checkpoint", "path": "working_models/auto_ep1000.pt", "episodes": 1000, "round": 1, "kind": "periodic"}) + "\\n")
+time.sleep(0.6)
+with m.open("a", encoding="utf-8") as f:
+    f.write(json.dumps({"event": "run_end", "status": "completed", "episodes_done": 2000}) + "\\n")
+""",
+        encoding="utf-8",
+    )
+    # Stub variance.py records its argv to a marker file
+    (tmp_path / "experiments" / "head_to_head" / "variance.py").write_text(
+        """
+import json, pathlib, sys
+pathlib.Path("working_models/eval_argv.json").write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
+print("EVAL OK", flush=True)
+""",
+        encoding="utf-8",
+    )
+
+    jm = JobManager(tmp_path, EventBroadcaster())
+    try:
+        st, res = jm.start_job({
+            "tool": "train_batch",
+            "game_mode": "cubeful-money",
+            "hidden": [512, 512, 256, 256],
+            "episodes": 2000,
+            "auto_eval_ref": "best_models/ref.pt",
+            "auto_eval_pairs": 1200,
+            "auto_eval_workers": 4,
+            "caffeinate": False,
+            "run_id": "train_auto_eval",
+        })
+        assert st == 201 and res["ok"] is True
+
+        marker = tmp_path / "working_models" / "eval_argv.json"
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            if marker.is_file():
+                snap = jm.snapshot()
+                eval_ids = snap["train_auto_eval"].get("auto_eval_jobs") or []
+                if eval_ids and snap[eval_ids[0]]["status"] == "completed":
+                    break
+            time.sleep(0.05)
+
+        assert marker.is_file(), "post_checkpoint_eval did not trigger variance.py"
+        argv = json.loads(marker.read_text(encoding="utf-8"))
+        assert "--backend" in argv and "neon" in argv
+        assert "--single-pass" in argv
+        assert "--side1" in argv and "working_models/auto_ep1000.pt" in argv
+        assert "--reference" in argv and "best_models/ref.pt" in argv
+        assert "--pairs" in argv and "1200" in argv
+    finally:
+        jm.shutdown()
+
+
+def test_read_tail_lines_eof_seek_small_large_and_utf8(tmp_path: Path):
+    # 1. Missing and empty files
+    assert _read_tail_lines(tmp_path / "missing.log", max_lines=10) == ([], 0)
+    empty = tmp_path / "empty.log"
+    empty.write_bytes(b"")
+    assert _read_tail_lines(empty, max_lines=10) == ([], 0)
+
+    # 2. Small file without trailing newline
+    small = tmp_path / "small.log"
+    small.write_text("line1\nline2\nline3", encoding="utf-8")
+    lines, total = _read_tail_lines(small, max_lines=2)
+    assert lines == ["line2", "line3"]
+    assert total == 3
+    lines_all, total_all = _read_tail_lines(small, max_lines=10)
+    assert lines_all == ["line1", "line2", "line3"]
+    assert total_all == 3
+
+    # 3. Large multi-chunk file (~120 KB) with multi-byte UTF-8 across chunk boundaries
+    utf8_lines = [f"row {i:05d} — äöüß → Δ={i * 0.01:.2f} 🎯" for i in range(2500)]
+    large = tmp_path / "large_utf8.log"
+    large.write_text("\n".join(utf8_lines) + "\n", encoding="utf-8")
+    assert large.stat().st_size > 40_000
+
+    # Test with small chunk_size=257 (prime, forces UTF-8 multi-byte splits across chunk boundaries!)
+    tail, count = _read_tail_lines(large, max_lines=50, chunk_size=257)
+    assert tail == utf8_lines[-50:]
+    assert count >= 50
+
+    tail_default, _ = _read_tail_lines(large, max_lines=200)
+    assert tail_default == utf8_lines[-200:]
+
+
+def test_registry_caches_hit_and_invalidation(tmp_path: Path, monkeypatch):
+    clear_caches()
+
+    # 1. parse_metrics_jsonl() (mtime_ns, size) cache hit & invalidation on growth
+    run_dir = tmp_path / "runs" / "cache_run"
+    run_dir.mkdir(parents=True)
+    mp = run_dir / "metrics.jsonl"
+    ev1 = {"ts": "2026-12-06T12:00:00Z", "tool": "label_bank", "event": "progress", "phase": "broad", "items": 100, "total_items": 1000}
+    mp.write_text(json.dumps(ev1) + "\n", encoding="utf-8")
+
+    read_calls = 0
+    orig_read_text = Path.read_text
+
+    def counting_read_text(self: Path, *args, **kwargs):
+        nonlocal read_calls
+        if self == mp:
+            read_calls += 1
+        return orig_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", counting_read_text)
+
+    p1 = parse_metrics_jsonl(mp, "cache_run")
+    assert p1["run"]["phase"] == "broad"
+    assert p1["run"]["items"] == 100
+    assert read_calls == 1
+
+    # Second call with identical mtime_ns & size must hit cache (zero extra read_text!)
+    p2 = parse_metrics_jsonl(mp, "cache_run")
+    assert p2["run"]["phase"] == "broad"
+    assert p2["run"]["items"] == 100
+    assert read_calls == 1
+
+    # Appending a new line grows size -> automatic cache invalidation
+    ev2 = {"ts": "2026-12-06T12:00:05Z", "tool": "label_bank", "event": "progress", "phase": "hard", "items": 250, "total_items": 1000}
+    with mp.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(ev2) + "\n")
+
+    p3 = parse_metrics_jsonl(mp, "cache_run")
+    assert p3["run"]["phase"] == "hard"
+    assert p3["run"]["items"] == 250
+    assert read_calls == 2
+
+    # 2. load_benchmarks() cache hit & invalidation
+    res_dir = tmp_path / "experiments" / "head_to_head" / "results"
+    res_dir.mkdir(parents=True)
+    csv_p = res_dir / "h2h_experimental_vs_prod.csv"
+    csv_p.write_text("side1,side1_md5,edge_mEq,ci_lo,ci_hi\nmodel_a,aabbccdd,10.5,9.0,12.0\n", encoding="utf-8")
+
+    bm_reads = 0
+
+    def counting_bm_read_text(self: Path, *args, **kwargs):
+        nonlocal bm_reads
+        if self == csv_p:
+            bm_reads += 1
+        return orig_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", counting_bm_read_text)
+
+    b1 = load_benchmarks(tmp_path)
+    assert b1["by_md5"]["aabbccdd"]["vs_former_prod_meq"] == 10.5
+    assert bm_reads == 1
+
+    b2 = load_benchmarks(tmp_path)
+    assert b2["by_md5"]["aabbccdd"]["vs_former_prod_meq"] == 10.5
+    assert bm_reads == 1
+
+    # Modify CSV -> invalidates cache automatically
+    csv_p.write_text("side1,side1_md5,edge_mEq,ci_lo,ci_hi\nmodel_a,aabbccdd,14.25,13.0,15.5\n", encoding="utf-8")
+    b3 = load_benchmarks(tmp_path)
+    assert b3["by_md5"]["aabbccdd"]["vs_former_prod_meq"] == 14.25
+    assert bm_reads == 2
+
+    # 3. inspect_system() per-repo TTL cache hit & clear_caches() invalidation
+    cmd_calls = 0
+    import tools.dashboard.registry as reg_mod
+
+    def fake_quick_cmd(cmd, cwd, timeout=2.0):
+        nonlocal cmd_calls
+        cmd_calls += 1
+        return "main"
+
+    monkeypatch.setattr(reg_mod, "_quick_cmd", fake_quick_cmd)
+    s1 = inspect_system(tmp_path)
+    assert s1["repo_root"] == str(tmp_path)
+    first_calls = cmd_calls
+    assert first_calls >= 1
+
+    s2 = inspect_system(tmp_path)
+    assert s2 is s1
+    assert cmd_calls == first_calls
+
+    clear_caches()
+    inspect_system(tmp_path)
+    assert cmd_calls > first_calls
+
+
+def test_metrics_logger_disabled_fast_path(monkeypatch):
+    import tools.metrics_log as ml_mod
+
+    monkeypatch.delenv(ml_mod.ENV_METRICS_LOG, raising=False)
+    sanitize_calls = 0
+    ts_calls = 0
+
+    def spy_sanitize(val):
+        nonlocal sanitize_calls
+        sanitize_calls += 1
+        return val
+
+    def spy_utc_iso():
+        nonlocal ts_calls
+        ts_calls += 1
+        return "2026-12-06T00:00:00Z"
+
+    monkeypatch.setattr(ml_mod, "_sanitize", spy_sanitize)
+    monkeypatch.setattr(ml_mod, "utc_iso", spy_utc_iso)
+
+    mlog = MetricsLogger(None, tool="fast_noop")
+    assert not mlog.enabled
+    rec = mlog.round(round=1, big_payload={"a": [1, 2, 3]}, loss=float("nan"))
+    assert rec == {"event": "round"}
+    assert sanitize_calls == 0
+    assert ts_calls == 0
+
+
+def test_generated_neon_vr_commands_include_single_pass_and_workers():
+    # 1. advisor.calculate_power()
+    p_cf = calculate_power({"matchup": "cubeful_0p", "pairs": 5000})
+    assert "--backend neon" in p_cf["command_neon"]
+    assert "--single-pass" in p_cf["command_neon"]
+    assert "--workers" in p_cf["command_neon"]
+
+    # 2. registry.diff_models()
+    m_stub_a = {
+        "path": "working_models/a.pt",
+        "track": "cubeful-money",
+        "params": 1_000_000,
+        "l2_mb_10t": 10.0,
+        "est_2ply_ms": 15.0,
+        "benchmarks": {"vs_gnubg0_meq": 105.0, "vs_prod_meq": 11.0},
+        "train_params": {},
+    }
+    m_stub_b = {
+        "path": "best_models/cubeful_money_512_512_256_256.pt",
+        "track": "cubeful-money",
+        "params": 562_945,
+        "l2_mb_10t": 7.5,
+        "est_2ply_ms": 12.0,
+        "benchmarks": {"vs_gnubg0_meq": 94.1, "vs_prod_meq": 0.0},
+        "train_params": {},
+    }
+    diff = diff_models(m_stub_a, m_stub_b)
+    assert "--backend neon --single-pass" in diff["suggested_h2h"]["tier1_cmd"]
+    assert "--backend neon --single-pass" in diff["suggested_h2h"]["tier2_cmd"]
+
+    # 3. registry.build_pipeline() NEON variance stages
+    sys_checks = {
+        "venv": {"ok": True},
+        "libpuretd_neon": {"ok": True},
+        "bearoff_db": {"ok": True},
+    }
+    pipe = build_pipeline(REPO_ROOT, runs=[], system_checks=sys_checks)
+    for track_id in ("cubeful-money", "cubeless_prob5"):
+        stages = {s["id"]: s for s in pipe["tracks"][track_id]["stages"]}
+        for sid in ("phase3_match_calib", "tier3_certify"):
+            cmd = stages[sid]["command"]
+            assert "--backend neon --single-pass" in cmd
+            assert "--workers" in cmd
+
+
+def test_http_jobs_chain_and_jobs_listing(tmp_path: Path):
+    """End-to-end HTTP test for POST /api/jobs/chain and GET /api/jobs queued/active fields."""
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "working_models").mkdir()
+    (tmp_path / "best_models").mkdir()
+    (tmp_path / "best_models" / "seed.pt").write_bytes(b"seed")
+
+    (tmp_path / "tools" / "collect_positions.py").write_text(
+        "import pathlib, sys, time; argv=sys.argv[1:]; out=argv[argv.index('--out')+1]; "
+        "time.sleep(0.15); pathlib.Path(out).parent.mkdir(parents=True, exist_ok=True); "
+        "pathlib.Path(out).write_bytes(b'ok')\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tools" / "export_bgnv_stdlib.py").write_text(
+        "import pathlib, sys; pathlib.Path(sys.argv[2]).parent.mkdir(parents=True, exist_ok=True); "
+        "pathlib.Path(sys.argv[2]).write_bytes(b'bin')\n",
+        encoding="utf-8",
+    )
+
+    srv = create_server(host="127.0.0.1", port=0, repo_root=tmp_path, quiet=True)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+    t.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        code, res = _http_json(
+            f"{base}/api/jobs/chain",
+            method="POST",
+            body={
+                "steps": [
+                    {
+                        "tool": "collect_positions",
+                        "base_ckpt": "best_models/seed.pt",
+                        "save_path": "working_models/http_bank.npz",
+                        "games": 100,
+                        "caffeinate": False,
+                        "run_id": "http_s1",
+                    },
+                    {
+                        "tool": "export_bgnv",
+                        "base_ckpt": "best_models/seed.pt",
+                        "save_path": "local-exports/http_out.bin",
+                        "caffeinate": False,
+                        "run_id": "http_s2",
+                    },
+                ]
+            },
+        )
+        assert code == 201 and res["ok"] is True
+        assert res["run_ids"] == ["http_s1", "http_s2"]
+
+        code_j, jobs_payload = _http_json(f"{base}/api/jobs")
+        assert code_j == 200
+        assert "active_jobs" in jobs_payload and "queued_jobs" in jobs_payload
+
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            _, detail = _http_json(f"{base}/api/runs/http_s2")
+            if detail["run"]["status"] in ("completed", "failed", "cancelled"):
+                break
+            time.sleep(0.05)
+
+        _, detail = _http_json(f"{base}/api/runs/http_s2")
+        assert detail["run"]["status"] == "completed"
+        assert (tmp_path / "local-exports" / "http_out.bin").is_file()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=3)
+
+
 
 

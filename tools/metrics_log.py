@@ -106,6 +106,9 @@ class MetricsLogger:
 
     def log(self, event: str, **fields: Any) -> Dict[str, Any]:
         """Emit one flushed JSONL record for `event` and return the record dict."""
+        if not self.enabled:
+            return {"event": str(event)}
+
         record: Dict[str, Any] = {
             "ts": utc_iso(),
             "run_id": self.run_id,
@@ -115,9 +118,6 @@ class MetricsLogger:
             record["tool"] = self.tool
         for k, v in fields.items():
             record[str(k)] = _sanitize(v)
-
-        if not self.enabled:
-            return record
 
         line = json.dumps(record, allow_nan=False, separators=(",", ":")) + "\n"
         with self._lock:

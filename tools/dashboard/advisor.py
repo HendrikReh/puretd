@@ -8,12 +8,17 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import math
+import os
 from pathlib import Path
 import re
 import statistics
 from typing import Any
 
 from .registry import compute_l2_footprint
+
+
+def _default_neon_workers() -> int:
+    return max(1, os.cpu_count() or 14)
 
 
 # ---------------------------------------------------------------------------
@@ -147,10 +152,11 @@ def calculate_power(payload: dict[str, Any]) -> dict[str, Any]:
     if plies1 > 0 or plies2 > 0:
         ply_flags = f" --plies1 {plies1} --plies2 {plies2} --rust-preset play-2ply"
 
+    neon_workers = _default_neon_workers()
     cmd_neon = (
-        f".venv/bin/python experiments/head_to_head/variance.py --backend neon "
+        f".venv/bin/python experiments/head_to_head/variance.py --backend neon --single-pass "
         f"--game-mode {game_mode} --side1 {side1} --side2 {side2} "
-        f"--reference {reference} --pairs {pairs} --workers 14"
+        f"--reference {reference} --pairs {pairs} --workers {neon_workers}"
     ) if neon_pps > 0 else None
 
     cmd_rust = (
@@ -168,7 +174,7 @@ def calculate_power(payload: dict[str, Any]) -> dict[str, Any]:
             "reference": reference,
             "pairs": pairs,
             "backend": "neon",
-            "workers": 14,
+            "workers": neon_workers,
             "plies1": 0,
             "plies2": 0,
         }

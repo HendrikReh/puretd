@@ -12,7 +12,7 @@ saved in a format separate from run.py's. No coefficient is fitted:
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from contextlib import ExitStack
 from datetime import datetime, timezone
 import hashlib
@@ -24,6 +24,7 @@ from pathlib import Path
 import platform
 import subprocess
 import sys
+import threading
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -80,7 +81,7 @@ def _init_worker(paths, backend, every, cubeful=False, jacoby=True, gnubg_plies=
         return
     if any(p in GNUBG_SIDES for p in paths[:2]):
         _EXTERNAL_RUNNER = ExternalRunner(paths, backend, every, cubeful, jacoby, gnubg_plies,
-                                          native_plies, root_filter)
+                                          native_plies, root_filter, single_pass=single_pass)
         return
     from c_api.puretd_py import Engine
     engines = [Engine(p, backend=backend) for p in paths]
@@ -89,13 +90,9 @@ def _init_worker(paths, backend, every, cubeful=False, jacoby=True, gnubg_plies=
     _ENGINES = (*engines, every, cubeful, jacoby, tuple(native_plies))
 
 
-def _chunk(args):
-    if _RUST_RUNNER is not None:
-        return _RUST_RUNNER.chunk(args, pair_seed)
-    if _EXTERNAL_RUNNER is not None:
-        return _EXTERNAL_RUNNER.chunk(args, pair_seed)
+def _chunk_native(args, engines_tuple, single_pass, cpu_clock=time.process_time):
     from c_api.puretd_py import Rng, game_opts, play_game
-    a, b, ref, every, cubeful, jacoby, native_plies = _ENGINES
+    a, b, ref, every, cubeful, jacoby, native_plies = engines_tuple
     seed, start, count = args
     raw = np.empty((count, 2))
     luck = np.empty_like(raw)
@@ -111,12 +108,12 @@ def _chunk(args):
     for i, pid in enumerate(range(start, start + count)):
         for leg, (white, black) in enumerate(((a, b), (b, a))):
             opts = leg_opts[leg]
-            if _SINGLE_PASS:
+            if single_pass:
                 rng = Rng(pair_seed(seed, pid), a.backend)
-                t0, c0 = time.perf_counter(), time.process_time()
+                t0, c0 = time.perf_counter(), cpu_clock()
                 vr, _ = play_game(white, black, opts, rng,
                                   reference=ref, vr_every=every)
-                cpu_seconds[i, 1] += time.process_time() - c0
+                cpu_seconds[i, 1] += cpu_clock() - c0
                 seconds[i, 1] += time.perf_counter() - t0
                 base = vr
             else:
@@ -124,10 +121,10 @@ def _chunk(args):
                 # Alternate timing order to limit systematic warm-cache effects.
                 for mode in ((0, 1) if (pid + leg) % 2 == 0 else (1, 0)):
                     rng = Rng(pair_seed(seed, pid), a.backend)
-                    t0, c0 = time.perf_counter(), time.process_time()
+                    t0, c0 = time.perf_counter(), cpu_clock()
                     res, _ = play_game(white, black, opts, rng,
                                        reference=ref if mode else None, vr_every=every)
-                    cpu_seconds[i, mode] += time.process_time() - c0
+                    cpu_seconds[i, mode] += cpu_clock() - c0
                     seconds[i, mode] += time.perf_counter() - t0
                     outcomes[mode], states[mode] = res, rng.getstate()
                 base, vr = outcomes[0], outcomes[1]
@@ -144,6 +141,91 @@ def _chunk(args):
     return start, dict(raw=raw, luck=luck, turns=turns, corrected=corrected,
                        seconds=seconds, cpu_seconds=cpu_seconds,
                        cube_value=cube_value, ended_by_drop=ended_by_drop)
+
+
+def _chunk(args):
+    if _RUST_RUNNER is not None:
+        return _RUST_RUNNER.chunk(args, pair_seed)
+    if _EXTERNAL_RUNNER is not None:
+        return _EXTERNAL_RUNNER.chunk(args, pair_seed)
+    return _chunk_native(args, _ENGINES, _SINGLE_PASS, cpu_clock=time.process_time)
+
+
+class _ThreadedNeonRunner:
+    """In-process ThreadPoolExecutor runner for --backend neon.
+
+    Each worker thread owns its own thread-confined C ``Engine`` instances
+    while sharing one immutable ``Arc<Model>`` per unique weight file via
+    ``rust/puretd-capi-neon``'s weight cache (keeping packed weights in L2).
+    """
+
+    def __init__(self, bins, backend, every, cubeful, jacoby, native_plies,
+                 root_filter, single_pass):
+        from c_api.puretd_py import Engine, load_lib
+        self.bins = tuple(bins)
+        self.backend = backend
+        self.every = every
+        self.cubeful = cubeful
+        self.jacoby = jacoby
+        self.native_plies = tuple(native_plies)
+        self.root_filter = root_filter
+        self.single_pass = bool(single_pass)
+        load_lib(backend)
+        self._tls = threading.local()
+        self._lock = threading.Lock()
+        self._created: list[Engine] = []
+        # Pre-populate the process-wide Arc<Model> cache on the main thread
+        # before any worker threads open the weight files concurrently.
+        self._warm: list[Engine] = [Engine(p, backend) for p in dict.fromkeys(self.bins)]
+
+    def _get_engines(self):
+        engs = getattr(self._tls, "engines", None)
+        if engs is not None:
+            return engs
+        from c_api.puretd_py import Engine
+        opened = [Engine(p, self.backend) for p in self.bins]
+        for e in opened[:2]:
+            e.set_root_filter(self.root_filter)
+        with self._lock:
+            self._created.extend(opened)
+        engs = (*opened, self.every, self.cubeful, self.jacoby, self.native_plies)
+        self._tls.engines = engs
+        return engs
+
+    def chunk(self, args):
+        return _chunk_native(
+            args, self._get_engines(), self.single_pass, cpu_clock=time.thread_time
+        )
+
+    def close(self):
+        with self._lock:
+            to_close = list(self._created)
+            self._created.clear()
+        to_close.extend(self._warm)
+        self._warm.clear()
+        for e in to_close:
+            try:
+                e.close()
+            except Exception:
+                pass
+
+
+def _export_bin_fast(path: str, cache: dict[str, str] | None = None) -> str:
+    """Export a .pt checkpoint to BGNV .bin without importing torch when possible."""
+    if path.endswith(".bin"):
+        return path
+    if cache is not None and path in cache:
+        return cache[path]
+    from c_api.puretd_py import _private_export_path, export_bin
+    try:
+        from tools.export_bgnv_stdlib import export_pt_to_bgnv
+        out_path = _private_export_path(Path(path).stem)
+        export_pt_to_bgnv(path, out_path)
+    except Exception:
+        out_path = export_bin(path)
+    if cache is not None:
+        cache[path] = out_path
+    return out_path
 
 
 def _estimate(x):
@@ -305,7 +387,7 @@ def main(argv=None):
     ap.add_argument("--pair-start", type=int, default=0)
     ap.add_argument("--seed", type=int, default=20261024)
     ap.add_argument("--workers", type=int, default=None,
-                    help="worker processes (default: 10 for --backend rust, 8 otherwise)")
+                    help="worker threads/processes (default: CPU count for --backend neon, 10 for --backend rust, 8 otherwise)")
     ap.add_argument("--chunk-pairs", type=int, default=50)
     ap.add_argument("--backend", default=_default_backend(),
                     choices=("neon", "simd", "ref", "cblas", "torch", "rust"))
@@ -337,11 +419,18 @@ def main(argv=None):
         return
     use_rust = a.backend == "rust"
     if a.workers is None:
-        a.workers = min(10, os.cpu_count() or 1) if use_rust else 8
+        if use_rust:
+            a.workers = min(10, os.cpu_count() or 1)
+        elif a.backend == "neon":
+            a.workers = os.cpu_count() or 8
+        else:
+            a.workers = 8
     cubeful = a.game_mode == "cubeful-money"
     default4, default3 = (DEFAULT_CF_4L, DEFAULT_CF_3L) if cubeful else (DEFAULT_4L, DEFAULT_3L)
     a.side1, a.side2, a.reference = a.side1 or str(default4), a.side2 or str(default3), a.reference or str(default4)
-    from experiments.head_to_head.variance_external import GNUBG_SIDES, preflight
+    from experiments.head_to_head.variance_external import (
+        GNUBG_SIDES, _fast_child_cpu_available, preflight,
+    )
     has_external = any(p in GNUBG_SIDES for p in (a.side1, a.side2))
     if a.reference in GNUBG_SIDES:
         ap.error("--reference must be a native money model; GNU Backgammon is supported as a player")
@@ -382,23 +471,20 @@ def main(argv=None):
     os.environ.setdefault("BGC_BF16", "0")
 
     torch_version = None
-    if not use_rust:
+    if a.backend == "torch":
         import torch
         torch.set_num_threads(1)
         torch_version = torch.__version__
-    else:
-        try:
-            import torch
-            torch.set_num_threads(1)
-            torch_version = torch.__version__
-        except ModuleNotFoundError:
-            pass
 
     rust_threads = a.rust_threads if a.rust_threads is not None else (1 if a.workers > 1 else None)
     rust_preset = a.rust_preset if a.rust_preset is not None else (
         "play-2ply" if (use_rust and any(n == 2 for n in native_plies)) else None
     )
     janowski_opts = None
+
+    ext_darwin_cpu_acct = (
+        "worker+gnubg-proc-pidinfo" if _fast_child_cpu_available() else "worker+gnubg-ps"
+    )
 
     if use_rust:
         import puretd_rs
@@ -459,16 +545,21 @@ def main(argv=None):
             else ("rust-inproc-single-pass" if a.single_pass else "rust-inproc-dual-replay")
         )
         cpu_acct = (
-            ("worker+gnubg-ps" if sys.platform == "darwin" else "worker+per-mode-gnubg-proc-stat")
+            (ext_darwin_cpu_acct if sys.platform == "darwin" else "worker+per-mode-gnubg-proc-stat")
             if has_external else "worker-process"
         )
     else:
-        from c_api.puretd_py import Engine, KIND_EQUITY, KIND_PROB5, KIND_CUBEFUL, ensure_lib, export_bin
+        from c_api.puretd_py import Engine, KIND_EQUITY, KIND_PROB5, KIND_CUBEFUL, ensure_lib
         lib = ensure_lib(a.backend)
         paths = [p if p in GNUBG_SIDES else str(Path(p).resolve())
                  for p in (a.side1, a.side2, a.reference)]
-        # Export once in the parent. Spawned workers need only NumPy and the C API.
-        bins = [p if p in GNUBG_SIDES or p.endswith(".bin") else export_bin(p) for p in paths]
+        # Export once in the parent (zero-torch stdlib exporter with export_bin fallback).
+        export_cache: dict[str, str] = {}
+        bins = [p if p in GNUBG_SIDES else _export_bin_fast(p, export_cache) for p in paths]
+        if torch_version is None and "torch" in sys.modules:
+            _torch = sys.modules["torch"]
+            _torch.set_num_threads(1)
+            torch_version = getattr(_torch, "__version__", None)
         with ExitStack() as stack:
             engines = [Engine(p, a.backend) for p in bins if p not in GNUBG_SIDES]
             for e in engines:
@@ -487,7 +578,7 @@ def main(argv=None):
             "native-c-single-pass" if a.single_pass else "native-c"
         )
         cpu_acct = (
-            ("worker+gnubg-ps" if sys.platform == "darwin" else "worker+per-mode-gnubg-proc-stat")
+            (ext_darwin_cpu_acct if sys.platform == "darwin" else "worker+per-mode-gnubg-proc-stat")
             if has_external else "worker-process"
         )
 
@@ -553,6 +644,7 @@ def main(argv=None):
     print(f"{a.pairs} pairs; {a.workers} workers; backend={a.backend}; "
           f"single_pass={a.single_pass}; reference={Path(_spec_parts(a.reference)[1]).name}; "
           f"every={a.every}; plies={meta['plies']}", flush=True)
+    use_neon_threads = (a.backend == "neon" and not has_external and a.workers > 1)
     try:
         if a.workers == 1:
             _init_worker(bins, a.backend, a.every, cubeful, a.jacoby, a.plies,
@@ -577,8 +669,49 @@ def main(argv=None):
                         )
                         last = now
             finally:
+                global _ENGINES, _EXTERNAL_RUNNER, _RUST_RUNNER
                 if _RUST_RUNNER is not None:
                     _RUST_RUNNER.close()
+                    _RUST_RUNNER = None
+                if _EXTERNAL_RUNNER is not None:
+                    _EXTERNAL_RUNNER.close()
+                    _EXTERNAL_RUNNER = None
+                if _ENGINES is not None:
+                    for e in _ENGINES[:3]:
+                        try:
+                            e.close()
+                        except Exception:
+                            pass
+                    _ENGINES = None
+        elif use_neon_threads:
+            runner = _ThreadedNeonRunner(
+                bins, a.backend, a.every, cubeful, a.jacoby,
+                native_plies, root_filter, a.single_pass,
+            )
+            try:
+                with ThreadPoolExecutor(
+                    max_workers=a.workers, thread_name_prefix="puretd-vr-neon"
+                ) as pool:
+                    futures = [pool.submit(runner.chunk, task) for task in tasks]
+                    for f in as_completed(futures):
+                        start, data = f.result()
+                        batches.append((start, data))
+                        done += len(data["raw"])
+                        now = time.perf_counter()
+                        if now - last >= 15 or done == a.pairs:
+                            el = now - started
+                            eta = el / max(done, 1) * max(a.pairs - done, 0)
+                            print(f"  {done}/{a.pairs} pairs in {el:.1f}s", flush=True)
+                            mlog.progress(
+                                items=done,
+                                total_items=a.pairs,
+                                items_per_sec=round(done / max(el, 1e-9), 2),
+                                elapsed_s=round(el, 3),
+                                eta_s=round(eta, 2),
+                            )
+                            last = now
+            finally:
+                runner.close()
         else:
             with ProcessPoolExecutor(
                 max_workers=a.workers, mp_context=mp.get_context("spawn"),

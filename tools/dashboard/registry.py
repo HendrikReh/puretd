@@ -7,6 +7,7 @@ inspection skips raw tensor payload bytes so `/api/models` responds in < 200 ms.
 from __future__ import annotations
 
 from collections import OrderedDict
+import copy
 import csv
 from datetime import datetime, timezone
 import hashlib
@@ -308,6 +309,34 @@ def _file_md5(path: Path) -> str:
 _PT_CACHE_LOCK = threading.Lock()
 _PT_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
 
+# Thread-safe cache for repo benchmark files keyed by repo_root -> (fingerprint, by_md5, by_stem)
+_BENCHMARKS_CACHE_LOCK = threading.Lock()
+_BENCHMARKS_CACHE: dict[
+    str,
+    tuple[tuple[tuple[str, int, int], ...], dict[str, dict[str, Any]], dict[str, dict[str, Any]]],
+] = {}
+
+# Thread-safe cache for parsed metrics.jsonl keyed by abs_path -> (mtime_ns, size, parsed_file_data)
+_METRICS_JSONL_CACHE_LOCK = threading.Lock()
+_METRICS_JSONL_CACHE: dict[str, tuple[int, int, dict[str, Any]]] = {}
+
+# Short-TTL cache for inspect_system() keyed by repo_root -> (monotonic_ts, data)
+_SYSTEM_CACHE_TTL_S = 15.0
+_SYSTEM_CACHE_LOCK = threading.Lock()
+_SYSTEM_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+
+
+def clear_caches() -> None:
+    """Clear all in-memory dashboard caches (intended for tests & forced refreshes)."""
+    with _PT_CACHE_LOCK:
+        _PT_CACHE.clear()
+    with _BENCHMARKS_CACHE_LOCK:
+        _BENCHMARKS_CACHE.clear()
+    with _METRICS_JSONL_CACHE_LOCK:
+        _METRICS_JSONL_CACHE.clear()
+    with _SYSTEM_CACHE_LOCK:
+        _SYSTEM_CACHE.clear()
+
 
 def inspect_checkpoint(path: Path) -> dict[str, Any]:
     """Cached metadata + MD5 inspection for a `.pt` checkpoint."""
@@ -360,8 +389,45 @@ def _safe_float(val: Any) -> float | None:
         return None
 
 
-def load_benchmarks(repo_root: Path, run_evals: list[dict[str, Any]] | None = None) -> dict[str, dict[str, Any]]:
-    """Parse real repo benchmark results keyed by 8-char MD5 (and fallback filename stem)."""
+def _benchmark_source_fingerprint(repo_root: Path) -> tuple[tuple[str, int, int], ...]:
+    """Build a lightweight `(rel_path, mtime_ns, size)` fingerprint of all benchmark input files."""
+    res_dir = repo_root / "experiments" / "head_to_head" / "results"
+    candidates: list[Path] = [
+        res_dir / "h2h_cubeful_summary.csv",
+        res_dir / "h2h_cubeless_summary.csv",
+        res_dir / "h2h_experimental_vs_prod.csv",
+        res_dir / "h2h_wide5L_vs_gnubg0_paired.csv",
+        res_dir / "h2h_model_table_rows_20260810.csv",
+        repo_root / "best_models" / "experimental" / "README.md",
+        repo_root / "best_models" / "experimental" / "small_models" / "README.md",
+        repo_root / "README.md",
+    ]
+    vr_dir = res_dir / "gnubg_vr_20261105"
+    if vr_dir.is_dir():
+        candidates.extend(sorted(vr_dir.glob("*.json")))
+    r2_dir = res_dir / "rust_2v1_20261205"
+    if r2_dir.is_dir():
+        candidates.extend(sorted(r2_dir.glob("*_1k.json")))
+
+    fp: list[tuple[str, int, int]] = []
+    for p in candidates:
+        try:
+            st = p.stat()
+            fp.append((str(p.relative_to(repo_root)), st.st_mtime_ns, st.st_size))
+        except OSError:
+            continue
+    return tuple(fp)
+
+
+def _load_static_benchmarks(repo_root: Path) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Parse on-disk repo benchmark CSV/JSON/README files with `(mtime_ns, size)` caching."""
+    root_key = str(repo_root.resolve())
+    fp = _benchmark_source_fingerprint(repo_root)
+    with _BENCHMARKS_CACHE_LOCK:
+        cached = _BENCHMARKS_CACHE.get(root_key)
+        if cached is not None and cached[0] == fp:
+            return copy.deepcopy((cached[1], cached[2]))
+
     by_md5: dict[str, dict[str, Any]] = {}
     by_stem: dict[str, dict[str, Any]] = {}
 
@@ -575,6 +641,15 @@ def load_benchmarks(repo_root: Path, run_evals: list[dict[str, Any]] | None = No
             b.setdefault("vs_gnubg1_meq", round(float(m_cf1.group(1)), 2))
             b.setdefault("vs_gnubg1_ci", [round(float(m_cf1.group(2)), 2), round(float(m_cf1.group(3)), 2)])
 
+    with _BENCHMARKS_CACHE_LOCK:
+        _BENCHMARKS_CACHE[root_key] = (fp, by_md5, by_stem)
+    return copy.deepcopy((by_md5, by_stem))
+
+
+def load_benchmarks(repo_root: Path, run_evals: list[dict[str, Any]] | None = None) -> dict[str, dict[str, Any]]:
+    """Parse real repo benchmark results keyed by 8-char MD5 (and fallback filename stem)."""
+    by_md5, by_stem = _load_static_benchmarks(repo_root)
+
     # 9. Merge eval events from runs/*/metrics.jsonl (live / newly evaluated checkpoints!)
     for ev in (run_evals or []):
         side1 = ev.get("side1") or ""
@@ -586,7 +661,7 @@ def load_benchmarks(repo_root: Path, run_evals: list[dict[str, Any]] | None = No
         if not side1 or mean_meq is None:
             continue
         stem = Path(side1).stem
-        b = ensure(stem=stem)
+        b = by_stem.setdefault(stem, {})
         ci = [round(ci_lo, 2), round(ci_hi, 2)] if (ci_lo is not None and ci_hi is not None) else None
         if "gnubg" in side2:
             b["vs_gnubg0_meq"] = round(mean_meq, 2)
@@ -892,6 +967,7 @@ def diff_models(model_a: dict[str, Any], model_b: dict[str, Any]) -> dict[str, A
         else "best_models/cubeful_money_512_512_256_256.pt"
     )
 
+    neon_workers = max(1, os.cpu_count() or 14)
     t1_payload = {
         "tool": "variance",
         "game_mode": game_mode,
@@ -900,7 +976,7 @@ def diff_models(model_a: dict[str, Any], model_b: dict[str, Any]) -> dict[str, A
         "reference": ref_ckpt,
         "pairs": 5000,
         "backend": "neon",
-        "workers": 14,
+        "workers": neon_workers,
     }
     t2_payload = {
         **t1_payload,
@@ -910,7 +986,7 @@ def diff_models(model_a: dict[str, Any], model_b: dict[str, Any]) -> dict[str, A
     def _fmt_cmd(p: dict[str, Any]) -> str:
         return (
             f".venv/bin/python experiments/head_to_head/variance.py "
-            f"--backend {p['backend']} --game-mode {p['game_mode']} "
+            f"--backend {p['backend']} --single-pass --game-mode {p['game_mode']} "
             f"--side1 {p['side1']} --side2 {p['side2']} "
             f"--reference {p['reference']} --pairs {p['pairs']} --workers {p['workers']}"
         )
@@ -968,15 +1044,53 @@ def build_lineage(models: list[dict[str, Any]]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _read_tail_lines(path: Path, max_lines: int = 200) -> tuple[list[str], int]:
+def _read_tail_lines(path: Path, max_lines: int = 200, *, chunk_size: int = 8192) -> tuple[list[str], int]:
+    """Read the last `max_lines` lines using O(1) seek-from-EOF chunked binary I/O.
+
+    Returns `(lines, line_count)` where `line_count` is exact when the file fits
+    inside the read tail window and a lower bound (`>= len(lines)`) for larger files.
+    """
     if not path.is_file():
         return [], 0
+    if max_lines <= 0:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return [], 0
+        lines = text.splitlines()
+        return lines, len(lines)
+
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        with path.open("rb") as f:
+            file_size = f.seek(0, os.SEEK_END)
+            if file_size == 0:
+                return [], 0
+            # Collect at least max_lines + 2 newlines so we can safely drop any
+            # partial leading line (and any split multi-byte UTF-8 sequence) when pos > 0.
+            needed_newlines = max_lines + 2
+            pos = file_size
+            chunks: list[bytes] = []
+            newline_count = 0
+            while pos > 0 and newline_count < needed_newlines:
+                read_size = min(chunk_size, pos)
+                pos -= read_size
+                f.seek(pos)
+                chunk = f.read(read_size)
+                chunks.append(chunk)
+                newline_count += chunk.count(b"\n")
     except OSError:
         return [], 0
-    lines = text.splitlines()
-    return lines[-max_lines:] if max_lines > 0 else lines, len(lines)
+
+    chunks.reverse()
+    raw = b"".join(chunks)
+    if pos > 0:
+        first_nl = raw.find(b"\n")
+        if first_nl != -1:
+            raw = raw[first_nl + 1:]
+
+    lines = raw.decode("utf-8", errors="replace").splitlines()
+    tail = lines[-max_lines:]
+    return tail, len(lines)
 
 
 def _format_compact(n: int | float | None) -> str:
@@ -1130,6 +1244,130 @@ def _resolve_resume_info(
     return empty
 
 
+def _parse_metrics_file_cached(metrics_path: Path) -> tuple[dict[str, Any], os.stat_result | None]:
+    """Parse raw JSONL records from `metrics_path` with `(mtime_ns, size)` caching."""
+    try:
+        st = metrics_path.stat()
+    except OSError:
+        return {
+            "series": [],
+            "checkpoints": [],
+            "evals": [],
+            "run_start": {},
+            "run_end": {},
+            "last_point": {},
+        }, None
+
+    path_key = str(metrics_path.resolve())
+    with _METRICS_JSONL_CACHE_LOCK:
+        cached = _METRICS_JSONL_CACHE.get(path_key)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return cached[2], st
+
+    series: list[dict[str, Any]] = []
+    checkpoints: list[dict[str, Any]] = []
+    evals: list[dict[str, Any]] = []
+    run_start: dict[str, Any] = {}
+    run_end: dict[str, Any] = {}
+    last_point: dict[str, Any] = {}
+    prev_episodes = 0
+
+    try:
+        raw_lines = metrics_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        raw_lines = []
+
+    for raw in raw_lines:
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            ev = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        kind = ev.get("event")
+        if kind == "run_start":
+            run_start = ev
+        elif kind == "run_end":
+            run_end = ev
+        elif kind == "checkpoint":
+            checkpoints.append({
+                "ts": ev.get("ts"),
+                "path": ev.get("path") or ev.get("save_path"),
+                "episodes": ev.get("episodes"),
+                "round": ev.get("round"),
+                "kind": ev.get("kind"),
+                "resume_state_path": ev.get("resume_state_path"),
+            })
+        elif kind == "eval":
+            evals.append({
+                "ts": ev.get("ts"),
+                "mean_meq": _safe_float(ev.get("mean_meq")),
+                "ci_lo": _safe_float(ev.get("ci_lo")),
+                "ci_hi": _safe_float(ev.get("ci_hi")),
+                "se_meq": _safe_float(ev.get("se_meq")),
+                "pair_z": _safe_float(ev.get("pair_z")),
+                "games_over_128": ev.get("games_over_128"),
+                "pairs": ev.get("pairs"),
+                "games": ev.get("games"),
+                "side1": ev.get("side1") or run_start.get("side1"),
+                "side2": ev.get("side2") or run_start.get("side2"),
+                "backend": ev.get("backend"),
+                "variance_factor": _safe_float(ev.get("variance_factor")),
+            })
+        elif kind in ("round", "epoch", "progress"):
+            ep = ev.get("episodes")
+            pool = ev.get("pool_size")
+            avg_len = _safe_float(ev.get("avg_game_len"))
+            if avg_len is None and pool and ep is not None:
+                delta_ep = max(1, int(ep) - prev_episodes) if int(ep) > prev_episodes else max(1, int(ep))
+                avg_len = round(float(pool) / delta_ep, 1)
+            if ep is not None:
+                prev_episodes = int(ep)
+            point = {
+                "ts": ev.get("ts"),
+                "event": kind,
+                "phase": ev.get("phase"),
+                "round": ev.get("round"),
+                "epoch": ev.get("epoch"),
+                "total_epochs": ev.get("total_epochs") or run_start.get("total_epochs"),
+                "episodes": ev.get("episodes"),
+                "total_episodes": ev.get("total_episodes") or run_start.get("total_episodes"),
+                "items": ev.get("items"),
+                "total_items": ev.get("total_items") or run_start.get("total_items"),
+                "loss": _safe_float(ev.get("loss")),
+                "loss_raw_missing": ("loss" in ev and ev.get("loss") is None),
+                "val_loss": _safe_float(ev.get("val_loss")),
+                "val_mae": _safe_float(ev.get("val_mae")),
+                "lr": _safe_float(ev.get("lr")),
+                "ep_per_sec": _safe_float(ev.get("ep_per_sec") or ev.get("items_per_sec")),
+                "collect_s": _safe_float(ev.get("collect_s")),
+                "train_s": _safe_float(ev.get("train_s")),
+                "pool_size": ev.get("pool_size"),
+                "avg_game_len": avg_len,
+                "discarded_overlong": ev.get("discarded_overlong"),
+                "elapsed_s": _safe_float(ev.get("elapsed_s")),
+                "eta_s": _safe_float(ev.get("eta_s")),
+                "collector_backend": ev.get("collector_backend") or run_start.get("collector_backend"),
+            }
+            series.append(point)
+            last_point = point
+
+    parsed_file = {
+        "series": series,
+        "checkpoints": checkpoints,
+        "evals": evals,
+        "run_start": run_start,
+        "run_end": run_end,
+        "last_point": last_point,
+    }
+    with _METRICS_JSONL_CACHE_LOCK:
+        _METRICS_JSONL_CACHE[path_key] = (st.st_mtime_ns, st.st_size, parsed_file)
+    return parsed_file, st
+
+
 def parse_metrics_jsonl(
     metrics_path: Path,
     run_id: str,
@@ -1138,96 +1376,13 @@ def parse_metrics_jsonl(
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
     """Parse a `runs/<run_id>/metrics.jsonl` into structured run summary + chart series."""
-    series: list[dict[str, Any]] = []
-    checkpoints: list[dict[str, Any]] = []
-    evals: list[dict[str, Any]] = []
-
-    run_start: dict[str, Any] = {}
-    run_end: dict[str, Any] = {}
-    last_point: dict[str, Any] = {}
-    prev_episodes = 0
-
-    if metrics_path.is_file():
-        try:
-            raw_lines = metrics_path.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
-            raw_lines = []
-        for raw in raw_lines:
-            raw = raw.strip()
-            if not raw:
-                continue
-            try:
-                ev = json.loads(raw)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(ev, dict):
-                continue
-            kind = ev.get("event")
-            if kind == "run_start":
-                run_start = ev
-            elif kind == "run_end":
-                run_end = ev
-            elif kind == "checkpoint":
-                checkpoints.append({
-                    "ts": ev.get("ts"),
-                    "path": ev.get("path") or ev.get("save_path"),
-                    "episodes": ev.get("episodes"),
-                    "round": ev.get("round"),
-                    "kind": ev.get("kind"),
-                    "resume_state_path": ev.get("resume_state_path"),
-                })
-            elif kind == "eval":
-                evals.append({
-                    "ts": ev.get("ts"),
-                    "mean_meq": _safe_float(ev.get("mean_meq")),
-                    "ci_lo": _safe_float(ev.get("ci_lo")),
-                    "ci_hi": _safe_float(ev.get("ci_hi")),
-                    "se_meq": _safe_float(ev.get("se_meq")),
-                    "pair_z": _safe_float(ev.get("pair_z")),
-                    "games_over_128": ev.get("games_over_128"),
-                    "pairs": ev.get("pairs"),
-                    "games": ev.get("games"),
-                    "side1": ev.get("side1") or run_start.get("side1"),
-                    "side2": ev.get("side2") or run_start.get("side2"),
-                    "backend": ev.get("backend"),
-                    "variance_factor": _safe_float(ev.get("variance_factor")),
-                })
-            elif kind in ("round", "epoch", "progress"):
-                ep = ev.get("episodes")
-                pool = ev.get("pool_size")
-                avg_len = _safe_float(ev.get("avg_game_len"))
-                if avg_len is None and pool and ep is not None:
-                    delta_ep = max(1, int(ep) - prev_episodes) if int(ep) > prev_episodes else max(1, int(ep))
-                    avg_len = round(float(pool) / delta_ep, 1)
-                if ep is not None:
-                    prev_episodes = int(ep)
-                point = {
-                    "ts": ev.get("ts"),
-                    "event": kind,
-                    "round": ev.get("round"),
-                    "epoch": ev.get("epoch"),
-                    "total_epochs": ev.get("total_epochs") or run_start.get("total_epochs"),
-                    "episodes": ev.get("episodes"),
-                    "total_episodes": ev.get("total_episodes") or run_start.get("total_episodes"),
-                    "items": ev.get("items"),
-                    "total_items": ev.get("total_items") or run_start.get("total_items"),
-                    "loss": _safe_float(ev.get("loss")),
-                    "loss_raw_missing": ("loss" in ev and ev.get("loss") is None),
-                    "val_loss": _safe_float(ev.get("val_loss")),
-                    "val_mae": _safe_float(ev.get("val_mae")),
-                    "lr": _safe_float(ev.get("lr")),
-                    "ep_per_sec": _safe_float(ev.get("ep_per_sec") or ev.get("items_per_sec")),
-                    "collect_s": _safe_float(ev.get("collect_s")),
-                    "train_s": _safe_float(ev.get("train_s")),
-                    "pool_size": ev.get("pool_size"),
-                    "avg_game_len": avg_len,
-                    "discarded_overlong": ev.get("discarded_overlong"),
-                    "elapsed_s": _safe_float(ev.get("elapsed_s")),
-                    "eta_s": _safe_float(ev.get("eta_s")),
-                    "collector_backend": ev.get("collector_backend") or run_start.get("collector_backend"),
-                }
-                series.append(point)
-                last_point = point
+    parsed_file, metrics_st = _parse_metrics_file_cached(metrics_path)
+    series = list(parsed_file["series"])
+    checkpoints = list(parsed_file["checkpoints"])
+    evals = list(parsed_file["evals"])
+    run_start = parsed_file["run_start"]
+    run_end = parsed_file["run_end"]
+    last_point = parsed_file["last_point"]
 
     # Determine status
     active = bool(active_info and active_info.get("active"))
@@ -1249,10 +1404,7 @@ def parse_metrics_jsonl(
             status = "failed"
     elif series or run_start:
         # Check if file was updated within last 60s
-        try:
-            age = time.time() - metrics_path.stat().st_mtime
-        except OSError:
-            age = 9999
+        age = (time.time() - metrics_st.st_mtime) if metrics_st is not None else 9999
         status = "running" if age < 60 else "stopped"
     else:
         status = "log_only"
@@ -1310,8 +1462,8 @@ def parse_metrics_jsonl(
         arch_label = (active_info or {}).get("arch_label")
 
     started_at = run_start.get("ts") or (active_info or {}).get("started_at")
-    if not started_at and metrics_path.is_file():
-        started_at = datetime.fromtimestamp(metrics_path.stat().st_mtime, tz=timezone.utc).isoformat()
+    if not started_at and metrics_st is not None:
+        started_at = datetime.fromtimestamp(metrics_st.st_mtime, tz=timezone.utc).isoformat()
     ended_at = run_end.get("ts") or (active_info or {}).get("ended_at")
 
     elapsed_s = last_point.get("elapsed_s") or _safe_float(run_end.get("elapsed_s"))
@@ -1361,6 +1513,7 @@ def parse_metrics_jsonl(
         "total_episodes": total_episodes,
         "items": items,
         "total_items": total_items,
+        "phase": last_point.get("phase"),
         "ep_per_sec": last_point.get("ep_per_sec"),
         "loss": last_point.get("loss"),
         "val_loss": last_point.get("val_loss"),
@@ -1378,12 +1531,15 @@ def parse_metrics_jsonl(
         "base_ckpt": run_start.get("base_ckpt") or run_start.get("resume") or (active_info or {}).get("base_ckpt"),
         "save_path": save_path_resolved,
         "command": cmd_resolved,
-        "metrics_path": str(metrics_path) if metrics_path.is_file() else None,
+        "metrics_path": str(metrics_path) if metrics_st is not None else None,
         "log_path": str(log_path) if (log_path and log_path.is_file()) else None,
         "pid": (active_info or {}).get("pid"),
         "active": active,
         "resumed_from": (active_info or {}).get("resumed_from") or run_start.get("resumed_from"),
         "graceful_stop_timeout_s": (active_info or {}).get("graceful_stop_timeout_s") if status == "stopping" else None,
+        "resources": (active_info or {}).get("resources"),
+        "depends_on": list((active_info or {}).get("depends_on") or []),
+        "cancel_reason": (active_info or {}).get("cancel_reason"),
         **resume_info,
     }
     return {
@@ -1652,10 +1808,6 @@ def read_run_log(
 # ---------------------------------------------------------------------------
 
 
-_SYSTEM_CACHE_LOCK = threading.Lock()
-_SYSTEM_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
-
-
 def _quick_cmd(cmd: list[str], cwd: Path, timeout: float = 2.0) -> str | None:
     try:
         out = subprocess.check_output(cmd, cwd=str(cwd), stderr=subprocess.STDOUT, timeout=timeout, text=True)
@@ -1665,11 +1817,13 @@ def _quick_cmd(cmd: list[str], cwd: Path, timeout: float = 2.0) -> str | None:
 
 
 def inspect_system(repo_root: Path, force: bool = False) -> dict[str, Any]:
-    """Inspect M4 Pro environment readiness (cached 15s for fast polling)."""
-    now = time.time()
+    """Inspect M4 Pro environment readiness (cached 15s per repo_root for fast polling)."""
+    root_key = str(repo_root.resolve())
+    now = time.monotonic()
     with _SYSTEM_CACHE_LOCK:
-        if not force and _SYSTEM_CACHE["data"] is not None and (now - _SYSTEM_CACHE["ts"]) < 15.0:
-            return _SYSTEM_CACHE["data"]
+        cached = _SYSTEM_CACHE.get(root_key)
+        if not force and cached is not None and (now - cached[0]) < _SYSTEM_CACHE_TTL_S:
+            return cached[1]
 
     venv_py = repo_root / ".venv" / "bin" / "python"
     venv_ok = venv_py.is_file()
@@ -1835,8 +1989,7 @@ def inspect_system(repo_root: Path, force: bool = False) -> dict[str, Any]:
         "reference_benchmarks": reference_benchmarks,
     }
     with _SYSTEM_CACHE_LOCK:
-        _SYSTEM_CACHE["ts"] = now
-        _SYSTEM_CACHE["data"] = data
+        _SYSTEM_CACHE[root_key] = (now, data)
     return data
 
 
@@ -1855,6 +2008,7 @@ def _build_track_pipeline(
     tag = "cf" if is_cf else "p5"
     train_tool = "train_batch" if is_cf else "train_prob5"
     game_mode = "cubeful-money" if is_cf else "cubeless-money"
+    neon_workers = max(1, os.cpu_count() or 14)
 
     incumbent_4l = (
         "best_models/cubeful_money_512_512_256_256.pt"
@@ -2306,9 +2460,9 @@ def _build_track_pipeline(
                 "Zero runaway cubes (games_over_128 == 0)",
             ],
             "command": (
-                f"caffeinate -i .venv/bin/python experiments/head_to_head/variance.py --backend neon "
+                f"caffeinate -i .venv/bin/python experiments/head_to_head/variance.py --backend neon --single-pass "
                 f"--game-mode {game_mode} --side1 {p3_r2} --side2 {incumbent_5l} "
-                f"--reference {incumbent_4l} --pairs 25000 --workers 14"
+                f"--reference {incumbent_4l} --pairs 25000 --workers {neon_workers}"
             ),
             "composer_preset": {
                 "tool": "variance",
@@ -2318,7 +2472,7 @@ def _build_track_pipeline(
                 "reference": incumbent_4l,
                 "pairs": 25000,
                 "backend": "neon",
-                "workers": 14,
+                "workers": neon_workers,
                 "stage_id": "phase3_match_calib",
             },
         },
@@ -2341,9 +2495,9 @@ def _build_track_pipeline(
                 "BGNV v2 exported & cargo test --release 100% green",
             ],
             "command": (
-                f"caffeinate -i .venv/bin/python experiments/head_to_head/variance.py --backend neon "
+                f"caffeinate -i .venv/bin/python experiments/head_to_head/variance.py --backend neon --single-pass "
                 f"--game-mode {game_mode} --side1 {p3_r2} --side2 {incumbent_4l} "
-                f"--reference {incumbent_4l} --pairs 100000 --workers 14"
+                f"--reference {incumbent_4l} --pairs 100000 --workers {neon_workers}"
             ),
             "composer_preset": {
                 "tool": "variance",
@@ -2353,7 +2507,7 @@ def _build_track_pipeline(
                 "reference": incumbent_4l,
                 "pairs": 100000,
                 "backend": "neon",
-                "workers": 14,
+                "workers": neon_workers,
                 "stage_id": "tier3_certify",
             },
         },
