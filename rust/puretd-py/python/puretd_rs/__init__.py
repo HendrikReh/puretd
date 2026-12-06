@@ -17,12 +17,14 @@ from puretd_rs._puretd_rs import (
 from puretd_rs.agent import (
     RustAgent,
     export_bgnv_cached,
+    play_batch_vr,
     resolve_bearoff_path,
 )
 
 __all__ = [
     "RustEngine",
     "RustAgent",
+    "play_batch_vr",
     "export_bgnv_cached",
     "resolve_bearoff_path",
     "default_pcore_threads",

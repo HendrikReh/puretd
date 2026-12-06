@@ -8,6 +8,7 @@
 //! across cache ON/OFF and 1 vs 10 threads), and enforces match-safe bearoff routing
 //! (`ts_win_prob` / `exact_probs5` only — never money-only `race_equity` / `TIER_HAZ`).
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -18,7 +19,7 @@ use rayon::prelude::*;
 use crate::bearoff_api::BearoffLookup;
 use crate::cache::{CacheKey, CacheValue};
 use crate::engine::{Engine, MAX_DEPTH};
-use crate::expand::{expand21_dedup, expand_roll_root, ExpandScratch, DICE_WEIGHTS};
+use crate::expand::{expand21_dedup, expand_roll_root, pack_board, ExpandScratch, DICE_WEIGHTS};
 use crate::leaves::eval_prob5_net_single;
 use crate::met::{
     fold_match_cube, match_cube_decision, match_janowski_mwc, match_janowski_mwc_folded,
@@ -78,6 +79,8 @@ pub struct MatchDepthUpdate {
 pub(crate) struct MatchDepthScratch {
     expand: ExpandScratch,
     raw_out: Vec<f32>,
+    compact_feats: Vec<f32>,
+    compact_idx: Vec<usize>,
     probs5: Vec<[f64; 5]>,
     handled_by_bo: Vec<bool>,
     leaf_mover_mwc: Vec<f64>,
@@ -94,6 +97,8 @@ impl MatchDepthScratch {
         Self {
             expand: ExpandScratch::new(),
             raw_out: Vec::with_capacity(1024 * 5),
+            compact_feats: Vec::new(),
+            compact_idx: Vec::new(),
             probs5: Vec::with_capacity(1024),
             handled_by_bo: Vec::with_capacity(1024),
             leaf_mover_mwc: Vec::with_capacity(1024 * MAX_MATCH_CTXS),
@@ -249,6 +254,8 @@ fn eval_match_prob5_batch(
     board_sanity: bool,
     eval_scratch: &mut EvalScratch,
     raw_out: &mut Vec<f32>,
+    compact_feats: &mut Vec<f32>,
+    compact_idx: &mut Vec<usize>,
     probs_out: &mut Vec<[f64; 5]>,
     handled_by_bo: &mut Vec<bool>,
 ) {
@@ -260,10 +267,10 @@ fn eval_match_prob5_batch(
     }
     probs_out.resize(n, [0.0; 5]);
 
-    let mut need_nn = true;
+    let mut n_nn = n;
     if let Some(bo) = bearoff {
         handled_by_bo.resize(n, false);
-        let mut all_handled = true;
+        n_nn = 0;
         for (i, b) in boards.iter().enumerate() {
             if let Some(p0) = bo.ts_win_prob(b) {
                 probs_out[i] = [p0, 0.0, 0.0, 0.0, 0.0];
@@ -272,45 +279,80 @@ fn eval_match_prob5_batch(
                 probs_out[i] = p;
                 handled_by_bo[i] = true;
             } else {
-                all_handled = false;
+                n_nn += 1;
             }
         }
-        need_nn = !all_handled;
     }
 
-    if !need_nn {
+    if n_nn == 0 {
         return;
     }
 
-    raw_out.resize(n * 5, 0.0);
-    model.forward_batch(feats196, BASE_FEATURES_196, n, raw_out, eval_scratch);
+    if n_nn == n {
+        raw_out.resize(n * 5, 0.0);
+        model.forward_batch(feats196, BASE_FEATURES_196, n, raw_out, eval_scratch);
 
-    let check_bo = !handled_by_bo.is_empty();
-    for i in 0..n {
-        if check_bo && handled_by_bo[i] {
-            continue;
+        for i in 0..n {
+            let base = i * 5;
+            let raw = [
+                raw_out[base],
+                raw_out[base + 1],
+                raw_out[base + 2],
+                raw_out[base + 3],
+                raw_out[base + 4],
+            ];
+            let sanity = if board_sanity {
+                Some(&feats196[i * BASE_FEATURES_196..(i + 1) * BASE_FEATURES_196])
+            } else {
+                None
+            };
+            let (clamped, _) = prob5_postprocess(raw, sanity);
+            probs_out[i] = [
+                clamped[0] as f64,
+                clamped[1] as f64,
+                clamped[2] as f64,
+                clamped[3] as f64,
+                clamped[4] as f64,
+            ];
         }
-        let base = i * 5;
-        let raw = [
-            raw_out[base],
-            raw_out[base + 1],
-            raw_out[base + 2],
-            raw_out[base + 3],
-            raw_out[base + 4],
-        ];
-        let sanity = if board_sanity {
-            Some(&feats196[i * BASE_FEATURES_196..(i + 1) * BASE_FEATURES_196])
-        } else {
-            None
-        };
-        let (clamped, _) = prob5_postprocess(raw, sanity);
-        probs_out[i] = [
-            clamped[0] as f64,
-            clamped[1] as f64,
-            clamped[2] as f64,
-            clamped[3] as f64,
-            clamped[4] as f64,
-        ];
+    } else {
+        compact_feats.clear();
+        compact_idx.clear();
+        compact_feats.reserve(n_nn * BASE_FEATURES_196);
+        compact_idx.reserve(n_nn);
+        for i in 0..n {
+            if !handled_by_bo[i] {
+                compact_feats
+                    .extend_from_slice(&feats196[i * BASE_FEATURES_196..(i + 1) * BASE_FEATURES_196]);
+                compact_idx.push(i);
+            }
+        }
+        raw_out.resize(n_nn * 5, 0.0);
+        model.forward_batch(compact_feats, BASE_FEATURES_196, n_nn, raw_out, eval_scratch);
+
+        for (ci, &orig_i) in compact_idx.iter().enumerate() {
+            let base = ci * 5;
+            let raw = [
+                raw_out[base],
+                raw_out[base + 1],
+                raw_out[base + 2],
+                raw_out[base + 3],
+                raw_out[base + 4],
+            ];
+            let sanity = if board_sanity {
+                Some(&compact_feats[ci * BASE_FEATURES_196..(ci + 1) * BASE_FEATURES_196])
+            } else {
+                None
+            };
+            let (clamped, _) = prob5_postprocess(raw, sanity);
+            probs_out[orig_i] = [
+                clamped[0] as f64,
+                clamped[1] as f64,
+                clamped[2] as f64,
+                clamped[3] as f64,
+                clamped[4] as f64,
+            ];
+        }
     }
 }
 
@@ -1255,6 +1297,8 @@ impl Engine {
             self.config().board_sanity,
             eval,
             &mut cur.raw_out,
+            &mut cur.compact_feats,
+            &mut cur.compact_idx,
             &mut cur.probs5,
             &mut cur.handled_by_bo,
         );
@@ -1556,6 +1600,8 @@ impl Engine {
             self.config().board_sanity,
             eval,
             &mut cur.raw_out,
+            &mut cur.compact_feats,
+            &mut cur.compact_idx,
             &mut cur.probs5,
             &mut cur.handled_by_bo,
         );
@@ -1682,13 +1728,114 @@ impl Engine {
         inner_filters: [MoveFilter; 2],
         cancel: Option<&CancelToken>,
     ) -> Result<Vec<MatchFlatTaskResult>, SearchError> {
+        struct DedupMatchTask {
+            board: BoardState,
+            sub_ctxs: [MatchContext; MAX_MATCH_CTXS],
+            sub_len: u8,
+            depth_child: u8,
+        }
+
+        #[derive(Clone, Copy)]
+        struct MatchTaskRemap {
+            dedup_idx: usize,
+            slot_in_dedup: [u8; MAX_MATCH_CTXS],
+        }
+
         check_cancel(cancel)?;
         let n_tasks = tasks.len();
         if n_tasks == 0 {
             return Ok(Vec::new());
         }
 
-        let n_workers = self.threads().min(n_tasks);
+        let fold_cube = self.match_fold_enabled();
+        let mut by_key: HashMap<([u64; 4], u8), usize> = HashMap::with_capacity(n_tasks);
+        let mut dedup: Vec<DedupMatchTask> = Vec::with_capacity(n_tasks);
+        let mut remaps: Vec<MatchTaskRemap> = Vec::with_capacity(n_tasks);
+
+        for task in tasks {
+            let key = (pack_board(&task.board), task.depth_child);
+            let sub_n = task.sub_len as usize;
+            let mut merged_existing = false;
+
+            if let Some(&d_idx) = by_key.get(&key) {
+                let d_task = &mut dedup[d_idx];
+                let cur_len = d_task.sub_len as usize;
+                let mut temp_ctxs = d_task.sub_ctxs;
+                let mut temp_len = cur_len;
+                let mut slot_in_dedup = [0u8; MAX_MATCH_CTXS];
+                let mut fits = true;
+                for (s_i, &c) in task.sub_ctxs.iter().enumerate().take(sub_n) {
+                    if let Some(pos) = temp_ctxs[..temp_len].iter().position(|x| *x == c) {
+                        slot_in_dedup[s_i] = pos as u8;
+                    } else if temp_len < MAX_MATCH_CTXS {
+                        slot_in_dedup[s_i] = temp_len as u8;
+                        temp_ctxs[temp_len] = c;
+                        temp_len += 1;
+                    } else {
+                        fits = false;
+                        break;
+                    }
+                }
+                // Also ensure `build_match_closure` at `depth_child >= 1` stays within `MAX_MATCH_CTXS`.
+                if fits && fold_cube && task.depth_child >= 1 {
+                    let mut closure_buf = temp_ctxs;
+                    let mut closure_len = temp_len;
+                    for &c in &temp_ctxs[..temp_len] {
+                        if c.can_offer() {
+                            let at = c.after_take();
+                            if !closure_buf[..closure_len].contains(&at) {
+                                if closure_len < MAX_MATCH_CTXS {
+                                    closure_buf[closure_len] = at;
+                                    closure_len += 1;
+                                } else {
+                                    fits = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if fits {
+                    d_task.sub_ctxs = temp_ctxs;
+                    d_task.sub_len = temp_len as u8;
+                    remaps.push(MatchTaskRemap {
+                        dedup_idx: d_idx,
+                        slot_in_dedup,
+                    });
+                    merged_existing = true;
+                }
+            }
+
+            if !merged_existing {
+                let mut sub_ctxs = [MatchContext::dmp(); MAX_MATCH_CTXS];
+                let mut sub_len = 0usize;
+                let mut slot_in_dedup = [0u8; MAX_MATCH_CTXS];
+                for (s_i, &c) in task.sub_ctxs.iter().enumerate().take(sub_n) {
+                    if let Some(pos) = sub_ctxs[..sub_len].iter().position(|x| *x == c) {
+                        slot_in_dedup[s_i] = pos as u8;
+                    } else {
+                        slot_in_dedup[s_i] = sub_len as u8;
+                        sub_ctxs[sub_len] = c;
+                        sub_len += 1;
+                    }
+                }
+                let d_idx = dedup.len();
+                dedup.push(DedupMatchTask {
+                    board: task.board,
+                    sub_ctxs,
+                    sub_len: sub_len as u8,
+                    depth_child: task.depth_child,
+                });
+                by_key.entry(key).or_insert(d_idx);
+                remaps.push(MatchTaskRemap {
+                    dedup_idx: d_idx,
+                    slot_in_dedup,
+                });
+            }
+        }
+
+        let n_dedup = dedup.len();
+        let n_workers = self.threads().min(n_dedup);
         let mut guard =
             MatchScratchGuard::checkout(self.match_scratch_pool(), self.model(), n_workers);
         let next_idx = AtomicUsize::new(0);
@@ -1699,14 +1846,14 @@ impl Engine {
                     .scratches
                     .par_iter_mut()
                     .map(|scratch| {
-                        let mut local = Vec::with_capacity((n_tasks / n_workers) + 4);
+                        let mut local = Vec::with_capacity((n_dedup / n_workers) + 4);
                         loop {
                             check_cancel(cancel)?;
                             let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                            if idx >= n_tasks {
+                            if idx >= n_dedup {
                                 break;
                             }
-                            let task = &tasks[idx];
+                            let task = &dedup[idx];
                             let sub_n = task.sub_len as usize;
                             ensure_match_depths(&mut scratch.depths, task.depth_child as usize);
                             let opp_v = self.eval_match_pre_cube_multi_seq(
@@ -1720,8 +1867,7 @@ impl Engine {
                             )?;
                             let mut res = MatchFlatTaskResult::default();
                             for s_i in 0..sub_n {
-                                let m = task.sub_map[s_i] as usize;
-                                res.vals[m] = 1.0 - opp_v[s_i];
+                                res.vals[s_i] = 1.0 - opp_v[s_i];
                             }
                             local.push((idx, res));
                         }
@@ -1731,11 +1877,25 @@ impl Engine {
             });
 
         let batches = per_worker?;
-        let mut out = vec![MatchFlatTaskResult::default(); n_tasks];
+        let mut dedup_results = vec![MatchFlatTaskResult::default(); n_dedup];
         for batch in batches {
             for (idx, res) in batch {
-                out[idx] = res;
+                dedup_results[idx] = res;
             }
+        }
+
+        let mut out = vec![MatchFlatTaskResult::default(); n_tasks];
+        for (orig_idx, task) in tasks.iter().enumerate() {
+            let rm = remaps[orig_idx];
+            let dres = &dedup_results[rm.dedup_idx];
+            let sub_n = task.sub_len as usize;
+            let mut res = MatchFlatTaskResult::default();
+            for s_i in 0..sub_n {
+                let m = task.sub_map[s_i] as usize;
+                let d_slot = rm.slot_in_dedup[s_i] as usize;
+                res.vals[m] = dres.vals[d_slot];
+            }
+            out[orig_idx] = res;
         }
         Ok(out)
     }
@@ -1884,6 +2044,8 @@ impl Engine {
                 self.config().board_sanity,
                 &mut root_ws.eval,
                 &mut root_depth.raw_out,
+                &mut root_depth.compact_feats,
+                &mut root_depth.compact_idx,
                 &mut root_depth.probs5,
                 &mut root_depth.handled_by_bo,
             );

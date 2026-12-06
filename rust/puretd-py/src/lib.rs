@@ -8,13 +8,14 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use puretd_nn::{EngineKind, Model};
 use puretd_search::{
     AnalysisPreset, BearoffStore, CancelToken, CandidateRolloutStats, CubeDecision, CubeEval,
     CubeLevels, CubeOwner, CubeRolloutProgress, CubeRolloutResult, CubeState, DepthUpdate, Engine,
     EngineMode, MatchContext, MatchCubeDecision, MatchCubeOwner, MatchDepthUpdate, MatchScoredMove,
     MoveFilter, RolloutCandidateResult, RolloutConfig, RolloutPreset, RolloutProgress,
-    RolloutResult, ScoredMove, SearchConfig, SearchError, SearchScratch, DEFAULT_CACHE_MB,
-    DEFAULT_JANOWSKI_X,
+    RolloutResult, ScoredMove, SearchConfig, SearchError, SearchScratch, VrBatchConfig,
+    DEFAULT_CACHE_MB, DEFAULT_JANOWSKI_X,
 };
 use puretd_sys::{BoardState, Play};
 use pyo3::exceptions::{PyKeyboardInterrupt, PyRuntimeError, PyValueError};
@@ -642,11 +643,13 @@ fn build_rollout_config(
 
 // ── RustEngine PyO3 class ───────────────────────────────────────────────────
 
+const MAX_SCRATCH_POOL: usize = 16;
+
 /// PyO3 wrapper around `puretd_search::Engine`.
 #[pyclass(module = "puretd_rs._puretd_rs")]
 struct RustEngine {
     inner: Mutex<Option<Arc<Engine>>>,
-    scratch: Mutex<Option<SearchScratch>>,
+    scratch_pool: Mutex<Vec<SearchScratch>>,
     describe_str: String,
     mode_str: &'static str,
     output_mode_str: &'static str,
@@ -669,8 +672,8 @@ impl RustEngine {
     }
 
     fn take_scratch(&self, eng: &Engine) -> SearchScratch {
-        if let Ok(mut guard) = self.scratch.lock() {
-            if let Some(sc) = guard.take() {
+        if let Ok(mut guard) = self.scratch_pool.lock() {
+            if let Some(sc) = guard.pop() {
                 return sc;
             }
         }
@@ -678,9 +681,9 @@ impl RustEngine {
     }
 
     fn return_scratch(&self, sc: SearchScratch) {
-        if let Ok(mut guard) = self.scratch.lock() {
-            if guard.is_none() {
-                *guard = Some(sc);
+        if let Ok(mut guard) = self.scratch_pool.lock() {
+            if guard.len() < MAX_SCRATCH_POOL {
+                guard.push(sc);
             }
         }
     }
@@ -734,18 +737,23 @@ impl RustEngine {
         threads: Option<usize>,
         cache_mb: usize,
     ) -> PyResult<Self> {
-        let mut eng = if janowski {
-            Engine::open_janowski(model_path).map_err(search_err_to_py)?
+        let model = Arc::new(
+            Model::load(model_path)
+                .map_err(SearchError::from)
+                .map_err(search_err_to_py)?,
+        );
+        let mode = if janowski {
+            if model.kind() != EngineKind::Prob5 {
+                return Err(PyValueError::new_err(format!(
+                    "open_janowski requires a Prob5 model, got {:?}",
+                    model.kind()
+                )));
+            }
+            EngineMode::Prob5Jan
         } else {
-            Engine::open(model_path).map_err(search_err_to_py)?
+            EngineMode::from_model_kind(model.kind())
         };
 
-        if let Some(bo_path) = bearoff_path {
-            let store = load_shared_bearoff(bo_path)?;
-            eng = eng.with_bearoff(store);
-        }
-
-        let mode = eng.mode();
         let mut cfg = SearchConfig::default_for_mode(mode);
         if let Some(p_name) = preset {
             let p = parse_analysis_preset(p_name)?;
@@ -785,11 +793,12 @@ impl RustEngine {
             cfg.threads = t.max(1);
         }
 
-        eng = eng.with_cache_mb(cache_mb);
-        if let Some(t) = threads {
-            eng = eng.with_threads(t.max(1));
+        let mut eng =
+            Engine::from_model_with_config(model, mode, cfg).map_err(search_err_to_py)?;
+        if let Some(bo_path) = bearoff_path {
+            let store = load_shared_bearoff(bo_path)?;
+            eng = eng.with_bearoff(store);
         }
-        eng.set_config(cfg).map_err(search_err_to_py)?;
 
         let arch = std::env::consts::ARCH;
         let simd = if cfg!(target_arch = "aarch64") {
@@ -818,10 +827,11 @@ impl RustEngine {
 
         let threads_count = eng.threads();
         let cache_mib = eng.cache_mb();
-        let scratch = eng.new_scratch();
+        let mut pool_vec = Vec::with_capacity(4);
+        pool_vec.push(eng.new_scratch());
         Ok(Self {
             inner: Mutex::new(Some(Arc::new(eng))),
-            scratch: Mutex::new(Some(scratch)),
+            scratch_pool: Mutex::new(pool_vec),
             describe_str,
             mode_str: mode_name(mode),
             output_mode_str: output_mode_name(mode),
@@ -877,8 +887,8 @@ impl RustEngine {
         if let Ok(mut guard) = self.inner.lock() {
             *guard = None;
         }
-        if let Ok(mut guard) = self.scratch.lock() {
-            *guard = None;
+        if let Ok(mut guard) = self.scratch_pool.lock() {
+            guard.clear();
         }
         Ok(())
     }
@@ -915,6 +925,30 @@ impl RustEngine {
         let eng = self.engine_arc()?;
         let mut sc = self.take_scratch(&eng);
         let res = py.allow_threads(|| eng.value(&b, c, is_cube_action, &mut sc));
+        self.return_scratch(sc);
+        res.map_err(search_err_to_py)
+    }
+
+    /// Batched 0-ply static evaluation releasing the GIL once and calling `Model::forward_batch`.
+    ///
+    /// Returns a list of `float32`-precision values matching `value()` to 0 ULP.
+    #[pyo3(signature = (boards, cube = None, is_cube_action = false))]
+    fn evaluate_batch(
+        &self,
+        py: Python<'_>,
+        boards: &Bound<'_, PyAny>,
+        cube: Option<&Bound<'_, PyAny>>,
+        is_cube_action: bool,
+    ) -> PyResult<Vec<f32>> {
+        let iter = boards.try_iter()?;
+        let mut parsed = Vec::with_capacity(boards.len().unwrap_or(0));
+        for item in iter {
+            parsed.push(extract_board(&item?)?);
+        }
+        let c = extract_cube(cube)?;
+        let eng = self.engine_arc()?;
+        let mut sc = self.take_scratch(&eng);
+        let res = py.allow_threads(|| eng.value_batch(&parsed, c, is_cube_action, &mut sc));
         self.return_scratch(sc);
         res.map_err(search_err_to_py)
     }
@@ -1622,6 +1656,106 @@ impl RustEngine {
     }
 }
 
+/// Play a batch of paired-dice VR games natively in Rust (GIL released once,
+/// sharing `Arc<Model>` across threads with 0-ULP deterministic pair ordering).
+#[pyfunction]
+#[pyo3(signature = (
+    side1,
+    side2,
+    reference,
+    pair_seeds,
+    *,
+    cubeful = false,
+    jacoby = true,
+    plies1 = 0,
+    plies2 = 0,
+    every = 1,
+    single_pass = true,
+    threads = 1,
+    cube_cap = None,
+    pair_start = 0,
+))]
+#[allow(clippy::too_many_arguments)]
+fn play_batch_vr<'py>(
+    py: Python<'py>,
+    side1: &RustEngine,
+    side2: &RustEngine,
+    reference: Option<&RustEngine>,
+    pair_seeds: Vec<u64>,
+    cubeful: bool,
+    jacoby: bool,
+    plies1: u8,
+    plies2: u8,
+    every: u32,
+    single_pass: bool,
+    threads: usize,
+    cube_cap: Option<u32>,
+    pair_start: usize,
+) -> PyResult<Bound<'py, PyDict>> {
+    let e1 = side1.engine_arc()?;
+    let e2 = side2.engine_arc()?;
+    let e_ref = match reference {
+        Some(r) => Some(r.engine_arc()?),
+        None => None,
+    };
+    let cfg = VrBatchConfig {
+        cubeful,
+        jacoby,
+        plies_side1: plies1,
+        plies_side2: plies2,
+        every,
+        single_pass,
+        threads,
+        cube_cap,
+        pair_start,
+    };
+    let cancel = CancelToken::new();
+    let pairs = py
+        .allow_threads(|| {
+            puretd_search::play_batch_vr(
+                &e1,
+                &e2,
+                e_ref.as_deref(),
+                &pair_seeds,
+                &cfg,
+                Some(&cancel),
+            )
+        })
+        .map_err(search_err_to_py)?;
+    py.check_signals()?;
+
+    let n = pairs.len();
+    let mut raw = Vec::with_capacity(n);
+    let mut luck = Vec::with_capacity(n);
+    let mut turns = Vec::with_capacity(n);
+    let mut corrected = Vec::with_capacity(n);
+    let mut cube_value = Vec::with_capacity(n);
+    let mut ended_by_drop = Vec::with_capacity(n);
+    let mut seconds = Vec::with_capacity(n);
+    let mut cpu_seconds = Vec::with_capacity(n);
+    for p in pairs {
+        raw.push(p.raw);
+        luck.push(p.luck);
+        turns.push(p.turns);
+        corrected.push(p.corrected);
+        cube_value.push(p.cube_value);
+        ended_by_drop.push(p.ended_by_drop);
+        seconds.push(p.seconds);
+        cpu_seconds.push(p.cpu_seconds);
+    }
+
+    let d = PyDict::new(py);
+    d.set_item("raw", raw)?;
+    d.set_item("luck", luck)?;
+    d.set_item("turns", turns)?;
+    d.set_item("corrected", corrected)?;
+    d.set_item("cube_value", cube_value)?;
+    d.set_item("ended_by_drop", ended_by_drop)?;
+    d.set_item("seconds", seconds)?;
+    d.set_item("cpu_seconds", cpu_seconds)?;
+    Ok(d)
+}
+
 /// Default Apple Silicon P-core thread count used by `puretd-search`.
 #[pyfunction]
 fn default_pcore_threads() -> usize {
@@ -1638,6 +1772,7 @@ fn default_all_core_threads() -> usize {
 #[pymodule]
 fn _puretd_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<RustEngine>()?;
+    m.add_function(wrap_pyfunction!(play_batch_vr, m)?)?;
     m.add_function(wrap_pyfunction!(default_pcore_threads, m)?)?;
     m.add_function(wrap_pyfunction!(default_all_core_threads, m)?)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;

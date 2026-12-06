@@ -23,7 +23,7 @@ if str(ROOT) not in sys.path:
 
 from backgammon_engine import BoardState, get_legal_plays
 from modes import CubeOwner, MatchState
-from puretd_rs import RustAgent, RustEngine
+from puretd_rs import RustAgent, RustEngine, play_batch_vr
 
 CUBEFUL_PT = ROOT / "best_models/cubeful_money_512_512_256_256.pt"
 CUBEFUL_3L_PT = ROOT / "best_models/cubeful_money_512_512_256.pt"
@@ -420,3 +420,112 @@ def test_variance_rust_janowski_with_cubeful_reference(tmp_path):
     assert info["summary"]["pairs"] == 2
     assert info["summary"]["single_pass"] is True
     assert info["metadata"]["janowski_opts"] is not None
+
+
+# ── 8. Batched 0-ply evaluation (`evaluate_batch`) & native Rust `play_batch_vr` ──
+
+
+@pytest.mark.parametrize(
+    "path,is_cf",
+    [(DMP_PT, False), (EQUITY_PT, False), (PROB5_PT, False), (CUBEFUL_PT, True)],
+)
+def test_evaluate_batch_matches_single_0ulp(path, is_cf):
+    # Collect a diverse sequence of boards (both turns + a terminal board).
+    boards = [BoardState.initial()]
+    cur = BoardState.initial()
+    for d in ((3, 1), (6, 5), (4, 2), (5, 3), (6, 1), (2, 2)):
+        plays = get_legal_plays(cur, d)
+        if plays:
+            cur = plays[0][1]
+            boards.append(cur)
+    term = BoardState([0] * 24, [0, 0], [15, 0], 1)
+    term.points[6] = -15
+    boards.append(term)
+
+    with RustAgent(path, plies=0, threads=1, cache_mb=0) as ag:
+        # Empty batch returns empty float32 array.
+        empty = ag.evaluate_batch([])
+        assert empty.dtype == np.float32
+        assert empty.shape == (0,)
+
+        ms = MatchState(cube_owner=CubeOwner.WHITE, cube_value=2, jacoby=True) if is_cf else None
+        batch = ag.evaluate_batch(boards, match_state=ms, is_cube_action=is_cf)
+        assert batch.dtype == np.float32
+        assert batch.shape == (len(boards),)
+        singles = np.asarray(
+            [ag.evaluate(b, match_state=ms, is_cube_action=is_cf) for b in boards],
+            dtype=np.float32,
+        )
+        assert np.array_equal(batch, singles)
+
+
+def test_play_batch_vr_matches_python_observed_game_and_multithread_0ulp():
+    import random
+    from experiments.head_to_head.variance import pair_seed
+    from experiments.head_to_head.variance_external import observed_game
+
+    seeds = [pair_seed(20261024, pid) for pid in range(4)]
+
+    # 1. Cubeless Prob5: 0-ply parity against Python observed_game + 1t == 4t 0-ULP determinism.
+    with (
+        RustAgent(PROB5_PT, plies=0, threads=1, cache_mb=0) as a1,
+        RustAgent(PROB5_PT, plies=0, threads=1, cache_mb=0) as a2,
+        RustAgent(PROB5_PT, plies=0, threads=1, cache_mb=0) as ref,
+    ):
+        d1 = play_batch_vr(a1, a2, ref, seeds, cubeful=False, single_pass=True, threads=1)
+        d4 = play_batch_vr(a1, a2, ref, seeds, cubeful=False, single_pass=True, threads=4)
+        d_dual = play_batch_vr(a1, a2, ref, seeds, cubeful=False, single_pass=False, threads=2)
+
+        for k in ("raw", "luck", "turns", "corrected", "cube_value", "ended_by_drop"):
+            assert d1[k].shape == (len(seeds), 2)
+            assert np.array_equal(d1[k], d4[k]), f"1t vs 4t mismatch in {k}"
+            assert np.array_equal(d1[k], d_dual[k]), f"single vs dual mismatch in {k}"
+        assert np.all(d1["seconds"][:, 0] == 0.0)
+        assert np.all(d1["seconds"][:, 1] > 0.0)
+        assert np.all(d1["cpu_seconds"][:, 0] == 0.0)
+        assert np.all(d1["cpu_seconds"][:, 1] > 0.0)
+        assert np.all(d_dual["seconds"] > 0.0)
+        assert np.all(d_dual["cpu_seconds"] > 0.0)
+
+        # Mirror symmetry (identical models at same plies -> leg0 == -leg1).
+        assert np.all(d1["raw"][:, 0] == -d1["raw"][:, 1])
+        assert np.all(d1["luck"][:, 0] == -d1["luck"][:, 1])
+
+        # Exact parity against Python observed_game on pair 0, leg 0.
+        rec, obs = observed_game(a1, a2, random.Random(seeds[0]), cubeful=False, jacoby=True, reference=ref, every=1)
+        py_raw = (1 if rec.winner == 0 else -1) * rec.result * rec.cube_value
+        assert d1["raw"][0, 0] == float(py_raw)
+        assert abs(d1["luck"][0, 0] - obs.luck) < 1e-12
+        assert d1["turns"][0, 0] == obs.turns
+        assert d1["corrected"][0, 0] == obs.corrected
+
+    # 2. Cubeful money: 0-ply parity against Python observed_game + 1t == 4t 0-ULP determinism.
+    with (
+        RustAgent(CUBEFUL_PT, plies=0, threads=1, cache_mb=4) as c1,
+        RustAgent(CUBEFUL_3L_PT, plies=0, threads=1, cache_mb=4) as c2,
+        RustAgent(CUBEFUL_PT, plies=0, threads=1, cache_mb=0) as cref,
+    ):
+        cf1 = play_batch_vr(c1, c2, cref, seeds, cubeful=True, jacoby=True, single_pass=True, threads=1)
+        cf4 = play_batch_vr(c1, c2, cref, seeds, cubeful=True, jacoby=True, single_pass=True, threads=4)
+        for k in ("raw", "luck", "turns", "corrected", "cube_value", "ended_by_drop"):
+            assert np.array_equal(cf1[k], cf4[k]), f"cubeful 1t vs 4t mismatch in {k}"
+
+        rec, obs = observed_game(c1, c2, random.Random(seeds[0]), cubeful=True, jacoby=True, reference=cref, every=1)
+        py_raw = (1 if rec.winner == 0 else -1) * rec.result * rec.cube_value
+        assert cf1["raw"][0, 0] == float(py_raw)
+        assert abs(cf1["luck"][0, 0] - obs.luck) < 1e-12
+        assert cf1["turns"][0, 0] == obs.turns
+        assert cf1["corrected"][0, 0] == obs.corrected
+        assert cf1["cube_value"][0, 0] == rec.cube_value
+        assert bool(cf1["ended_by_drop"][0, 0]) == bool(rec.ended_by_drop)
+
+    # 3. 1-ply vs 0-ply native batch (single-threaded == multi-threaded 0-ULP).
+    with (
+        RustAgent(CUBEFUL_PT, plies=1, threads=1, cache_mb=4) as p1,
+        RustAgent(CUBEFUL_3L_PT, plies=0, threads=1, cache_mb=4) as p0,
+        RustAgent(CUBEFUL_PT, plies=0, threads=1, cache_mb=0) as pref,
+    ):
+        b1 = play_batch_vr(p1, p0, pref, seeds[:2], cubeful=True, single_pass=True, threads=1)
+        b2 = play_batch_vr(p1, p0, pref, seeds[:2], cubeful=True, single_pass=True, threads=2)
+        for k in ("raw", "luck", "turns", "corrected", "cube_value", "ended_by_drop"):
+            assert np.array_equal(b1[k], b2[k]), f"1-ply 1t vs 2t mismatch in {k}"

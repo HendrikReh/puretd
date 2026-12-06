@@ -13,6 +13,7 @@ pub mod parallel;
 pub mod rollout;
 pub mod rollout_rng;
 pub mod types;
+pub mod vr_match;
 
 pub use bearoff::{BearoffError, BearoffStore};
 pub use bearoff_api::{BearoffLookup, BearoffScratch, BearoffTier};
@@ -45,4 +46,8 @@ pub use types::{
     filter_hash, flip_perspective, fold_money_cube, money_cube_decision, AnalysisPreset,
     CubeDecision, CubeEval, CubeLevels, CubeOwner, CubeState, DepthUpdate, EngineMode, MoveFilter,
     ScoredMove, SearchConfig, SearchError, DEFAULT_JANOWSKI_X,
+};
+pub use vr_match::{
+    opening_roll, play_batch_vr, play_game_vr, PyMt19937, VrBatchConfig, VrGameResult,
+    VrPairResult,
 };

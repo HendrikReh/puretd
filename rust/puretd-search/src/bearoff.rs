@@ -640,6 +640,34 @@ impl BearoffLookup for BearoffStore {
         }
     }
 
+    fn race_equities_all(
+        &self,
+        board: &BoardState,
+        fold: bool,
+        hazard: bool,
+        scratch: &mut BearoffScratch,
+    ) -> Option<[f64; 3]> {
+        match self.exact_tier_ref(board, hazard) {
+            TierRef::None => None,
+            TierRef::TwoSided(a, b) => {
+                if fold {
+                    Some([self.ts_v(a, b, 0), self.ts_v(a, b, 1), self.ts_v(a, b, 2)])
+                } else {
+                    let w = self.ts_wnd(a, b, &mut scratch.plays);
+                    Some([w[0], w[1], self.ts_v(a, b, 2)])
+                }
+            }
+            TierRef::Hazard(a, b) => {
+                let dp = self.haz_cached(a, b, scratch);
+                Some([
+                    haz_equity(&dp, 0, fold),
+                    haz_equity(&dp, 1, fold),
+                    haz_equity(&dp, 2, fold),
+                ])
+            }
+        }
+    }
+
     fn race_cube_values(
         &self,
         board: &BoardState,

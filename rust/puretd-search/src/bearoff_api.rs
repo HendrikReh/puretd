@@ -48,10 +48,6 @@ impl Default for HazCacheSlot {
 pub struct BearoffScratch {
     /// Legal-play buffer for `ts_wnd` (post-cube two-sided bearoff evaluation).
     pub plays: Box<[Play]>,
-    /// Memoization table for `race_dp3`: `(BO_R_MAX + 1) * (BO_R_MAX + 1) * 3` `f64`s (~15 KB).
-    pub dp_memo: Box<[f64]>,
-    /// Visited bitmap for `race_dp3`: `(BO_R_MAX + 1) * (BO_R_MAX + 1)` bytes.
-    pub dp_seen: Box<[u8]>,
     /// Direct-mapped per-thread cache of `(a, b) -> [dp_centered, dp_mine, dp_theirs]`.
     pub haz_cache: Box<[HazCacheSlot]>,
 }
@@ -64,11 +60,8 @@ impl Default for BearoffScratch {
 
 impl BearoffScratch {
     pub fn new() -> Self {
-        let cells = (BO_R_MAX + 1) * (BO_R_MAX + 1);
         Self {
             plays: vec![Play::default(); MAX_PLAYS].into_boxed_slice(),
-            dp_memo: vec![0.0_f64; cells * 3].into_boxed_slice(),
-            dp_seen: vec![0_u8; cells].into_boxed_slice(),
             haz_cache: vec![HazCacheSlot::default(); HAZ_CACHE_SLOTS].into_boxed_slice(),
         }
     }
@@ -108,6 +101,22 @@ pub trait BearoffLookup: Send + Sync {
         hazard: bool,
         scratch: &mut BearoffScratch,
     ) -> Option<f64>;
+
+    /// Exact cubeful money race equity for all 3 cube perspectives
+    /// `[Centered, Mine, Theirs]` in a single lookup (computing `ts_wnd` / `haz_cached`
+    /// at most once instead of once per perspective).
+    fn race_equities_all(
+        &self,
+        board: &BoardState,
+        fold: bool,
+        hazard: bool,
+        scratch: &mut BearoffScratch,
+    ) -> Option<[f64; 3]> {
+        let c = self.race_equity(board, CubePerspective::Centered, fold, hazard, scratch)?;
+        let m = self.race_equity(board, CubePerspective::Mine, fold, hazard, scratch)?;
+        let t = self.race_equity(board, CubePerspective::Theirs, fold, hazard, scratch)?;
+        Some([c, m, t])
+    }
 
     /// Exact post-cube money `(v_nd, v_dt)` for `TIER_TS` (or `TIER_HAZ` when `hazard == true`).
     fn race_cube_values(

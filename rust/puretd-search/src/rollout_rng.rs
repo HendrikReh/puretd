@@ -1,6 +1,8 @@
 //! Deterministic per-trial RNG, `36 × 36` quasi-random opening stratification,
 //! and exact fixed-order rollout statistics (`mean`, `±SE`, paired diff `±SE`, VR factor).
 
+use std::cell::Cell;
+
 /// Number of ordered dice outcomes `(d1, d2) ∈ {1..6}²`.
 pub const ORDERED_ROLLS: usize = 36;
 
@@ -59,6 +61,45 @@ fn fisher_yates_36(state: &mut u64) -> [u8; ORDERED_ROLLS] {
     perm
 }
 
+#[derive(Clone, Copy)]
+struct CachedStratum {
+    valid: bool,
+    seed: u64,
+    stratum: u32,
+    perm0: [u8; ORDERED_ROLLS],
+    perm1: [u8; ORDERED_ROLLS],
+    perm_shift: [u8; ORDERED_ROLLS],
+}
+
+impl CachedStratum {
+    const EMPTY: Self = Self {
+        valid: false,
+        seed: 0,
+        stratum: 0,
+        perm0: [0; ORDERED_ROLLS],
+        perm1: [0; ORDERED_ROLLS],
+        perm_shift: [0; ORDERED_ROLLS],
+    };
+
+    #[inline]
+    fn build(seed: u64, stratum: u32) -> Self {
+        // Domain-separated SplitMix64 seed for (seed, stratum).
+        let mut sm = splitmix64_mix(seed ^ 0x94D0_49BB_1331_11EB)
+            ^ splitmix64_mix((stratum as u64).wrapping_add(0xBF58_476D_1CE4_E5B9));
+        let perm0 = fisher_yates_36(&mut sm);
+        let perm1 = fisher_yates_36(&mut sm);
+        let perm_shift = fisher_yates_36(&mut sm);
+        Self {
+            valid: true,
+            seed,
+            stratum,
+            perm0,
+            perm1,
+            perm_shift,
+        }
+    }
+}
+
 /// Compute balanced `(ply0_roll, ply1_roll)` for `(seed, trial_index)`.
 ///
 /// Within each 1,296-trial stratum `stratum = trial_index / 1296`:
@@ -67,24 +108,31 @@ fn fisher_yates_36(state: &mut u64) -> [u8; ORDERED_ROLLS] {
 /// - `ply0_roll = perm0[offset]` covers all 36 ply-0 rolls once per 36-trial sub-block.
 /// - `ply1_roll = perm1[(offset + perm_shift[block]) % 36]` covers all 36 ply-1 rolls
 ///   once per 36-trial sub-block AND covers all `36 × 36 = 1,296` ordered pairs once per stratum.
+///
+/// Caches the 3 Fisher-Yates permutations per `(seed, stratum)` in thread-local storage
+/// so repeated trials in the same stratum avoid recomputing 105 SplitMix64 steps per trial.
 #[inline]
 fn stratified_opening_rolls(seed: u64, trial_index: u32) -> (u8, u8) {
+    thread_local! {
+        static LAST_STRATUM: Cell<CachedStratum> = const { Cell::new(CachedStratum::EMPTY) };
+    }
+
     let stratum = trial_index / STRATUM_TRIALS;
     let pos = (trial_index % STRATUM_TRIALS) as usize;
     let block = pos / ORDERED_ROLLS;
     let offset = pos % ORDERED_ROLLS;
 
-    // Domain-separated SplitMix64 seed for (seed, stratum).
-    let mut sm = splitmix64_mix(seed ^ 0x94D0_49BB_1331_11EB)
-        ^ splitmix64_mix((stratum as u64).wrapping_add(0xBF58_476D_1CE4_E5B9));
-    let perm0 = fisher_yates_36(&mut sm);
-    let perm1 = fisher_yates_36(&mut sm);
-    let perm_shift = fisher_yates_36(&mut sm);
-
-    let ply0_roll = perm0[offset];
-    let ply1_idx = (offset + perm_shift[block] as usize) % ORDERED_ROLLS;
-    let ply1_roll = perm1[ply1_idx];
-    (ply0_roll, ply1_roll)
+    LAST_STRATUM.with(|cell| {
+        let mut cached = cell.get();
+        if !cached.valid || cached.seed != seed || cached.stratum != stratum {
+            cached = CachedStratum::build(seed, stratum);
+            cell.set(cached);
+        }
+        let ply0_roll = cached.perm0[offset];
+        let ply1_idx = (offset + cached.perm_shift[block] as usize) % ORDERED_ROLLS;
+        let ply1_roll = cached.perm1[ply1_idx];
+        (ply0_roll, ply1_roll)
+    })
 }
 
 /// Deterministic per-trial dice stream seeded strictly by `(seed, trial_index)`.

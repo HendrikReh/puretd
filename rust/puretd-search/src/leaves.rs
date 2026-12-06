@@ -35,6 +35,10 @@ pub struct LeafScratch {
     pub jan_leaves: Vec<JanLeaf>,
     /// Per-board bearoff exact-tier flag for `Cubeful` / `Prob5Jan`.
     pub is_exact: Vec<bool>,
+    /// Compacted 196-feature rows for mixed bearoff/NN batches (allocated lazily on demand).
+    pub compact_feats: Vec<f32>,
+    /// Original board indices corresponding to each row in `compact_feats`.
+    pub compact_idx: Vec<usize>,
 }
 
 impl Default for LeafScratch {
@@ -50,6 +54,8 @@ impl LeafScratch {
             vals: Vec::with_capacity(4096 * MAX_MONEY_CTXS),
             jan_leaves: Vec::with_capacity(4096),
             is_exact: Vec::with_capacity(4096),
+            compact_feats: Vec::new(),
+            compact_idx: Vec::new(),
         }
     }
 }
@@ -193,13 +199,9 @@ pub fn jan_pick_better_mover(
     true
 }
 
-/// Clamp an unbounded cubeful MLP leaf output to legal payoff bounds using
-/// GNUbg's `prob5_impossible_mask` (enabled only when `config.clamp_cubeful_leaves == true`).
+/// Compute legal gammon-aware cubeful equity bounds `(lo, hi)` from 196-feature board encoding.
 #[inline]
-pub fn clamp_cubeful_leaf(val: f64, feat196: &[f32], gammons_count: bool) -> f64 {
-    if !gammons_count {
-        return val.clamp(-1.0, 1.0);
-    }
+fn cubeful_gammon_bounds(feat196: &[f32]) -> (f64, f64) {
     let mask = prob5_impossible_mask(feat196);
     let hi = if mask[0] {
         1.0
@@ -215,6 +217,17 @@ pub fn clamp_cubeful_leaf(val: f64, feat196: &[f32], gammons_count: bool) -> f64
     } else {
         -3.0
     };
+    (lo, hi)
+}
+
+/// Clamp an unbounded cubeful MLP leaf output to legal payoff bounds using
+/// GNUbg's `prob5_impossible_mask` (enabled only when `config.clamp_cubeful_leaves == true`).
+#[inline]
+pub fn clamp_cubeful_leaf(val: f64, feat196: &[f32], gammons_count: bool) -> f64 {
+    if !gammons_count {
+        return val.clamp(-1.0, 1.0);
+    }
+    let (lo, hi) = cubeful_gammon_bounds(feat196);
     val.clamp(lo, hi)
 }
 
@@ -495,10 +508,10 @@ pub fn leaf_scalar_batch(
         EngineMode::Prob5 => {
             leaf_scratch.vals.resize(n, 0.0);
             leaf_scratch.is_exact.resize(n, false);
-            let mut need_nn = true;
+            let mut n_nn = n;
             if config.prob5_bearoff {
                 if let Some(bo) = bearoff {
-                    let mut all_handled = true;
+                    n_nn = 0;
                     for (i, b) in boards.iter().enumerate() {
                         if bo.exact_tier(b, false) == BearoffTier::TwoSided {
                             if let Some(p0) = bo.ts_win_prob(b) {
@@ -512,12 +525,11 @@ pub fn leaf_scalar_batch(
                             leaf_scratch.is_exact[i] = true;
                             continue;
                         }
-                        all_handled = false;
+                        n_nn += 1;
                     }
-                    need_nn = !all_handled;
                 }
             }
-            if need_nn {
+            if n_nn == n {
                 leaf_scratch.raw_out.resize(n * 5, 0.0);
                 model.forward_batch(
                     feats196,
@@ -527,9 +539,6 @@ pub fn leaf_scalar_batch(
                     eval_scratch,
                 );
                 for i in 0..n {
-                    if leaf_scratch.is_exact[i] {
-                        continue;
-                    }
                     let base = i * 5;
                     let raw = [
                         leaf_scratch.raw_out[base],
@@ -545,6 +554,47 @@ pub fn leaf_scalar_batch(
                     };
                     let (_, eq) = prob5_postprocess(raw, sanity);
                     leaf_scratch.vals[i] = eq as f64;
+                }
+            } else if n_nn > 0 {
+                leaf_scratch.compact_feats.clear();
+                leaf_scratch.compact_idx.clear();
+                leaf_scratch.compact_feats.reserve(n_nn * BASE_FEATURES_196);
+                leaf_scratch.compact_idx.reserve(n_nn);
+                for i in 0..n {
+                    if !leaf_scratch.is_exact[i] {
+                        leaf_scratch.compact_feats.extend_from_slice(
+                            &feats196[i * BASE_FEATURES_196..(i + 1) * BASE_FEATURES_196],
+                        );
+                        leaf_scratch.compact_idx.push(i);
+                    }
+                }
+                leaf_scratch.raw_out.resize(n_nn * 5, 0.0);
+                model.forward_batch(
+                    &leaf_scratch.compact_feats,
+                    BASE_FEATURES_196,
+                    n_nn,
+                    &mut leaf_scratch.raw_out,
+                    eval_scratch,
+                );
+                for (ci, &orig_i) in leaf_scratch.compact_idx.iter().enumerate() {
+                    let base = ci * 5;
+                    let raw = [
+                        leaf_scratch.raw_out[base],
+                        leaf_scratch.raw_out[base + 1],
+                        leaf_scratch.raw_out[base + 2],
+                        leaf_scratch.raw_out[base + 3],
+                        leaf_scratch.raw_out[base + 4],
+                    ];
+                    let sanity = if config.board_sanity {
+                        Some(
+                            &leaf_scratch.compact_feats
+                                [ci * BASE_FEATURES_196..(ci + 1) * BASE_FEATURES_196],
+                        )
+                    } else {
+                        None
+                    };
+                    let (_, eq) = prob5_postprocess(raw, sanity);
+                    leaf_scratch.vals[orig_i] = eq as f64;
                 }
             }
         }
@@ -565,43 +615,53 @@ pub fn leaf_scalar_batch(
             let mut persps = [CubePerspective::Centered; MAX_MONEY_CTXS];
             let mut ctxs = [CubeContext::new(CubePerspective::Centered, false); MAX_MONEY_CTXS];
             let mut gcs = [true; MAX_MONEY_CTXS];
+            let mut any_gc = false;
             for (c_idx, &cube) in cubes.iter().enumerate() {
                 let p = cube.persp_for(leaf_player);
                 persps[c_idx] = p;
                 let ica = effective_pre_cube && cube.can_offer(leaf_player);
                 ctxs[c_idx] = CubeContext::new(p, ica);
-                gcs[c_idx] = cube.gammons_count();
+                let gc = cube.gammons_count();
+                gcs[c_idx] = gc;
+                any_gc |= gc;
             }
 
             // Route exact bearoff tiers first if requested; skip NN completely if all boards are exact.
-            let mut any_nn = true;
+            let mut n_nn = n;
             if route_bearoff {
                 if let Some(bo) = bearoff {
-                    let mut all_exact = true;
+                    n_nn = 0;
                     for (i, b) in boards.iter().enumerate() {
-                        if bo.exact_tier(b, config.bearoff_hazard) != BearoffTier::None {
+                        if n_ctx == 1 {
+                            if let Some(v) = bo.race_equity(
+                                b,
+                                persps[0],
+                                effective_pre_cube,
+                                config.bearoff_hazard,
+                                bo_scratch,
+                            ) {
+                                leaf_scratch.is_exact[i] = true;
+                                leaf_scratch.vals[i] = v;
+                                continue;
+                            }
+                        } else if let Some(eqs) = bo.race_equities_all(
+                            b,
+                            effective_pre_cube,
+                            config.bearoff_hazard,
+                            bo_scratch,
+                        ) {
                             leaf_scratch.is_exact[i] = true;
                             for c_idx in 0..n_ctx {
-                                let v = bo
-                                    .race_equity(
-                                        b,
-                                        persps[c_idx],
-                                        effective_pre_cube,
-                                        config.bearoff_hazard,
-                                        bo_scratch,
-                                    )
-                                    .expect("exact_tier != None must yield race_equity");
-                                leaf_scratch.vals[i * n_ctx + c_idx] = v;
+                                leaf_scratch.vals[i * n_ctx + c_idx] = eqs[persps[c_idx] as usize];
                             }
-                        } else {
-                            all_exact = false;
+                            continue;
                         }
+                        n_nn += 1;
                     }
-                    any_nn = !all_exact;
                 }
             }
 
-            if any_nn {
+            if n_nn == n {
                 leaf_scratch.raw_out.resize(n * n_ctx, 0.0);
                 model.forward_cubeful_contexts_batch(
                     feats196,
@@ -612,14 +672,63 @@ pub fn leaf_scalar_batch(
                     eval_scratch,
                 );
                 for i in 0..n {
-                    if leaf_scratch.is_exact[i] {
-                        continue;
-                    }
                     let feat = &feats196[i * BASE_FEATURES_196..(i + 1) * BASE_FEATURES_196];
+                    let bounds = if config.clamp_cubeful_leaves && any_gc {
+                        cubeful_gammon_bounds(feat)
+                    } else {
+                        (-3.0, 3.0)
+                    };
                     for c_idx in 0..n_ctx {
                         let raw = leaf_scratch.raw_out[i * n_ctx + c_idx] as f64;
                         leaf_scratch.vals[i * n_ctx + c_idx] = if config.clamp_cubeful_leaves {
-                            clamp_cubeful_leaf(raw, feat, gcs[c_idx])
+                            if gcs[c_idx] {
+                                raw.clamp(bounds.0, bounds.1)
+                            } else {
+                                raw.clamp(-1.0, 1.0)
+                            }
+                        } else {
+                            raw
+                        };
+                    }
+                }
+            } else if n_nn > 0 {
+                leaf_scratch.compact_feats.clear();
+                leaf_scratch.compact_idx.clear();
+                leaf_scratch.compact_feats.reserve(n_nn * BASE_FEATURES_196);
+                leaf_scratch.compact_idx.reserve(n_nn);
+                for i in 0..n {
+                    if !leaf_scratch.is_exact[i] {
+                        leaf_scratch.compact_feats.extend_from_slice(
+                            &feats196[i * BASE_FEATURES_196..(i + 1) * BASE_FEATURES_196],
+                        );
+                        leaf_scratch.compact_idx.push(i);
+                    }
+                }
+                leaf_scratch.raw_out.resize(n_nn * n_ctx, 0.0);
+                model.forward_cubeful_contexts_batch(
+                    &leaf_scratch.compact_feats,
+                    BASE_FEATURES_196,
+                    n_nn,
+                    &ctxs[..n_ctx],
+                    &mut leaf_scratch.raw_out,
+                    eval_scratch,
+                );
+                for (ci, &orig_i) in leaf_scratch.compact_idx.iter().enumerate() {
+                    let feat = &leaf_scratch.compact_feats
+                        [ci * BASE_FEATURES_196..(ci + 1) * BASE_FEATURES_196];
+                    let bounds = if config.clamp_cubeful_leaves && any_gc {
+                        cubeful_gammon_bounds(feat)
+                    } else {
+                        (-3.0, 3.0)
+                    };
+                    for c_idx in 0..n_ctx {
+                        let raw = leaf_scratch.raw_out[ci * n_ctx + c_idx] as f64;
+                        leaf_scratch.vals[orig_i * n_ctx + c_idx] = if config.clamp_cubeful_leaves {
+                            if gcs[c_idx] {
+                                raw.clamp(bounds.0, bounds.1)
+                            } else {
+                                raw.clamp(-1.0, 1.0)
+                            }
                         } else {
                             raw
                         };
@@ -670,22 +779,33 @@ pub fn leaf_jan_batch(
     leaf_scratch.jan_leaves.resize(n, JanLeaf::default());
 
     // First pass: check bearoff routing if attached.
-    let mut handled_by_bo = false;
-    let mut all_handled = false;
+    let mut n_nn = n;
     if let Some(bo) = bearoff {
         leaf_scratch.is_exact.clear();
         leaf_scratch.is_exact.resize(n, false);
-        handled_by_bo = true;
-        all_handled = true;
+        n_nn = 0;
         for (i, b) in boards.iter().enumerate() {
             let tier = bo.exact_tier(b, config.bearoff_hazard);
             match tier {
                 BearoffTier::TwoSided => {
                     let mut v = [0.0; MAX_MONEY_CTXS];
-                    for (k, br) in branches.iter().enumerate() {
-                        v[k] = bo
-                            .race_equity(b, br.persp, exact_fold, config.bearoff_hazard, bo_scratch)
+                    if nb == 1 {
+                        v[0] = bo
+                            .race_equity(
+                                b,
+                                branches[0].persp,
+                                exact_fold,
+                                config.bearoff_hazard,
+                                bo_scratch,
+                            )
                             .expect("TwoSided tier must yield race_equity");
+                    } else {
+                        let eqs = bo
+                            .race_equities_all(b, exact_fold, config.bearoff_hazard, bo_scratch)
+                            .expect("TwoSided tier must yield race_equities_all");
+                        for (k, br) in branches.iter().enumerate() {
+                            v[k] = eqs[br.persp as usize];
+                        }
                     }
                     let p0 = bo
                         .ts_win_prob(b)
@@ -702,10 +822,23 @@ pub fn leaf_jan_batch(
                 }
                 BearoffTier::Hazard => {
                     let mut v = [0.0; MAX_MONEY_CTXS];
-                    for (k, br) in branches.iter().enumerate() {
-                        v[k] = bo
-                            .race_equity(b, br.persp, exact_fold, config.bearoff_hazard, bo_scratch)
+                    if nb == 1 {
+                        v[0] = bo
+                            .race_equity(
+                                b,
+                                branches[0].persp,
+                                exact_fold,
+                                config.bearoff_hazard,
+                                bo_scratch,
+                            )
                             .expect("Hazard tier must yield race_equity");
+                    } else {
+                        let eqs = bo
+                            .race_equities_all(b, exact_fold, config.bearoff_hazard, bo_scratch)
+                            .expect("Hazard tier must yield race_equities_all");
+                        for (k, br) in branches.iter().enumerate() {
+                            v[k] = eqs[br.persp as usize];
+                        }
                     }
                     let ep = bo
                         .exact_probs5(b)
@@ -736,62 +869,120 @@ pub fn leaf_jan_batch(
                         };
                         leaf_scratch.is_exact[i] = true;
                     } else {
-                        all_handled = false;
+                        n_nn += 1;
                     }
                 }
             }
         }
     }
 
-    if all_handled {
+    if n_nn == 0 {
         return;
     }
 
-    // Forward NN for remaining boards (0-ULP batch invariant).
-    leaf_scratch.raw_out.resize(n * 5, 0.0);
-    model.forward_batch(
-        feats196,
-        BASE_FEATURES_196,
-        n,
-        &mut leaf_scratch.raw_out,
-        eval_scratch,
-    );
+    // Forward NN for remaining boards (0-ULP batch invariant; compact mixed bearoff/NN batches).
+    if n_nn == n {
+        leaf_scratch.raw_out.resize(n * 5, 0.0);
+        model.forward_batch(
+            feats196,
+            BASE_FEATURES_196,
+            n,
+            &mut leaf_scratch.raw_out,
+            eval_scratch,
+        );
 
-    for i in 0..n {
-        if handled_by_bo && leaf_scratch.is_exact[i] {
-            continue;
+        for i in 0..n {
+            let base = i * 5;
+            let raw = [
+                leaf_scratch.raw_out[base],
+                leaf_scratch.raw_out[base + 1],
+                leaf_scratch.raw_out[base + 2],
+                leaf_scratch.raw_out[base + 3],
+                leaf_scratch.raw_out[base + 4],
+            ];
+            let sanity = if config.board_sanity {
+                Some(&feats196[i * BASE_FEATURES_196..(i + 1) * BASE_FEATURES_196])
+            } else {
+                None
+            };
+            let (clamped, _) = prob5_postprocess(raw, sanity);
+            let p = [
+                clamped[0] as f64,
+                clamped[1] as f64,
+                clamped[2] as f64,
+                clamped[3] as f64,
+                clamped[4] as f64,
+            ];
+            let mut v = [0.0; MAX_MONEY_CTXS];
+            for (k, br) in branches.iter().enumerate() {
+                v[k] = jan_eval_probs(&p, br.persp, config.janowski_x, br.jacoby, fold);
+            }
+            let sec = bgc_jan_cubeless_equity(&p);
+            leaf_scratch.jan_leaves[i] = JanLeaf {
+                v,
+                sec,
+                p,
+                exact_tier: false,
+            };
         }
-        let base = i * 5;
-        let raw = [
-            leaf_scratch.raw_out[base],
-            leaf_scratch.raw_out[base + 1],
-            leaf_scratch.raw_out[base + 2],
-            leaf_scratch.raw_out[base + 3],
-            leaf_scratch.raw_out[base + 4],
-        ];
-        let sanity = if config.board_sanity {
-            Some(&feats196[i * BASE_FEATURES_196..(i + 1) * BASE_FEATURES_196])
-        } else {
-            None
-        };
-        let (clamped, _) = prob5_postprocess(raw, sanity);
-        let p = [
-            clamped[0] as f64,
-            clamped[1] as f64,
-            clamped[2] as f64,
-            clamped[3] as f64,
-            clamped[4] as f64,
-        ];
-        let mut v = [0.0; MAX_MONEY_CTXS];
-        for (k, br) in branches.iter().enumerate() {
-            v[k] = jan_eval_probs(&p, br.persp, config.janowski_x, br.jacoby, fold);
+    } else {
+        leaf_scratch.compact_feats.clear();
+        leaf_scratch.compact_idx.clear();
+        leaf_scratch.compact_feats.reserve(n_nn * BASE_FEATURES_196);
+        leaf_scratch.compact_idx.reserve(n_nn);
+        for i in 0..n {
+            if !leaf_scratch.is_exact[i] {
+                leaf_scratch.compact_feats.extend_from_slice(
+                    &feats196[i * BASE_FEATURES_196..(i + 1) * BASE_FEATURES_196],
+                );
+                leaf_scratch.compact_idx.push(i);
+            }
         }
-        let sec = bgc_jan_cubeless_equity(&p);
-        leaf_scratch.jan_leaves[i] = JanLeaf {
-            v,
-            sec,
-            p,
-            exact_tier: false,
-        };
+        leaf_scratch.raw_out.resize(n_nn * 5, 0.0);
+        model.forward_batch(
+            &leaf_scratch.compact_feats,
+            BASE_FEATURES_196,
+            n_nn,
+            &mut leaf_scratch.raw_out,
+            eval_scratch,
+        );
+
+        for (ci, &orig_i) in leaf_scratch.compact_idx.iter().enumerate() {
+            let base = ci * 5;
+            let raw = [
+                leaf_scratch.raw_out[base],
+                leaf_scratch.raw_out[base + 1],
+                leaf_scratch.raw_out[base + 2],
+                leaf_scratch.raw_out[base + 3],
+                leaf_scratch.raw_out[base + 4],
+            ];
+            let sanity = if config.board_sanity {
+                Some(
+                    &leaf_scratch.compact_feats
+                        [ci * BASE_FEATURES_196..(ci + 1) * BASE_FEATURES_196],
+                )
+            } else {
+                None
+            };
+            let (clamped, _) = prob5_postprocess(raw, sanity);
+            let p = [
+                clamped[0] as f64,
+                clamped[1] as f64,
+                clamped[2] as f64,
+                clamped[3] as f64,
+                clamped[4] as f64,
+            ];
+            let mut v = [0.0; MAX_MONEY_CTXS];
+            for (k, br) in branches.iter().enumerate() {
+                v[k] = jan_eval_probs(&p, br.persp, config.janowski_x, br.jacoby, fold);
+            }
+            let sec = bgc_jan_cubeless_equity(&p);
+            leaf_scratch.jan_leaves[orig_i] = JanLeaf {
+                v,
+                sec,
+                p,
+                exact_tier: false,
+            };
+        }
     }
 }

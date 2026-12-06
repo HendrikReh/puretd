@@ -830,6 +830,150 @@ unsafe fn kern_mr1_nv16<const RELU: bool>(
     );
 }
 
+/// Dense `MR = 1 × NV = 8` accumulator (4× `k`-unrolled, zero packing overhead).
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn accum_mr1_nv8_dense(wp: *const f32, x0: *const f32, in_dim: usize) -> [float32x4_t; 8] {
+    let mut a0 = vdupq_n_f32(0.0);
+    let mut a1 = vdupq_n_f32(0.0);
+    let mut a2 = vdupq_n_f32(0.0);
+    let mut a3 = vdupq_n_f32(0.0);
+    let mut a4 = vdupq_n_f32(0.0);
+    let mut a5 = vdupq_n_f32(0.0);
+    let mut a6 = vdupq_n_f32(0.0);
+    let mut a7 = vdupq_n_f32(0.0);
+
+    let mut k = 0usize;
+    let mut p = wp;
+    while k + 4 <= in_dim {
+        let xq = vld1q_f32(x0.add(k));
+        macro_rules! step {
+            ($lane:expr) => {{
+                a0 = vfmaq_laneq_f32::<$lane>(a0, vld1q_f32(p), xq);
+                a1 = vfmaq_laneq_f32::<$lane>(a1, vld1q_f32(p.add(4)), xq);
+                a2 = vfmaq_laneq_f32::<$lane>(a2, vld1q_f32(p.add(8)), xq);
+                a3 = vfmaq_laneq_f32::<$lane>(a3, vld1q_f32(p.add(12)), xq);
+                a4 = vfmaq_laneq_f32::<$lane>(a4, vld1q_f32(p.add(16)), xq);
+                a5 = vfmaq_laneq_f32::<$lane>(a5, vld1q_f32(p.add(20)), xq);
+                a6 = vfmaq_laneq_f32::<$lane>(a6, vld1q_f32(p.add(24)), xq);
+                a7 = vfmaq_laneq_f32::<$lane>(a7, vld1q_f32(p.add(28)), xq);
+                p = p.add(PANEL_WIDTH);
+            }};
+        }
+        step!(0);
+        step!(1);
+        step!(2);
+        step!(3);
+        k += 4;
+    }
+    while k < in_dim {
+        let x = *x0.add(k);
+        a0 = vfmaq_n_f32(a0, vld1q_f32(p), x);
+        a1 = vfmaq_n_f32(a1, vld1q_f32(p.add(4)), x);
+        a2 = vfmaq_n_f32(a2, vld1q_f32(p.add(8)), x);
+        a3 = vfmaq_n_f32(a3, vld1q_f32(p.add(12)), x);
+        a4 = vfmaq_n_f32(a4, vld1q_f32(p.add(16)), x);
+        a5 = vfmaq_n_f32(a5, vld1q_f32(p.add(20)), x);
+        a6 = vfmaq_n_f32(a6, vld1q_f32(p.add(24)), x);
+        a7 = vfmaq_n_f32(a7, vld1q_f32(p.add(28)), x);
+        p = p.add(PANEL_WIDTH);
+        k += 1;
+    }
+    [a0, a1, a2, a3, a4, a5, a6, a7]
+}
+
+/// Dense `MR = 1 × NV = 16` (two adjacent PW=32 panels, 4× `k`-unrolled, zero packing overhead).
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+unsafe fn kern_mr1_nv16_dense<const RELU: bool>(
+    wp0: *const f32,
+    wp1: *const f32,
+    x0: *const f32,
+    in_dim: usize,
+    bp: *const f32,
+    o0: *mut f32,
+) {
+    let mut a0 = vdupq_n_f32(0.0);
+    let mut a1 = vdupq_n_f32(0.0);
+    let mut a2 = vdupq_n_f32(0.0);
+    let mut a3 = vdupq_n_f32(0.0);
+    let mut a4 = vdupq_n_f32(0.0);
+    let mut a5 = vdupq_n_f32(0.0);
+    let mut a6 = vdupq_n_f32(0.0);
+    let mut a7 = vdupq_n_f32(0.0);
+    let mut c0 = vdupq_n_f32(0.0);
+    let mut c1 = vdupq_n_f32(0.0);
+    let mut c2 = vdupq_n_f32(0.0);
+    let mut c3 = vdupq_n_f32(0.0);
+    let mut c4 = vdupq_n_f32(0.0);
+    let mut c5 = vdupq_n_f32(0.0);
+    let mut c6 = vdupq_n_f32(0.0);
+    let mut c7 = vdupq_n_f32(0.0);
+
+    let mut k = 0usize;
+    let mut p0 = wp0;
+    let mut p1 = wp1;
+    while k + 4 <= in_dim {
+        let xq = vld1q_f32(x0.add(k));
+        macro_rules! step {
+            ($lane:expr) => {{
+                a0 = vfmaq_laneq_f32::<$lane>(a0, vld1q_f32(p0), xq);
+                a1 = vfmaq_laneq_f32::<$lane>(a1, vld1q_f32(p0.add(4)), xq);
+                a2 = vfmaq_laneq_f32::<$lane>(a2, vld1q_f32(p0.add(8)), xq);
+                a3 = vfmaq_laneq_f32::<$lane>(a3, vld1q_f32(p0.add(12)), xq);
+                a4 = vfmaq_laneq_f32::<$lane>(a4, vld1q_f32(p0.add(16)), xq);
+                a5 = vfmaq_laneq_f32::<$lane>(a5, vld1q_f32(p0.add(20)), xq);
+                a6 = vfmaq_laneq_f32::<$lane>(a6, vld1q_f32(p0.add(24)), xq);
+                a7 = vfmaq_laneq_f32::<$lane>(a7, vld1q_f32(p0.add(28)), xq);
+                c0 = vfmaq_laneq_f32::<$lane>(c0, vld1q_f32(p1), xq);
+                c1 = vfmaq_laneq_f32::<$lane>(c1, vld1q_f32(p1.add(4)), xq);
+                c2 = vfmaq_laneq_f32::<$lane>(c2, vld1q_f32(p1.add(8)), xq);
+                c3 = vfmaq_laneq_f32::<$lane>(c3, vld1q_f32(p1.add(12)), xq);
+                c4 = vfmaq_laneq_f32::<$lane>(c4, vld1q_f32(p1.add(16)), xq);
+                c5 = vfmaq_laneq_f32::<$lane>(c5, vld1q_f32(p1.add(20)), xq);
+                c6 = vfmaq_laneq_f32::<$lane>(c6, vld1q_f32(p1.add(24)), xq);
+                c7 = vfmaq_laneq_f32::<$lane>(c7, vld1q_f32(p1.add(28)), xq);
+                p0 = p0.add(PANEL_WIDTH);
+                p1 = p1.add(PANEL_WIDTH);
+            }};
+        }
+        step!(0);
+        step!(1);
+        step!(2);
+        step!(3);
+        k += 4;
+    }
+    while k < in_dim {
+        let x = *x0.add(k);
+        a0 = vfmaq_n_f32(a0, vld1q_f32(p0), x);
+        a1 = vfmaq_n_f32(a1, vld1q_f32(p0.add(4)), x);
+        a2 = vfmaq_n_f32(a2, vld1q_f32(p0.add(8)), x);
+        a3 = vfmaq_n_f32(a3, vld1q_f32(p0.add(12)), x);
+        a4 = vfmaq_n_f32(a4, vld1q_f32(p0.add(16)), x);
+        a5 = vfmaq_n_f32(a5, vld1q_f32(p0.add(20)), x);
+        a6 = vfmaq_n_f32(a6, vld1q_f32(p0.add(24)), x);
+        a7 = vfmaq_n_f32(a7, vld1q_f32(p0.add(28)), x);
+        c0 = vfmaq_n_f32(c0, vld1q_f32(p1), x);
+        c1 = vfmaq_n_f32(c1, vld1q_f32(p1.add(4)), x);
+        c2 = vfmaq_n_f32(c2, vld1q_f32(p1.add(8)), x);
+        c3 = vfmaq_n_f32(c3, vld1q_f32(p1.add(12)), x);
+        c4 = vfmaq_n_f32(c4, vld1q_f32(p1.add(16)), x);
+        c5 = vfmaq_n_f32(c5, vld1q_f32(p1.add(20)), x);
+        c6 = vfmaq_n_f32(c6, vld1q_f32(p1.add(24)), x);
+        c7 = vfmaq_n_f32(c7, vld1q_f32(p1.add(28)), x);
+        p0 = p0.add(PANEL_WIDTH);
+        p1 = p1.add(PANEL_WIDTH);
+        k += 1;
+    }
+
+    store_panel32_row::<RELU>([a0, a1, a2, a3, a4, a5, a6, a7], bp, o0);
+    store_panel32_row::<RELU>(
+        [c0, c1, c2, c3, c4, c5, c6, c7],
+        bp.add(PANEL_WIDTH),
+        o0.add(PANEL_WIDTH),
+    );
+}
+
 /// Accumulate `MR = 2 × NV = 8` (16 accumulators, 2× `k`-unrolled, zero spills).
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
@@ -1264,8 +1408,56 @@ unsafe fn kern_mr3_nv8_dense<const RELU: bool>(
     let mut d6 = vdupq_n_f32(0.0);
     let mut d7 = vdupq_n_f32(0.0);
 
+    let mut k = 0usize;
     let mut p = wp;
-    for k in 0..in_dim {
+    while k + 4 <= in_dim {
+        let v0 = vld1q_f32(x0.add(k));
+        let v1 = vld1q_f32(x1.add(k));
+        let v2 = vld1q_f32(x2.add(k));
+        macro_rules! step {
+            ($lane:expr) => {{
+                let w0 = vld1q_f32(p);
+                let w1 = vld1q_f32(p.add(4));
+                a0 = vfmaq_laneq_f32::<$lane>(a0, w0, v0);
+                c0 = vfmaq_laneq_f32::<$lane>(c0, w0, v1);
+                d0 = vfmaq_laneq_f32::<$lane>(d0, w0, v2);
+                a1 = vfmaq_laneq_f32::<$lane>(a1, w1, v0);
+                c1 = vfmaq_laneq_f32::<$lane>(c1, w1, v1);
+                d1 = vfmaq_laneq_f32::<$lane>(d1, w1, v2);
+                let w2 = vld1q_f32(p.add(8));
+                let w3 = vld1q_f32(p.add(12));
+                a2 = vfmaq_laneq_f32::<$lane>(a2, w2, v0);
+                c2 = vfmaq_laneq_f32::<$lane>(c2, w2, v1);
+                d2 = vfmaq_laneq_f32::<$lane>(d2, w2, v2);
+                a3 = vfmaq_laneq_f32::<$lane>(a3, w3, v0);
+                c3 = vfmaq_laneq_f32::<$lane>(c3, w3, v1);
+                d3 = vfmaq_laneq_f32::<$lane>(d3, w3, v2);
+                let w4 = vld1q_f32(p.add(16));
+                let w5 = vld1q_f32(p.add(20));
+                a4 = vfmaq_laneq_f32::<$lane>(a4, w4, v0);
+                c4 = vfmaq_laneq_f32::<$lane>(c4, w4, v1);
+                d4 = vfmaq_laneq_f32::<$lane>(d4, w4, v2);
+                a5 = vfmaq_laneq_f32::<$lane>(a5, w5, v0);
+                c5 = vfmaq_laneq_f32::<$lane>(c5, w5, v1);
+                d5 = vfmaq_laneq_f32::<$lane>(d5, w5, v2);
+                let w6 = vld1q_f32(p.add(24));
+                let w7 = vld1q_f32(p.add(28));
+                a6 = vfmaq_laneq_f32::<$lane>(a6, w6, v0);
+                c6 = vfmaq_laneq_f32::<$lane>(c6, w6, v1);
+                d6 = vfmaq_laneq_f32::<$lane>(d6, w6, v2);
+                a7 = vfmaq_laneq_f32::<$lane>(a7, w7, v0);
+                c7 = vfmaq_laneq_f32::<$lane>(c7, w7, v1);
+                d7 = vfmaq_laneq_f32::<$lane>(d7, w7, v2);
+                p = p.add(PANEL_WIDTH);
+            }};
+        }
+        step!(0);
+        step!(1);
+        step!(2);
+        step!(3);
+        k += 4;
+    }
+    while k < in_dim {
         let s0 = *x0.add(k);
         let s1 = *x1.add(k);
         let s2 = *x2.add(k);
@@ -1302,6 +1494,7 @@ unsafe fn kern_mr3_nv8_dense<const RELU: bool>(
         c7 = vfmaq_n_f32(c7, w7, s1);
         d7 = vfmaq_n_f32(d7, w7, s2);
         p = p.add(PANEL_WIDTH);
+        k += 1;
     }
 
     let zero = vdupq_n_f32(0.0);
@@ -1372,6 +1565,7 @@ fn run_hidden_from_slice(
             run_hidden_neon_core(
                 layer,
                 act,
+                false,
                 src_slice.as_ptr(),
                 src_ld,
                 dst_ptr,
@@ -1410,6 +1604,7 @@ fn run_hidden_pingpong(
             run_hidden_neon_core(
                 layer,
                 act,
+                act != Activation::Relu,
                 src_slice.as_ptr(),
                 src_ld,
                 dst_slice.as_mut_ptr(),
@@ -1434,6 +1629,7 @@ fn run_hidden_pingpong(
 unsafe fn run_hidden_neon_core(
     layer: &Layer,
     act: Activation,
+    src_is_dense: bool,
     src: *const f32,
     src_ld: usize,
     dst: *mut f32,
@@ -1450,214 +1646,290 @@ unsafe fn run_hidden_neon_core(
     let dense_thresh = (7 * in_dim) / 8;
     let (n3, n2, n1) = decompose_tiles(c, preferred_mr);
 
-    // 1. Pack sparse union k-lists for all tiles contiguously.
-    let k_ptr = k_off.as_mut_ptr();
-    let xv_ptr = xv.as_mut_ptr();
-    let mut off = 0usize;
-    let mut row = 0usize;
-    let mut t = 0usize;
-
-    for _ in 0..n3 {
-        tile_off[t] = off;
-        let len = pack_mr3_neon(
-            src.add(row * src_ld),
-            src.add((row + 1) * src_ld),
-            src.add((row + 2) * src_ld),
-            in_dim,
-            k_ptr.add(off),
-            xv_ptr.add(off * 4),
-        );
-        tile_len[t] = len;
-        off += len + TILE_PACK_PAD;
-        row += 3;
-        t += 1;
-    }
-    let mr2_xv_base = off * 4;
-    let mut off2 = 0usize;
-    for _ in 0..n2 {
-        tile_off[t] = off;
-        let len = pack_mr2_neon(
-            src.add(row * src_ld),
-            src.add((row + 1) * src_ld),
-            in_dim,
-            k_ptr.add(off),
-            xv_ptr.add(mr2_xv_base + off2 * 2),
-        );
-        tile_len[t] = len;
-        let adv = (len + TILE_PACK_PAD + 1) & !1;
-        off += adv;
-        off2 += adv;
-        row += 2;
-        t += 1;
-    }
-    let mr1_xv_base = mr2_xv_base + off2 * 2;
-    let mut off1 = 0usize;
-    for _ in 0..n1 {
-        tile_off[t] = off;
-        let len = pack_mr1_neon(
-            src.add(row * src_ld),
-            in_dim,
-            k_ptr.add(off),
-            xv_ptr.add(mr1_xv_base + off1),
-        );
-        tile_len[t] = len;
-        let adv = (len + TILE_PACK_PAD + 3) & !3;
-        off += adv;
-        off1 += adv;
-        row += 1;
-        t += 1;
-    }
-    debug_assert_eq!(row, c);
-
-    // 2. Panel-outer, tile-inner GEMM + fused bias (+ ReLU when active).
     let w_base = layer.w_panels.as_ptr();
     let b_base = layer.bias.as_ptr();
     let p_stride = layer.panel_stride();
 
-    if n3 == 0 && n2 == 0 && n1 == 1 {
-        // Fast single-row path: MR=1 x NV=16 (2 panels simultaneously = 16 accs).
-        let to = tile_off[0];
-        let len = tile_len[0];
-        let mut p = 0usize;
-        while p + 2 <= layer.num_panels {
-            let wp0 = w_base.add(p * p_stride);
-            let wp1 = w_base.add((p + 1) * p_stride);
-            let bp = b_base.add(p * PANEL_WIDTH);
-            let out_p = dst.add(p * PANEL_WIDTH);
-            if is_relu {
-                kern_mr1_nv16::<true>(
-                    wp0,
-                    wp1,
-                    k_ptr.add(to),
-                    xv_ptr.add(mr1_xv_base),
-                    len,
-                    bp,
-                    out_p,
-                );
-            } else {
-                kern_mr1_nv16::<false>(
-                    wp0,
-                    wp1,
-                    k_ptr.add(to),
-                    xv_ptr.add(mr1_xv_base),
-                    len,
-                    bp,
-                    out_p,
-                );
+    if src_is_dense {
+        // Non-ReLU hidden-to-hidden layers (`Sigmoid`/`Tanh`/`LeakyRelu`/`Hardsigmoid`)
+        // have dense inputs: skip sparse k-list packing completely and run dense NEON kernels.
+        if n3 == 0 && n2 == 0 && n1 == 1 {
+            let mut p = 0usize;
+            while p + 2 <= layer.num_panels {
+                let wp0 = w_base.add(p * p_stride);
+                let wp1 = w_base.add((p + 1) * p_stride);
+                let bp = b_base.add(p * PANEL_WIDTH);
+                let out_p = dst.add(p * PANEL_WIDTH);
+                if is_relu {
+                    kern_mr1_nv16_dense::<true>(wp0, wp1, src, in_dim, bp, out_p);
+                } else {
+                    kern_mr1_nv16_dense::<false>(wp0, wp1, src, in_dim, bp, out_p);
+                }
+                p += 2;
             }
-            p += 2;
-        }
-        if p < layer.num_panels {
-            let wp = w_base.add(p * p_stride);
-            let bp = b_base.add(p * PANEL_WIDTH);
-            let acc = accum_mr1_nv8_prescaled(wp, k_ptr.add(to), xv_ptr.add(mr1_xv_base), len);
-            if is_relu {
-                store_panel32_row::<true>(acc, bp, dst.add(p * PANEL_WIDTH));
-            } else {
-                store_panel32_row::<false>(acc, bp, dst.add(p * PANEL_WIDTH));
+            if p < layer.num_panels {
+                let wp = w_base.add(p * p_stride);
+                let bp = b_base.add(p * PANEL_WIDTH);
+                let acc = accum_mr1_nv8_dense(wp, src, in_dim);
+                if is_relu {
+                    store_panel32_row::<true>(acc, bp, dst.add(p * PANEL_WIDTH));
+                } else {
+                    store_panel32_row::<false>(acc, bp, dst.add(p * PANEL_WIDTH));
+                }
             }
-        }
-    } else {
-        for p in 0..layer.num_panels {
-            let wp = w_base.add(p * p_stride);
-            let bp = b_base.add(p * PANEL_WIDTH);
-            let p_out = p * PANEL_WIDTH;
+        } else {
+            let base_r2 = n3 * 3;
+            for p in 0..layer.num_panels {
+                let wp = w_base.add(p * p_stride);
+                let bp = b_base.add(p * PANEL_WIDTH);
+                let p_out = p * PANEL_WIDTH;
 
-            // MR=3 tiles
-            for ti in 0..n3 {
-                let r = ti * 3;
-                let to = tile_off[ti];
-                let len = tile_len[ti];
-                let o0 = dst.add(r * dst_ld + p_out);
-                let o1 = dst.add((r + 1) * dst_ld + p_out);
-                let o2 = dst.add((r + 2) * dst_ld + p_out);
-                if len > dense_thresh {
+                for ti in 0..n3 {
+                    let r = ti * 3;
                     let x0 = src.add(r * src_ld);
                     let x1 = src.add((r + 1) * src_ld);
                     let x2 = src.add((r + 2) * src_ld);
+                    let o0 = dst.add(r * dst_ld + p_out);
+                    let o1 = dst.add((r + 1) * dst_ld + p_out);
+                    let o2 = dst.add((r + 2) * dst_ld + p_out);
                     if is_relu {
                         kern_mr3_nv8_dense::<true>(wp, x0, x1, x2, in_dim, bp, o0, o1, o2);
                     } else {
                         kern_mr3_nv8_dense::<false>(wp, x0, x1, x2, in_dim, bp, o0, o1, o2);
                     }
-                } else if is_relu {
-                    kern_mr3_nv8::<true>(
-                        wp,
-                        k_ptr.add(to),
-                        xv_ptr.add(to * 4),
-                        len,
-                        bp,
-                        o0,
-                        o1,
-                        o2,
-                    );
-                } else {
-                    kern_mr3_nv8::<false>(
-                        wp,
-                        k_ptr.add(to),
-                        xv_ptr.add(to * 4),
-                        len,
-                        bp,
-                        o0,
-                        o1,
-                        o2,
-                    );
                 }
-            }
 
-            // MR=2 tiles
-            let base_r2 = n3 * 3;
-            let mut cur_off2 = 0usize;
-            for ti in 0..n2 {
-                let t_idx = n3 + ti;
-                let r = base_r2 + ti * 2;
-                let to = tile_off[t_idx];
-                let len = tile_len[t_idx];
-                let o0 = dst.add(r * dst_ld + p_out);
-                let o1 = dst.add((r + 1) * dst_ld + p_out);
-                if len > dense_thresh {
+                for ti in 0..n2 {
+                    let r = base_r2 + ti * 2;
                     let x0 = src.add(r * src_ld);
                     let x1 = src.add((r + 1) * src_ld);
+                    let o0 = dst.add(r * dst_ld + p_out);
+                    let o1 = dst.add((r + 1) * dst_ld + p_out);
                     if is_relu {
                         kern_mr2_nv8_dense::<true>(wp, x0, x1, in_dim, bp, o0, o1);
                     } else {
                         kern_mr2_nv8_dense::<false>(wp, x0, x1, in_dim, bp, o0, o1);
                     }
-                } else if is_relu {
-                    kern_mr2_nv8::<true>(
-                        wp,
+                }
+
+                if n1 == 1 {
+                    let r = base_r2 + n2 * 2;
+                    let acc = accum_mr1_nv8_dense(wp, src.add(r * src_ld), in_dim);
+                    if is_relu {
+                        store_panel32_row::<true>(acc, bp, dst.add(r * dst_ld + p_out));
+                    } else {
+                        store_panel32_row::<false>(acc, bp, dst.add(r * dst_ld + p_out));
+                    }
+                }
+            }
+        }
+    } else {
+        // 1. Pack sparse union k-lists for all tiles contiguously.
+        let k_ptr = k_off.as_mut_ptr();
+        let xv_ptr = xv.as_mut_ptr();
+        let mut off = 0usize;
+        let mut row = 0usize;
+        let mut t = 0usize;
+
+        for _ in 0..n3 {
+            tile_off[t] = off;
+            let len = pack_mr3_neon(
+                src.add(row * src_ld),
+                src.add((row + 1) * src_ld),
+                src.add((row + 2) * src_ld),
+                in_dim,
+                k_ptr.add(off),
+                xv_ptr.add(off * 4),
+            );
+            tile_len[t] = len;
+            off += len + TILE_PACK_PAD;
+            row += 3;
+            t += 1;
+        }
+        let mr2_xv_base = off * 4;
+        let mut off2 = 0usize;
+        for _ in 0..n2 {
+            tile_off[t] = off;
+            let len = pack_mr2_neon(
+                src.add(row * src_ld),
+                src.add((row + 1) * src_ld),
+                in_dim,
+                k_ptr.add(off),
+                xv_ptr.add(mr2_xv_base + off2 * 2),
+            );
+            tile_len[t] = len;
+            let adv = (len + TILE_PACK_PAD + 1) & !1;
+            off += adv;
+            off2 += adv;
+            row += 2;
+            t += 1;
+        }
+        let mr1_xv_base = mr2_xv_base + off2 * 2;
+        let mut off1 = 0usize;
+        for _ in 0..n1 {
+            tile_off[t] = off;
+            let len = pack_mr1_neon(
+                src.add(row * src_ld),
+                in_dim,
+                k_ptr.add(off),
+                xv_ptr.add(mr1_xv_base + off1),
+            );
+            tile_len[t] = len;
+            let adv = (len + TILE_PACK_PAD + 3) & !3;
+            off += adv;
+            off1 += adv;
+            row += 1;
+            t += 1;
+        }
+        debug_assert_eq!(row, c);
+
+        // 2. Panel-outer, tile-inner GEMM + fused bias (+ ReLU when active).
+        if n3 == 0 && n2 == 0 && n1 == 1 {
+            // Fast single-row path: MR=1 x NV=16 (2 panels simultaneously = 16 accs).
+            let to = tile_off[0];
+            let len = tile_len[0];
+            let mut p = 0usize;
+            while p + 2 <= layer.num_panels {
+                let wp0 = w_base.add(p * p_stride);
+                let wp1 = w_base.add((p + 1) * p_stride);
+                let bp = b_base.add(p * PANEL_WIDTH);
+                let out_p = dst.add(p * PANEL_WIDTH);
+                if is_relu {
+                    kern_mr1_nv16::<true>(
+                        wp0,
+                        wp1,
                         k_ptr.add(to),
-                        xv_ptr.add(mr2_xv_base + cur_off2 * 2),
+                        xv_ptr.add(mr1_xv_base),
                         len,
                         bp,
-                        o0,
-                        o1,
+                        out_p,
                     );
                 } else {
-                    kern_mr2_nv8::<false>(
-                        wp,
+                    kern_mr1_nv16::<false>(
+                        wp0,
+                        wp1,
                         k_ptr.add(to),
-                        xv_ptr.add(mr2_xv_base + cur_off2 * 2),
+                        xv_ptr.add(mr1_xv_base),
                         len,
                         bp,
-                        o0,
-                        o1,
+                        out_p,
                     );
                 }
-                cur_off2 += (len + TILE_PACK_PAD + 1) & !1;
+                p += 2;
             }
-
-            // Optional MR=1 tail (only when `preferred_mr == 2` and `c` is odd)
-            if n1 == 1 {
-                let t_idx = n3 + n2;
-                let r = base_r2 + n2 * 2;
-                let to = tile_off[t_idx];
-                let len = tile_len[t_idx];
+            if p < layer.num_panels {
+                let wp = w_base.add(p * p_stride);
+                let bp = b_base.add(p * PANEL_WIDTH);
                 let acc = accum_mr1_nv8_prescaled(wp, k_ptr.add(to), xv_ptr.add(mr1_xv_base), len);
                 if is_relu {
-                    store_panel32_row::<true>(acc, bp, dst.add(r * dst_ld + p_out));
+                    store_panel32_row::<true>(acc, bp, dst.add(p * PANEL_WIDTH));
                 } else {
-                    store_panel32_row::<false>(acc, bp, dst.add(r * dst_ld + p_out));
+                    store_panel32_row::<false>(acc, bp, dst.add(p * PANEL_WIDTH));
+                }
+            }
+        } else {
+            for p in 0..layer.num_panels {
+                let wp = w_base.add(p * p_stride);
+                let bp = b_base.add(p * PANEL_WIDTH);
+                let p_out = p * PANEL_WIDTH;
+
+                // MR=3 tiles
+                for ti in 0..n3 {
+                    let r = ti * 3;
+                    let to = tile_off[ti];
+                    let len = tile_len[ti];
+                    let o0 = dst.add(r * dst_ld + p_out);
+                    let o1 = dst.add((r + 1) * dst_ld + p_out);
+                    let o2 = dst.add((r + 2) * dst_ld + p_out);
+                    if len > dense_thresh {
+                        let x0 = src.add(r * src_ld);
+                        let x1 = src.add((r + 1) * src_ld);
+                        let x2 = src.add((r + 2) * src_ld);
+                        if is_relu {
+                            kern_mr3_nv8_dense::<true>(wp, x0, x1, x2, in_dim, bp, o0, o1, o2);
+                        } else {
+                            kern_mr3_nv8_dense::<false>(wp, x0, x1, x2, in_dim, bp, o0, o1, o2);
+                        }
+                    } else if is_relu {
+                        kern_mr3_nv8::<true>(
+                            wp,
+                            k_ptr.add(to),
+                            xv_ptr.add(to * 4),
+                            len,
+                            bp,
+                            o0,
+                            o1,
+                            o2,
+                        );
+                    } else {
+                        kern_mr3_nv8::<false>(
+                            wp,
+                            k_ptr.add(to),
+                            xv_ptr.add(to * 4),
+                            len,
+                            bp,
+                            o0,
+                            o1,
+                            o2,
+                        );
+                    }
+                }
+
+                // MR=2 tiles
+                let base_r2 = n3 * 3;
+                let mut cur_off2 = 0usize;
+                for ti in 0..n2 {
+                    let t_idx = n3 + ti;
+                    let r = base_r2 + ti * 2;
+                    let to = tile_off[t_idx];
+                    let len = tile_len[t_idx];
+                    let o0 = dst.add(r * dst_ld + p_out);
+                    let o1 = dst.add((r + 1) * dst_ld + p_out);
+                    if len > dense_thresh {
+                        let x0 = src.add(r * src_ld);
+                        let x1 = src.add((r + 1) * src_ld);
+                        if is_relu {
+                            kern_mr2_nv8_dense::<true>(wp, x0, x1, in_dim, bp, o0, o1);
+                        } else {
+                            kern_mr2_nv8_dense::<false>(wp, x0, x1, in_dim, bp, o0, o1);
+                        }
+                    } else if is_relu {
+                        kern_mr2_nv8::<true>(
+                            wp,
+                            k_ptr.add(to),
+                            xv_ptr.add(mr2_xv_base + cur_off2 * 2),
+                            len,
+                            bp,
+                            o0,
+                            o1,
+                        );
+                    } else {
+                        kern_mr2_nv8::<false>(
+                            wp,
+                            k_ptr.add(to),
+                            xv_ptr.add(mr2_xv_base + cur_off2 * 2),
+                            len,
+                            bp,
+                            o0,
+                            o1,
+                        );
+                    }
+                    cur_off2 += (len + TILE_PACK_PAD + 1) & !1;
+                }
+
+                // Optional MR=1 tail (only when `preferred_mr == 2` and `c` is odd)
+                if n1 == 1 {
+                    let t_idx = n3 + n2;
+                    let r = base_r2 + n2 * 2;
+                    let to = tile_off[t_idx];
+                    let len = tile_len[t_idx];
+                    let acc =
+                        accum_mr1_nv8_prescaled(wp, k_ptr.add(to), xv_ptr.add(mr1_xv_base), len);
+                    if is_relu {
+                        store_panel32_row::<true>(acc, bp, dst.add(r * dst_ld + p_out));
+                    } else {
+                        store_panel32_row::<false>(acc, bp, dst.add(r * dst_ld + p_out));
+                    }
                 }
             }
         }
@@ -1870,52 +2142,197 @@ fn run_output_layer(
         let w = layer.w_compact.as_ptr();
         let bias = layer.bias[0];
         let src_ptr = src.as_ptr();
-        let pairs = in_dim / 2;
-        let rem = in_dim & 1;
 
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            let bias_v = vdupq_n_f32(bias);
+            let mut r = 0usize;
+
+            // Process 8 rows (2 × MR=4) per pass to reuse weight loads and hide FMA latency,
+            // strictly preserving ascending `k = 0..in_dim` FMA order per row.
+            while r + 8 <= c {
+                let r0 = src_ptr.add(r * src_ld);
+                let r1 = src_ptr.add((r + 1) * src_ld);
+                let r2 = src_ptr.add((r + 2) * src_ld);
+                let r3 = src_ptr.add((r + 3) * src_ld);
+                let r4 = src_ptr.add((r + 4) * src_ld);
+                let r5 = src_ptr.add((r + 5) * src_ld);
+                let r6 = src_ptr.add((r + 6) * src_ld);
+                let r7 = src_ptr.add((r + 7) * src_ld);
+                let mut acc0 = vdupq_n_f32(0.0);
+                let mut acc1 = vdupq_n_f32(0.0);
+                let mut k = 0usize;
+                while k + 4 <= in_dim {
+                    let wv = vld1q_f32(w.add(k));
+
+                    let v0 = vld1q_f32(r0.add(k));
+                    let v1 = vld1q_f32(r1.add(k));
+                    let v2 = vld1q_f32(r2.add(k));
+                    let v3 = vld1q_f32(r3.add(k));
+                    let t0 = vtrn1q_f32(v0, v1);
+                    let t1 = vtrn2q_f32(v0, v1);
+                    let t2 = vtrn1q_f32(v2, v3);
+                    let t3 = vtrn2q_f32(v2, v3);
+                    let c0 = vreinterpretq_f32_f64(vtrn1q_f64(
+                        vreinterpretq_f64_f32(t0),
+                        vreinterpretq_f64_f32(t2),
+                    ));
+                    let c1 = vreinterpretq_f32_f64(vtrn1q_f64(
+                        vreinterpretq_f64_f32(t1),
+                        vreinterpretq_f64_f32(t3),
+                    ));
+                    let c2 = vreinterpretq_f32_f64(vtrn2q_f64(
+                        vreinterpretq_f64_f32(t0),
+                        vreinterpretq_f64_f32(t2),
+                    ));
+                    let c3 = vreinterpretq_f32_f64(vtrn2q_f64(
+                        vreinterpretq_f64_f32(t1),
+                        vreinterpretq_f64_f32(t3),
+                    ));
+
+                    let v4 = vld1q_f32(r4.add(k));
+                    let v5 = vld1q_f32(r5.add(k));
+                    let v6 = vld1q_f32(r6.add(k));
+                    let v7 = vld1q_f32(r7.add(k));
+                    let u0 = vtrn1q_f32(v4, v5);
+                    let u1 = vtrn2q_f32(v4, v5);
+                    let u2 = vtrn1q_f32(v6, v7);
+                    let u3 = vtrn2q_f32(v6, v7);
+                    let d0 = vreinterpretq_f32_f64(vtrn1q_f64(
+                        vreinterpretq_f64_f32(u0),
+                        vreinterpretq_f64_f32(u2),
+                    ));
+                    let d1 = vreinterpretq_f32_f64(vtrn1q_f64(
+                        vreinterpretq_f64_f32(u1),
+                        vreinterpretq_f64_f32(u3),
+                    ));
+                    let d2 = vreinterpretq_f32_f64(vtrn2q_f64(
+                        vreinterpretq_f64_f32(u0),
+                        vreinterpretq_f64_f32(u2),
+                    ));
+                    let d3 = vreinterpretq_f32_f64(vtrn2q_f64(
+                        vreinterpretq_f64_f32(u1),
+                        vreinterpretq_f64_f32(u3),
+                    ));
+
+                    acc0 = vfmaq_laneq_f32::<0>(acc0, c0, wv);
+                    acc1 = vfmaq_laneq_f32::<0>(acc1, d0, wv);
+                    acc0 = vfmaq_laneq_f32::<1>(acc0, c1, wv);
+                    acc1 = vfmaq_laneq_f32::<1>(acc1, d1, wv);
+                    acc0 = vfmaq_laneq_f32::<2>(acc0, c2, wv);
+                    acc1 = vfmaq_laneq_f32::<2>(acc1, d2, wv);
+                    acc0 = vfmaq_laneq_f32::<3>(acc0, c3, wv);
+                    acc1 = vfmaq_laneq_f32::<3>(acc1, d3, wv);
+                    k += 4;
+                }
+                while k < in_dim {
+                    let wk = *w.add(k);
+                    let x0 = [*r0.add(k), *r1.add(k), *r2.add(k), *r3.add(k)];
+                    let x1 = [*r4.add(k), *r5.add(k), *r6.add(k), *r7.add(k)];
+                    acc0 = vfmaq_n_f32(acc0, vld1q_f32(x0.as_ptr()), wk);
+                    acc1 = vfmaq_n_f32(acc1, vld1q_f32(x1.as_ptr()), wk);
+                    k += 1;
+                }
+                let mut tmp = [0.0f32; 8];
+                vst1q_f32(tmp.as_mut_ptr(), vaddq_f32(acc0, bias_v));
+                vst1q_f32(tmp.as_mut_ptr().add(4), vaddq_f32(acc1, bias_v));
+                if apply_sig {
+                    for i in 0..8 {
+                        out[r + i] = sigmoid(tmp[i]);
+                    }
+                } else {
+                    out[r..r + 8].copy_from_slice(&tmp);
+                }
+                r += 8;
+            }
+
+            // MR=4 tail
+            while r + 4 <= c {
+                let r0 = src_ptr.add(r * src_ld);
+                let r1 = src_ptr.add((r + 1) * src_ld);
+                let r2 = src_ptr.add((r + 2) * src_ld);
+                let r3 = src_ptr.add((r + 3) * src_ld);
+                let mut acc = vdupq_n_f32(0.0);
+                let mut k = 0usize;
+                while k + 4 <= in_dim {
+                    let wv = vld1q_f32(w.add(k));
+                    let v0 = vld1q_f32(r0.add(k));
+                    let v1 = vld1q_f32(r1.add(k));
+                    let v2 = vld1q_f32(r2.add(k));
+                    let v3 = vld1q_f32(r3.add(k));
+                    let t0 = vtrn1q_f32(v0, v1);
+                    let t1 = vtrn2q_f32(v0, v1);
+                    let t2 = vtrn1q_f32(v2, v3);
+                    let t3 = vtrn2q_f32(v2, v3);
+                    let c0 = vreinterpretq_f32_f64(vtrn1q_f64(
+                        vreinterpretq_f64_f32(t0),
+                        vreinterpretq_f64_f32(t2),
+                    ));
+                    let c1 = vreinterpretq_f32_f64(vtrn1q_f64(
+                        vreinterpretq_f64_f32(t1),
+                        vreinterpretq_f64_f32(t3),
+                    ));
+                    let c2 = vreinterpretq_f32_f64(vtrn2q_f64(
+                        vreinterpretq_f64_f32(t0),
+                        vreinterpretq_f64_f32(t2),
+                    ));
+                    let c3 = vreinterpretq_f32_f64(vtrn2q_f64(
+                        vreinterpretq_f64_f32(t1),
+                        vreinterpretq_f64_f32(t3),
+                    ));
+                    acc = vfmaq_laneq_f32::<0>(acc, c0, wv);
+                    acc = vfmaq_laneq_f32::<1>(acc, c1, wv);
+                    acc = vfmaq_laneq_f32::<2>(acc, c2, wv);
+                    acc = vfmaq_laneq_f32::<3>(acc, c3, wv);
+                    k += 4;
+                }
+                while k < in_dim {
+                    let wk = *w.add(k);
+                    let x0 = [*r0.add(k), *r1.add(k), *r2.add(k), *r3.add(k)];
+                    acc = vfmaq_n_f32(acc, vld1q_f32(x0.as_ptr()), wk);
+                    k += 1;
+                }
+                let mut tmp = [0.0f32; 4];
+                vst1q_f32(tmp.as_mut_ptr(), vaddq_f32(acc, bias_v));
+                if apply_sig {
+                    for i in 0..4 {
+                        out[r + i] = sigmoid(tmp[i]);
+                    }
+                } else {
+                    out[r..r + 4].copy_from_slice(&tmp);
+                }
+                r += 4;
+            }
+
+            // Remaining 0..3 rows (branchless 4× k-unrolled scalar FMA)
+            while r < c {
+                let row = src_ptr.add(r * src_ld);
+                let mut acc = 0.0f32;
+                let mut k = 0usize;
+                while k + 4 <= in_dim {
+                    acc = (*w.add(k)).mul_add(*row.add(k), acc);
+                    acc = (*w.add(k + 1)).mul_add(*row.add(k + 1), acc);
+                    acc = (*w.add(k + 2)).mul_add(*row.add(k + 2), acc);
+                    acc = (*w.add(k + 3)).mul_add(*row.add(k + 3), acc);
+                    k += 4;
+                }
+                while k < in_dim {
+                    acc = (*w.add(k)).mul_add(*row.add(k), acc);
+                    k += 1;
+                }
+                let y = acc + bias;
+                out[r] = if apply_sig { sigmoid(y) } else { y };
+                r += 1;
+            }
+        }
+
+        #[cfg(not(target_arch = "aarch64"))]
         for (r, slot) in out.iter_mut().take(c).enumerate() {
             unsafe {
                 let row = src_ptr.add(r * src_ld);
-                let u = row.cast::<u64>();
                 let mut acc = 0.0f32;
-                let mut q = 0usize;
-                while q + 2 <= pairs {
-                    let v0 = *u.add(q);
-                    let v1 = *u.add(q + 1);
-                    if (v0 | v1) != 0 {
-                        let k = q * 2;
-                        if (v0 as u32) != 0 {
-                            acc = (*w.add(k)).mul_add(*row.add(k), acc);
-                        }
-                        if (v0 >> 32) != 0 {
-                            acc = (*w.add(k + 1)).mul_add(*row.add(k + 1), acc);
-                        }
-                        if (v1 as u32) != 0 {
-                            acc = (*w.add(k + 2)).mul_add(*row.add(k + 2), acc);
-                        }
-                        if (v1 >> 32) != 0 {
-                            acc = (*w.add(k + 3)).mul_add(*row.add(k + 3), acc);
-                        }
-                    }
-                    q += 2;
-                }
-                if q < pairs {
-                    let v0 = *u.add(q);
-                    if v0 != 0 {
-                        let k = q * 2;
-                        if (v0 as u32) != 0 {
-                            acc = (*w.add(k)).mul_add(*row.add(k), acc);
-                        }
-                        if (v0 >> 32) != 0 {
-                            acc = (*w.add(k + 1)).mul_add(*row.add(k + 1), acc);
-                        }
-                    }
-                }
-                if rem != 0 {
-                    let x = *row.add(in_dim - 1);
-                    if x != 0.0 {
-                        acc = (*w.add(in_dim - 1)).mul_add(x, acc);
-                    }
+                for k in 0..in_dim {
+                    acc = (*w.add(k)).mul_add(*row.add(k), acc);
                 }
                 let y = acc + bias;
                 *slot = if apply_sig { sigmoid(y) } else { y };
@@ -1937,45 +2354,109 @@ fn run_output_layer(
             let w_ptr = w.as_ptr();
             let src_ptr = src.as_ptr();
 
-            for r in 0..c {
+            let mut r = 0usize;
+            // Branchless MR=4 across rows: reuses each weight pair `(w0, w1)` 4× and hides FMA latency.
+            while r + 4 <= c {
+                let r0 = src_ptr.add(r * src_ld);
+                let r1 = src_ptr.add((r + 1) * src_ld);
+                let r2 = src_ptr.add((r + 2) * src_ld);
+                let r3 = src_ptr.add((r + 3) * src_ld);
+                let mut a00 = vdupq_n_f32(0.0);
+                let mut a01 = vdupq_n_f32(0.0);
+                let mut a10 = vdupq_n_f32(0.0);
+                let mut a11 = vdupq_n_f32(0.0);
+                let mut a20 = vdupq_n_f32(0.0);
+                let mut a21 = vdupq_n_f32(0.0);
+                let mut a30 = vdupq_n_f32(0.0);
+                let mut a31 = vdupq_n_f32(0.0);
+
+                let mut k = 0usize;
+                let mut wk = w_ptr;
+                while k + 4 <= in_dim {
+                    let xv0 = vld1q_f32(r0.add(k));
+                    let xv1 = vld1q_f32(r1.add(k));
+                    let xv2 = vld1q_f32(r2.add(k));
+                    let xv3 = vld1q_f32(r3.add(k));
+                    macro_rules! step {
+                        ($lane:expr) => {{
+                            let w0 = vld1q_f32(wk);
+                            let w1 = vld1q_f32(wk.add(4));
+                            a00 = vfmaq_laneq_f32::<$lane>(a00, w0, xv0);
+                            a01 = vfmaq_laneq_f32::<$lane>(a01, w1, xv0);
+                            a10 = vfmaq_laneq_f32::<$lane>(a10, w0, xv1);
+                            a11 = vfmaq_laneq_f32::<$lane>(a11, w1, xv1);
+                            a20 = vfmaq_laneq_f32::<$lane>(a20, w0, xv2);
+                            a21 = vfmaq_laneq_f32::<$lane>(a21, w1, xv2);
+                            a30 = vfmaq_laneq_f32::<$lane>(a30, w0, xv3);
+                            a31 = vfmaq_laneq_f32::<$lane>(a31, w1, xv3);
+                            wk = wk.add(8);
+                        }};
+                    }
+                    step!(0);
+                    step!(1);
+                    step!(2);
+                    step!(3);
+                    k += 4;
+                }
+                while k < in_dim {
+                    let w0 = vld1q_f32(wk);
+                    let w1 = vld1q_f32(wk.add(4));
+                    let x0 = *r0.add(k);
+                    let x1 = *r1.add(k);
+                    let x2 = *r2.add(k);
+                    let x3 = *r3.add(k);
+                    a00 = vfmaq_n_f32(a00, w0, x0);
+                    a01 = vfmaq_n_f32(a01, w1, x0);
+                    a10 = vfmaq_n_f32(a10, w0, x1);
+                    a11 = vfmaq_n_f32(a11, w1, x1);
+                    a20 = vfmaq_n_f32(a20, w0, x2);
+                    a21 = vfmaq_n_f32(a21, w1, x2);
+                    a30 = vfmaq_n_f32(a30, w0, x3);
+                    a31 = vfmaq_n_f32(a31, w1, x3);
+                    wk = wk.add(8);
+                    k += 1;
+                }
+
+                let rows = [(a00, a01), (a10, a11), (a20, a21), (a30, a31)];
+                for (ri, (lo, hi)) in rows.into_iter().enumerate() {
+                    let mut tmp = [0.0f32; 8];
+                    vst1q_f32(tmp.as_mut_ptr(), vaddq_f32(lo, b0));
+                    vst1q_f32(tmp.as_mut_ptr().add(4), vaddq_f32(hi, b1));
+                    let dst = &mut out[(r + ri) * out_dim..(r + ri + 1) * out_dim];
+                    for j in 0..out_dim {
+                        dst[j] = if apply_sig { sigmoid(tmp[j]) } else { tmp[j] };
+                    }
+                }
+                r += 4;
+            }
+
+            // Remaining 0..3 rows (branchless 4× k-unrolled NEON)
+            while r < c {
                 let row = src_ptr.add(r * src_ld);
                 let mut a0 = vdupq_n_f32(0.0);
                 let mut a1 = vdupq_n_f32(0.0);
                 let mut k = 0usize;
+                let mut wk = w_ptr;
                 while k + 4 <= in_dim {
                     let xv = vld1q_f32(row.add(k));
-                    let nz = vmvnq_u32(vceqzq_f32(xv));
-                    if vmaxvq_u32(nz) != 0 {
-                        if *row.add(k) != 0.0 {
-                            let wk = w_ptr.add(k * 8);
-                            a0 = vfmaq_laneq_f32::<0>(a0, vld1q_f32(wk), xv);
-                            a1 = vfmaq_laneq_f32::<0>(a1, vld1q_f32(wk.add(4)), xv);
-                        }
-                        if *row.add(k + 1) != 0.0 {
-                            let wk = w_ptr.add((k + 1) * 8);
-                            a0 = vfmaq_laneq_f32::<1>(a0, vld1q_f32(wk), xv);
-                            a1 = vfmaq_laneq_f32::<1>(a1, vld1q_f32(wk.add(4)), xv);
-                        }
-                        if *row.add(k + 2) != 0.0 {
-                            let wk = w_ptr.add((k + 2) * 8);
-                            a0 = vfmaq_laneq_f32::<2>(a0, vld1q_f32(wk), xv);
-                            a1 = vfmaq_laneq_f32::<2>(a1, vld1q_f32(wk.add(4)), xv);
-                        }
-                        if *row.add(k + 3) != 0.0 {
-                            let wk = w_ptr.add((k + 3) * 8);
-                            a0 = vfmaq_laneq_f32::<3>(a0, vld1q_f32(wk), xv);
-                            a1 = vfmaq_laneq_f32::<3>(a1, vld1q_f32(wk.add(4)), xv);
-                        }
+                    macro_rules! step {
+                        ($lane:expr) => {{
+                            a0 = vfmaq_laneq_f32::<$lane>(a0, vld1q_f32(wk), xv);
+                            a1 = vfmaq_laneq_f32::<$lane>(a1, vld1q_f32(wk.add(4)), xv);
+                            wk = wk.add(8);
+                        }};
                     }
+                    step!(0);
+                    step!(1);
+                    step!(2);
+                    step!(3);
                     k += 4;
                 }
                 while k < in_dim {
                     let x = *row.add(k);
-                    if x != 0.0 {
-                        let wk = w_ptr.add(k * 8);
-                        a0 = vfmaq_n_f32(a0, vld1q_f32(wk), x);
-                        a1 = vfmaq_n_f32(a1, vld1q_f32(wk.add(4)), x);
-                    }
+                    a0 = vfmaq_n_f32(a0, vld1q_f32(wk), x);
+                    a1 = vfmaq_n_f32(a1, vld1q_f32(wk.add(4)), x);
+                    wk = wk.add(8);
                     k += 1;
                 }
                 let mut tmp = [0.0f32; 8];
@@ -1985,6 +2466,7 @@ fn run_output_layer(
                 for j in 0..out_dim {
                     dst[j] = if apply_sig { sigmoid(tmp[j]) } else { tmp[j] };
                 }
+                r += 1;
             }
         }
     }

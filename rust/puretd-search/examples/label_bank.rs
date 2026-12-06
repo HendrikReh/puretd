@@ -1,8 +1,9 @@
 //! Native 14-core Apple Silicon Rust Expert Iteration (ExIt) Position Miner & Labeler.
 //!
-//! Mines diverse self-play positions (broad checker/cube + hard contact/backgame/borderline-cube
-//! + up to 2 rival top-candidate boards) using a BGNV v2 teacher model, labels them in parallel
+//! Mines diverse self-play positions (broad checker/cube, hard contact/backgame/borderline-cube,
+//! and up to 2 rival top-candidate boards) using a BGNV v2 teacher model, labeling them in parallel
 //! with:
+//!
 //! - Broad positions: 2-ply expectimax `W(s,c,2)` / `V(s,c,2)` (upgraded to `Analysis3PlyCube`
 //!   on borderline cube decisions where `|v_dt - v_nd| < 0.15` or `|v_dt - 1.0| < 0.15`), or
 //!   `value_2ply_prob5` for `prob5` models.
@@ -21,7 +22,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use puretd_nn::{EngineKind, Model, BASE_FEATURES_196};
@@ -641,19 +642,250 @@ struct MinedBank {
     hard: Vec<MinedItem>,
     rivals: Vec<MinedItem>,
     games_played: usize,
+    interrupted: bool,
 }
 
+#[derive(Clone, Copy)]
+struct MineBatchNeed {
+    need_broad_checker: bool,
+    need_broad_cube: bool,
+    need_hard_contact: bool,
+    need_hard_cube: bool,
+    relaxed: bool,
+}
+
+type MinedHardEntry = (DedupKey, MinedItem, Vec<(DedupKey, MinedItem)>);
+
+struct MinedGameResult {
+    broad: Vec<(DedupKey, MinedItem)>,
+    hard: Vec<MinedHardEntry>,
+}
+
+fn mine_single_game(
+    engine_0ply: &Engine,
+    scratch: &mut SearchScratch,
+    mode: BankMode,
+    explore_prob: f64,
+    seed: u64,
+    game_idx: usize,
+    need: MineBatchNeed,
+) -> Result<MinedGameResult, String> {
+    let game_seed = seed
+        ^ 0x4D49_4E45_5F53_4545
+        ^ ((game_idx as u64)
+            .wrapping_add(1)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let mut rng = SplitMix64::new(game_seed);
+
+    let mut board = BoardState::initial();
+    let (mut d1, mut d2) = loop {
+        let (a, b) = rng.roll_dice();
+        if a != b {
+            break (a, b);
+        }
+    };
+    board.turn = if d1 > d2 { WHITE } else { 1 - WHITE };
+    let mut cube = if mode == BankMode::Cubeful {
+        Some(CubeState::centered(true))
+    } else {
+        None
+    };
+
+    let max_broad_per_game = 10usize;
+    let max_hard_per_game = 4usize;
+    let mut broad_this_game = 0usize;
+    let mut hard_this_game = 0usize;
+
+    let mut broad: Vec<(DedupKey, MinedItem)> = Vec::with_capacity(max_broad_per_game);
+    let mut hard: Vec<MinedHardEntry> = Vec::with_capacity(max_hard_per_game);
+    let mut seen_game: Vec<DedupKey> = Vec::with_capacity(max_broad_per_game + max_hard_per_game * 3);
+
+    for ply in 0..MAX_GAME_PLIES {
+        if board.is_game_over() {
+            break;
+        }
+        if ply > 0 {
+            let (a, b) = rng.roll_dice();
+            d1 = a;
+            d2 = b;
+        }
+
+        // Pre-roll cube phase in cubeful mode (never on opening ply 0).
+        if mode == BankMode::Cubeful && ply > 0 {
+            let c = cube.expect("cubeful game has cube");
+            if c.can_offer(board.turn) && c.value < 64 {
+                if let Ok(ev) = engine_0ply.analyze_cube(&board, c, 0, scratch) {
+                    let borderline = (ev.v_double_take - ev.v_no_double).abs()
+                        < BORDERLINE_CUBE_MINE_MARGIN
+                        || (ev.v_double_take - 1.0).abs() < BORDERLINE_CUBE_MINE_MARGIN;
+
+                    if borderline && need.need_hard_cube && hard_this_game < max_hard_per_game {
+                        let key = make_dedup_key(&board, Some(c), true);
+                        if !seen_game.contains(&key) {
+                            seen_game.push(key);
+                            hard.push((
+                                key,
+                                MinedItem {
+                                    board,
+                                    cube: Some(c),
+                                    kind: LabelKind::HardCube,
+                                    is_cube_action: true,
+                                },
+                                Vec::new(),
+                            ));
+                            hard_this_game += 1;
+                        }
+                    } else if need.need_broad_cube
+                        && broad_this_game < max_broad_per_game
+                        && rng.next_f64() < 0.25
+                    {
+                        let key = make_dedup_key(&board, Some(c), true);
+                        if !seen_game.contains(&key) {
+                            seen_game.push(key);
+                            broad.push((
+                                key,
+                                MinedItem {
+                                    board,
+                                    cube: Some(c),
+                                    kind: LabelKind::BroadCube,
+                                    is_cube_action: true,
+                                },
+                            ));
+                            broad_this_game += 1;
+                        }
+                    }
+
+                    if ev.should_double {
+                        if !ev.should_take {
+                            break; // Opponent drops -> game ends.
+                        }
+                        cube = Some(c.after_take(board.turn));
+                    }
+                }
+            }
+        }
+
+        let moves = engine_0ply
+            .analyze_moves(&board, (d1, d2), cube, 0, scratch)
+            .map_err(|e| format!("self-play analyze_moves failed: {e}"))?;
+
+        if moves.is_empty() {
+            board.switch_turn();
+            continue;
+        }
+
+        // Classify difficulty & collect checker-phase positions.
+        let (has_contact, is_backgame, is_hard_board) = classify_board_difficulty(&board);
+        let close_decision =
+            moves.len() >= 2 && (moves[0].score - moves[1].score).abs() < 0.06;
+        let is_hard_contact = has_contact
+            && (is_backgame || (is_hard_board && close_decision) || (need.relaxed && close_decision));
+
+        if ply >= 2
+            && is_hard_contact
+            && need.need_hard_contact
+            && hard_this_game < max_hard_per_game
+        {
+            let key = make_dedup_key(&board, cube, false);
+            if !seen_game.contains(&key) {
+                seen_game.push(key);
+                let mut item_rivals: Vec<(DedupKey, MinedItem)> = Vec::with_capacity(2);
+                for m in moves.iter().skip(1) {
+                    if item_rivals.len() >= 2 {
+                        break;
+                    }
+                    let rstate = m.play.resulting_state;
+                    if rstate.is_game_over() {
+                        continue;
+                    }
+                    let r_is_cube_action = cube.is_some_and(|c| c.can_offer(rstate.turn));
+                    let rkey = make_dedup_key(&rstate, cube, r_is_cube_action);
+                    if !seen_game.contains(&rkey) {
+                        seen_game.push(rkey);
+                        item_rivals.push((
+                            rkey,
+                            MinedItem {
+                                board: rstate,
+                                cube,
+                                kind: LabelKind::RivalCandidate,
+                                is_cube_action: r_is_cube_action,
+                            },
+                        ));
+                    }
+                }
+                hard.push((
+                    key,
+                    MinedItem {
+                        board,
+                        cube,
+                        kind: LabelKind::HardContact,
+                        is_cube_action: false,
+                    },
+                    item_rivals,
+                ));
+                hard_this_game += 1;
+            }
+        } else if ply >= 1
+            && need.need_broad_checker
+            && broad_this_game < max_broad_per_game
+            && rng.next_f64() < 0.25
+        {
+            let key = make_dedup_key(&board, cube, false);
+            if !seen_game.contains(&key) {
+                seen_game.push(key);
+                broad.push((
+                    key,
+                    MinedItem {
+                        board,
+                        cube,
+                        kind: LabelKind::BroadChecker,
+                        is_cube_action: false,
+                    },
+                ));
+                broad_this_game += 1;
+            }
+        }
+
+        // Mild root exploration: with probability `explore_prob`, sample uniformly among
+        // top-3 legal moves within `0.10` equity of best.
+        let chosen_idx =
+            if explore_prob > 0.0 && moves.len() > 1 && rng.next_f64() < explore_prob {
+                let best_score = moves[0].score;
+                let mut elig = 1usize;
+                for m in moves.iter().skip(1).take(2) {
+                    if best_score - m.score <= EXPLORE_EQUITY_WINDOW {
+                        elig += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if elig > 1 {
+                    rng.bounded(elig)
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+
+        board = moves[chosen_idx].play.resulting_state;
+    }
+
+    Ok(MinedGameResult { broad, hard })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn mine_positions(
+    pool: &rayon::ThreadPool,
     engine_0ply: &Engine,
     mode: BankMode,
     broad_target: usize,
     hard_target: usize,
     explore_prob: f64,
     seed: u64,
+    t_run_start: Instant,
+    logger: &MetricsLogger,
 ) -> Result<MinedBank, String> {
-    let mut rng = SplitMix64::new(seed ^ 0x4D49_4E45_5F53_4545);
-    let mut scratch = engine_0ply.new_scratch();
-
     let broad_cube_target = if mode == BankMode::Cubeful {
         (broad_target / 4).min(broad_target)
     } else {
@@ -681,200 +913,224 @@ fn mine_positions(
 
     let max_games = (broad_target + hard_target).max(64) * 50;
     let relax_after_games = (broad_target + hard_target).max(32) * 15;
+    // Fixed batch size independent of thread count so 1-thread and 14-thread runs
+    // merge in identical ascending game_idx order and produce bit-identical banks.
+    let batch_games = ((broad_target + hard_target) / 4).clamp(16, 256);
+    let mine_target = broad_target + hard_target;
+
+    let t_mine = Instant::now();
+    let mut last_metrics_log = Instant::now();
+    let mut last_stderr_log = Instant::now();
     let mut games_played = 0usize;
+    let mut interrupted = stop_requested();
 
-    while (broad.len() < broad_target || hard.len() < hard_target) && games_played < max_games {
-        games_played += 1;
-        let relaxed = games_played > relax_after_games;
-
-        let mut board = BoardState::initial();
-        let (mut d1, mut d2) = loop {
-            let (a, b) = rng.roll_dice();
-            if a != b {
-                break (a, b);
-            }
-        };
-        board.turn = if d1 > d2 { WHITE } else { 1 - WHITE };
-        let mut cube = if mode == BankMode::Cubeful {
-            Some(CubeState::centered(true))
+    let emit_mine_progress = |broad_n: usize,
+                              hard_n: usize,
+                              rivals_n: usize,
+                              games_n: usize,
+                              force: bool,
+                              last_metrics: &mut Instant,
+                              last_stderr: &mut Instant| {
+        let do_metrics = force || last_metrics.elapsed().as_secs_f64() >= 1.5;
+        let do_stderr = force || last_stderr.elapsed().as_secs_f64() >= 5.0;
+        if !do_metrics && !do_stderr {
+            return;
+        }
+        let mine_done = broad_n + hard_n;
+        let mine_s = t_mine.elapsed().as_secs_f64();
+        let elapsed_s = t_run_start.elapsed().as_secs_f64();
+        let rate = if mine_s > 1e-6 && mine_done > 0 {
+            (mine_done as f64) / mine_s
         } else {
-            None
+            0.0
+        };
+        let rem = mine_target.saturating_sub(mine_done) as f64;
+        let eta_s = if rate > 1e-6 { rem / rate } else { 0.0 };
+
+        if do_metrics {
+            *last_metrics = Instant::now();
+            logger.emit(
+                "progress",
+                json!({
+                    "phase": "mine",
+                    "items": mine_done,
+                    "total_items": mine_target,
+                    "items_per_sec": rate,
+                    "elapsed_s": elapsed_s,
+                    "eta_s": eta_s,
+                    "games_played": games_n,
+                    "mined_broad": broad_n,
+                    "mined_hard": hard_n,
+                    "mined_rivals": rivals_n,
+                }),
+            );
+        }
+        if do_stderr && mine_done > 0 && mine_done < mine_target {
+            *last_stderr = Instant::now();
+            eprintln!(
+                "mining: broad={broad_n}/{broad_target} hard={hard_n}/{hard_target} rivals={rivals_n} games={games_n} ({rate:.0} pos/s, eta {eta_s:.1}s)"
+            );
+        }
+    };
+
+    emit_mine_progress(
+        0,
+        0,
+        0,
+        0,
+        true,
+        &mut last_metrics_log,
+        &mut last_stderr_log,
+    );
+
+    // Allocate ONE persistent `SearchScratch` per mining worker across all batches.
+    let n_mine_workers = pool.current_num_threads().max(1);
+    let mut mine_scratches: Vec<SearchScratch> = (0..n_mine_workers)
+        .map(|_| engine_0ply.new_scratch())
+        .collect();
+
+    while !interrupted
+        && (broad.len() < broad_target || hard.len() < hard_target)
+        && games_played < max_games
+    {
+        let batch_start = games_played;
+        let batch_end = (batch_start + batch_games).min(max_games);
+        let batch_len = batch_end - batch_start;
+        let relaxed_batch = batch_start >= relax_after_games;
+        let need = MineBatchNeed {
+            need_broad_checker: broad.len() < broad_target
+                && (broad_checker_count < broad_checker_target || relaxed_batch),
+            need_broad_cube: mode == BankMode::Cubeful
+                && broad.len() < broad_target
+                && (broad_cube_count < broad_cube_target || relaxed_batch),
+            need_hard_contact: hard.len() < hard_target
+                && (hard_contact_count < hard_contact_target || relaxed_batch),
+            need_hard_cube: mode == BankMode::Cubeful
+                && hard.len() < hard_target
+                && (hard_cube_count < hard_cube_target || relaxed_batch),
+            relaxed: relaxed_batch,
         };
 
-        let mut broad_this_game = 0usize;
-        let mut hard_this_game = 0usize;
-        let max_broad_per_game = 10usize;
-        let max_hard_per_game = 4usize;
+        let next_off = AtomicUsize::new(0);
+        let worker_batches: Result<Vec<Vec<(usize, MinedGameResult)>>, String> = pool.install(|| {
+            mine_scratches
+                .par_iter_mut()
+                .map(|scratch| {
+                    let mut local = Vec::with_capacity((batch_len / n_mine_workers) + 4);
+                    loop {
+                        let off = next_off.fetch_add(1, Ordering::Relaxed);
+                        if off >= batch_len {
+                            break;
+                        }
+                        let game_idx = batch_start + off;
+                        let res = mine_single_game(
+                            engine_0ply,
+                            scratch,
+                            mode,
+                            explore_prob,
+                            seed,
+                            game_idx,
+                            need,
+                        )?;
+                        local.push((off, res));
+                    }
+                    Ok(local)
+                })
+                .collect()
+        });
+        let mut ordered: Vec<Option<MinedGameResult>> = (0..batch_len).map(|_| None).collect();
+        for local in worker_batches? {
+            for (off, res) in local {
+                ordered[off] = Some(res);
+            }
+        }
+        let batch_results: Vec<MinedGameResult> =
+            ordered.into_iter().map(|o| o.expect("mined game slot")).collect();
 
-        for ply in 0..MAX_GAME_PLIES {
-            if board.is_game_over() {
+        for game_res in batch_results {
+            games_played += 1;
+            let relaxed = games_played > relax_after_games;
+
+            for (key, item) in game_res.broad {
+                if broad.len() >= broad_target {
+                    break;
+                }
+                let ok_quota = match item.kind {
+                    LabelKind::BroadChecker => broad_checker_count < broad_checker_target || relaxed,
+                    LabelKind::BroadCube => broad_cube_count < broad_cube_target || relaxed,
+                    _ => false,
+                };
+                if ok_quota && seen.insert(key) {
+                    match item.kind {
+                        LabelKind::BroadChecker => broad_checker_count += 1,
+                        LabelKind::BroadCube => broad_cube_count += 1,
+                        _ => {}
+                    }
+                    broad.push(item);
+                }
+            }
+
+            for (key, item, item_rivals) in game_res.hard {
+                if hard.len() >= hard_target {
+                    break;
+                }
+                let ok_quota = match item.kind {
+                    LabelKind::HardContact => hard_contact_count < hard_contact_target || relaxed,
+                    LabelKind::HardCube => hard_cube_count < hard_cube_target || relaxed,
+                    _ => false,
+                };
+                if ok_quota && seen.insert(key) {
+                    match item.kind {
+                        LabelKind::HardContact => hard_contact_count += 1,
+                        LabelKind::HardCube => hard_cube_count += 1,
+                        _ => {}
+                    }
+                    hard.push(item);
+                    for (rkey, ritem) in item_rivals {
+                        if seen.insert(rkey) {
+                            rivals.push(ritem);
+                        }
+                    }
+                }
+            }
+
+            if broad.len() >= broad_target && hard.len() >= hard_target {
                 break;
             }
-            if ply > 0 {
-                let (a, b) = rng.roll_dice();
-                d1 = a;
-                d2 = b;
-            }
+        }
 
-            // Pre-roll cube phase in cubeful mode (never on opening ply 0).
-            if mode == BankMode::Cubeful && ply > 0 {
-                let c = cube.expect("cubeful game has cube");
-                if c.can_offer(board.turn) && c.value < 64 {
-                    if let Ok(ev) = engine_0ply.analyze_cube(&board, c, 0, &mut scratch) {
-                        let borderline = (ev.v_double_take - ev.v_no_double).abs()
-                            < BORDERLINE_CUBE_MINE_MARGIN
-                            || (ev.v_double_take - 1.0).abs() < BORDERLINE_CUBE_MINE_MARGIN;
+        emit_mine_progress(
+            broad.len(),
+            hard.len(),
+            rivals.len(),
+            games_played,
+            false,
+            &mut last_metrics_log,
+            &mut last_stderr_log,
+        );
 
-                        let need_hard_cube = hard.len() < hard_target
-                            && (hard_cube_count < hard_cube_target || relaxed);
-                        let need_broad_cube = broad.len() < broad_target
-                            && (broad_cube_count < broad_cube_target || relaxed);
-
-                        if borderline && need_hard_cube && hard_this_game < max_hard_per_game {
-                            let key = make_dedup_key(&board, Some(c), true);
-                            if seen.insert(key) {
-                                hard.push(MinedItem {
-                                    board,
-                                    cube: Some(c),
-                                    kind: LabelKind::HardCube,
-                                    is_cube_action: true,
-                                });
-                                hard_cube_count += 1;
-                                hard_this_game += 1;
-                            }
-                        } else if need_broad_cube
-                            && broad_this_game < max_broad_per_game
-                            && rng.next_f64() < 0.25
-                        {
-                            let key = make_dedup_key(&board, Some(c), true);
-                            if seen.insert(key) {
-                                broad.push(MinedItem {
-                                    board,
-                                    cube: Some(c),
-                                    kind: LabelKind::BroadCube,
-                                    is_cube_action: true,
-                                });
-                                broad_cube_count += 1;
-                                broad_this_game += 1;
-                            }
-                        }
-
-                        if ev.should_double {
-                            if !ev.should_take {
-                                break; // Opponent drops -> game ends.
-                            }
-                            cube = Some(c.after_take(board.turn));
-                        }
-                    }
-                }
-            }
-
-            let moves = engine_0ply
-                .analyze_moves(&board, (d1, d2), cube, 0, &mut scratch)
-                .map_err(|e| format!("self-play analyze_moves failed: {e}"))?;
-
-            if moves.is_empty() {
-                board.switch_turn();
-                continue;
-            }
-
-            // Classify difficulty & collect checker-phase positions.
-            let (has_contact, is_backgame, is_hard_board) = classify_board_difficulty(&board);
-            let close_decision =
-                moves.len() >= 2 && (moves[0].score - moves[1].score).abs() < 0.06;
-            let is_hard_contact = has_contact
-                && (is_backgame || (is_hard_board && close_decision) || (relaxed && close_decision));
-
-            let need_hard_contact = hard.len() < hard_target
-                && (hard_contact_count < hard_contact_target || relaxed);
-            let need_broad_checker = broad.len() < broad_target
-                && (broad_checker_count < broad_checker_target || relaxed);
-
-            if ply >= 2 && is_hard_contact && need_hard_contact && hard_this_game < max_hard_per_game
-            {
-                let key = make_dedup_key(&board, cube, false);
-                if seen.insert(key) {
-                    hard.push(MinedItem {
-                        board,
-                        cube,
-                        kind: LabelKind::HardContact,
-                        is_cube_action: false,
-                    });
-                    hard_contact_count += 1;
-                    hard_this_game += 1;
-
-                    // Attach up to 2 rival top-candidate resulting boards.
-                    let mut added_rivals = 0usize;
-                    for m in moves.iter().skip(1) {
-                        if added_rivals >= 2 {
-                            break;
-                        }
-                        let rstate = m.play.resulting_state;
-                        if rstate.is_game_over() {
-                            continue;
-                        }
-                        let r_is_cube_action = cube.is_some_and(|c| c.can_offer(rstate.turn));
-                        let rkey = make_dedup_key(&rstate, cube, r_is_cube_action);
-                        if seen.insert(rkey) {
-                            rivals.push(MinedItem {
-                                board: rstate,
-                                cube,
-                                kind: LabelKind::RivalCandidate,
-                                is_cube_action: r_is_cube_action,
-                            });
-                            added_rivals += 1;
-                        }
-                    }
-                }
-            } else if ply >= 1
-                && need_broad_checker
-                && broad_this_game < max_broad_per_game
-                && rng.next_f64() < 0.25
-            {
-                let key = make_dedup_key(&board, cube, false);
-                if seen.insert(key) {
-                    broad.push(MinedItem {
-                        board,
-                        cube,
-                        kind: LabelKind::BroadChecker,
-                        is_cube_action: false,
-                    });
-                    broad_checker_count += 1;
-                    broad_this_game += 1;
-                }
-            }
-
-            // Mild root exploration: with probability `explore_prob`, sample uniformly among
-            // top-3 legal moves within `0.10` equity of best.
-            let chosen_idx =
-                if explore_prob > 0.0 && moves.len() > 1 && rng.next_f64() < explore_prob {
-                    let best_score = moves[0].score;
-                    let mut elig = 1usize;
-                    for m in moves.iter().skip(1).take(2) {
-                        if best_score - m.score <= EXPLORE_EQUITY_WINDOW {
-                            elig += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    if elig > 1 {
-                        rng.bounded(elig)
-                    } else {
-                        0
-                    }
-                } else {
-                    0
-                };
-
-            board = moves[chosen_idx].play.resulting_state;
+        if stop_requested() {
+            interrupted = true;
+            break;
         }
     }
+
+    emit_mine_progress(
+        broad.len(),
+        hard.len(),
+        rivals.len(),
+        games_played,
+        true,
+        &mut last_metrics_log,
+        &mut last_stderr_log,
+    );
 
     Ok(MinedBank {
         broad,
         hard,
         rivals,
         games_played,
+        interrupted,
     })
 }
 
@@ -1042,8 +1298,8 @@ fn label_rollout_item(
 // Pure-Rust Uncompressed .npz Writer & Reader (ZIP STORE + NumPy NPY v1.0)
 // ============================================================================
 
-const CRC32_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
+const CRC32_TABLES: [[u32; 256]; 8] = {
+    let mut tables = [[0u32; 256]; 8];
     let mut i = 0usize;
     while i < 256 {
         let mut c = i as u32;
@@ -1056,19 +1312,87 @@ const CRC32_TABLE: [u32; 256] = {
             }
             j += 1;
         }
-        table[i] = c;
+        tables[0][i] = c;
         i += 1;
     }
-    table
+    let mut t = 1usize;
+    while t < 8 {
+        let mut k = 0usize;
+        while k < 256 {
+            let prev = tables[t - 1][k];
+            tables[t][k] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            k += 1;
+        }
+        t += 1;
+    }
+    tables
 };
 
-fn crc32(data: &[u8]) -> u32 {
+#[inline]
+fn crc32_slice_by_8(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
+    let (chunks, remainder) = data.as_chunks::<8>();
+    for chunk in chunks {
+        let lo = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ crc;
+        let hi = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        crc = CRC32_TABLES[7][(lo & 0xFF) as usize]
+            ^ CRC32_TABLES[6][((lo >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLES[5][((lo >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLES[4][(lo >> 24) as usize]
+            ^ CRC32_TABLES[3][(hi & 0xFF) as usize]
+            ^ CRC32_TABLES[2][((hi >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLES[1][((hi >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLES[0][(hi >> 24) as usize];
+    }
+    for &b in remainder {
         let idx = ((crc ^ (b as u32)) & 0xFF) as usize;
-        crc = CRC32_TABLE[idx] ^ (crc >> 8);
+        crc = CRC32_TABLES[0][idx] ^ (crc >> 8);
     }
     !crc
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "crc")]
+unsafe fn crc32_aarch64_hw(data: &[u8]) -> u32 {
+    use std::arch::aarch64::{__crc32b, __crc32d, __crc32h, __crc32w};
+
+    let mut crc = 0xFFFF_FFFFu32;
+    let mut ptr = data.as_ptr();
+    let mut rem = data.len();
+
+    while rem >= 8 {
+        let v = std::ptr::read_unaligned(ptr as *const u64).to_le();
+        crc = __crc32d(crc, v);
+        ptr = ptr.add(8);
+        rem -= 8;
+    }
+    if rem >= 4 {
+        let v = std::ptr::read_unaligned(ptr as *const u32).to_le();
+        crc = __crc32w(crc, v);
+        ptr = ptr.add(4);
+        rem -= 4;
+    }
+    if rem >= 2 {
+        let v = std::ptr::read_unaligned(ptr as *const u16).to_le();
+        crc = __crc32h(crc, v);
+        ptr = ptr.add(2);
+        rem -= 2;
+    }
+    if rem == 1 {
+        crc = __crc32b(crc, *ptr);
+    }
+    !crc
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("crc") {
+            // SAFETY: Runtime feature check confirmed ARMv8 CRC32 support.
+            return unsafe { crc32_aarch64_hw(data) };
+        }
+    }
+    crc32_slice_by_8(data)
 }
 
 fn build_npy_header(descr: &str, shape: &[usize]) -> Vec<u8> {
@@ -1107,9 +1431,20 @@ fn make_npy_f32(shape: &[usize], data: &[f32]) -> Vec<u8> {
     let expected: usize = shape.iter().product();
     assert_eq!(data.len(), expected);
     let mut buf = build_npy_header("<f4", shape);
-    buf.reserve(data.len() * 4);
-    for &v in data {
-        buf.extend_from_slice(&v.to_le_bytes());
+    let byte_len = std::mem::size_of_val(data);
+    buf.reserve(byte_len);
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `f32` bytes are always initialized and valid `u8` values, and
+        // little-endian `f32` matches NumPy `<f4` wire format bit-for-bit.
+        let raw = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, byte_len) };
+        buf.extend_from_slice(raw);
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for &v in data {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
     }
     buf
 }
@@ -1419,10 +1754,30 @@ fn decode_npy_f32(raw: &[u8]) -> Result<(Vec<usize>, Vec<f32>), String> {
             payload.len()
         ));
     }
-    let mut vals = Vec::with_capacity(count);
-    for chunk in payload.chunks_exact(4) {
-        vals.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-    }
+    #[cfg(target_endian = "little")]
+    let vals = {
+        let mut v = vec![0.0f32; count];
+        if !payload.is_empty() {
+            // SAFETY: `payload.len() == count * 4`, non-overlapping with `v`, and on
+            // little-endian platforms `<f4` bytes copy directly into `[f32]`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    payload.as_ptr(),
+                    v.as_mut_ptr() as *mut u8,
+                    payload.len(),
+                );
+            }
+        }
+        v
+    };
+    #[cfg(not(target_endian = "little"))]
+    let vals = {
+        let mut v = Vec::with_capacity(count);
+        for chunk in payload.chunks_exact(4) {
+            v.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        v
+    };
     Ok((shape, vals))
 }
 
@@ -1456,10 +1811,46 @@ fn decode_npy_meta_json(raw: &[u8]) -> Result<Value, String> {
 }
 
 struct PartialResumeState {
-    broad_rows: Vec<LabeledRow>,
-    rollout_rows: Vec<LabeledRow>,
+    broad_slots: Vec<Option<Arc<LabeledRow>>>,
+    rollout_slots: Vec<Option<Arc<LabeledRow>>>,
+    completed_broad: usize,
+    completed_hard: usize,
     prior_elapsed_s: f64,
     prior_upgraded_3ply_cubes: usize,
+}
+
+fn parse_optional_index_list(
+    meta: &Value,
+    field: &str,
+    expected_len: usize,
+    max_len: usize,
+) -> Result<Option<Vec<usize>>, String> {
+    let Some(arr_val) = meta.get(field) else {
+        return Ok(None);
+    };
+    let arr = arr_val
+        .as_array()
+        .ok_or_else(|| format!("partial meta '{field}' is not an array"))?;
+    if arr.len() != expected_len {
+        return Err(format!(
+            "partial meta '{field}' length {} != expected {expected_len}",
+            arr.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(expected_len);
+    for v in arr {
+        let idx = v
+            .as_u64()
+            .ok_or_else(|| format!("non-integer index in partial meta '{field}'"))?
+            as usize;
+        if idx >= max_len {
+            return Err(format!(
+                "partial meta '{field}' index {idx} out of bounds (max {max_len})"
+            ));
+        }
+        out.push(idx);
+    }
+    Ok(Some(out))
 }
 
 fn load_partial_resume(
@@ -1521,6 +1912,19 @@ fn load_partial_resume(
         ));
     }
 
+    let broad_indices = parse_optional_index_list(
+        &meta,
+        "completed_broad_indices",
+        completed_broad,
+        max_broad,
+    )?;
+    let hard_indices = parse_optional_index_list(
+        &meta,
+        "completed_hard_indices",
+        completed_hard,
+        max_rollout,
+    )?;
+
     let (x_shape, x_vals) = decode_npy_f32(
         entries
             .get("x.npy")
@@ -1564,7 +1968,7 @@ fn load_partial_resume(
         ));
     }
 
-    let mut all_rows = Vec::with_capacity(n_rows);
+    let mut all_rows: Vec<Arc<LabeledRow>> = Vec::with_capacity(n_rows);
     for i in 0..n_rows {
         let x = x_vals[i * feat_dim..(i + 1) * feat_dim].to_vec();
         let (tgt_scalar, tgt_prob5) = match mode {
@@ -1583,25 +1987,70 @@ fn load_partial_resume(
                 )
             }
         };
-        all_rows.push(LabeledRow {
+        all_rows.push(Arc::new(LabeledRow {
             x,
             tgt_scalar,
             tgt_prob5,
             w: w_vals[i],
             tag: tag_vals[i],
             upgraded_3ply_cube: false,
-        });
+        }));
     }
 
     let rollout_rows = all_rows.split_off(completed_broad);
     let broad_rows = all_rows;
 
+    let mut broad_slots: Vec<Option<Arc<LabeledRow>>> = vec![None; max_broad];
+    for (row_i, row) in broad_rows.into_iter().enumerate() {
+        let slot_idx = broad_indices.as_ref().map_or(row_i, |idxs| idxs[row_i]);
+        if broad_slots[slot_idx].is_some() {
+            return Err(format!("duplicate broad resume index {slot_idx}"));
+        }
+        broad_slots[slot_idx] = Some(row);
+    }
+
+    let mut rollout_slots: Vec<Option<Arc<LabeledRow>>> = vec![None; max_rollout];
+    for (row_i, row) in rollout_rows.into_iter().enumerate() {
+        let slot_idx = hard_indices.as_ref().map_or(row_i, |idxs| idxs[row_i]);
+        if rollout_slots[slot_idx].is_some() {
+            return Err(format!("duplicate hard resume index {slot_idx}"));
+        }
+        rollout_slots[slot_idx] = Some(row);
+    }
+
     Ok(PartialResumeState {
-        broad_rows,
-        rollout_rows,
+        broad_slots,
+        rollout_slots,
+        completed_broad,
+        completed_hard,
         prior_elapsed_s,
         prior_upgraded_3ply_cubes,
     })
+}
+
+/// Collect completed rows in deterministic ascending `abs_idx` order.
+/// Returns `(rows, sparse_indices)` where `sparse_indices` is `None` when the
+/// completed rows form a contiguous prefix `0..rows.len()`.
+fn collect_completed_slots(
+    slots: &[Option<Arc<LabeledRow>>],
+) -> (Vec<Arc<LabeledRow>>, Option<Vec<usize>>) {
+    let mut rows = Vec::new();
+    let mut indices = Vec::new();
+    let mut is_contiguous_prefix = true;
+    for (abs_idx, slot) in slots.iter().enumerate() {
+        if let Some(row) = slot {
+            if abs_idx != rows.len() {
+                is_contiguous_prefix = false;
+            }
+            rows.push(Arc::clone(row));
+            indices.push(abs_idx);
+        }
+    }
+    if is_contiguous_prefix {
+        (rows, None)
+    } else {
+        (rows, Some(indices))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1609,8 +2058,10 @@ fn save_bank_npz(
     path: &Path,
     args: &CliArgs,
     model: &Model,
-    broad_rows: &[LabeledRow],
-    rollout_rows: &[LabeledRow],
+    broad_rows: &[Arc<LabeledRow>],
+    broad_indices: Option<&[usize]>,
+    rollout_rows: &[Arc<LabeledRow>],
+    rollout_indices: Option<&[usize]>,
     total_broad_planned: usize,
     total_hard_planned: usize,
     total_rivals_planned: usize,
@@ -1650,10 +2101,11 @@ fn save_bank_npz(
     let hidden_sizes: Vec<usize> = model.hidden_sizes().to_vec();
     let completed_broad = broad_rows.len();
     let completed_hard = rollout_rows.len();
-    let hard_rows_written = tag_counts[TAG_HARD_CONTACT as usize] + tag_counts[TAG_HARD_CUBE as usize];
+    let hard_rows_written =
+        tag_counts[TAG_HARD_CONTACT as usize] + tag_counts[TAG_HARD_CUBE as usize];
     let rival_rows_written = tag_counts[TAG_RIVAL_CANDIDATE as usize];
 
-    let meta_json = json!({
+    let mut meta_val = json!({
         "teacher": args.model.display().to_string(),
         "mode": args.mode.as_str(),
         "game_mode": args.mode.game_mode_str(),
@@ -1695,8 +2147,18 @@ fn save_bank_npz(
         "broad_s": broad_s,
         "hard_s": hard_s,
         "elapsed_s": elapsed_s,
-    })
-    .to_string();
+    });
+    if is_partial {
+        if let Some(obj) = meta_val.as_object_mut() {
+            if let Some(idxs) = broad_indices {
+                obj.insert("completed_broad_indices".to_string(), json!(idxs));
+            }
+            if let Some(idxs) = rollout_indices {
+                obj.insert("completed_hard_indices".to_string(), json!(idxs));
+            }
+        }
+    }
+    let meta_json = meta_val.to_string();
 
     let x_npy = make_npy_f32(&[total_rows, feat_dim], &x_flat);
     let tgt_npy = match args.mode {
@@ -1722,14 +2184,200 @@ fn save_bank_npz(
 }
 
 // ============================================================================
+// Non-Blocking Background Async Checkpointer (Zero Compute-Thread I/O Stalls)
+// ============================================================================
+
+struct CheckpointJob {
+    path: PathBuf,
+    args: Arc<CliArgs>,
+    model: Arc<Model>,
+    broad_rows: Arc<Vec<Arc<LabeledRow>>>,
+    broad_indices: Option<Vec<usize>>,
+    rollout_rows: Vec<Arc<LabeledRow>>,
+    rollout_indices: Option<Vec<usize>>,
+    total_broad_planned: usize,
+    total_hard_planned: usize,
+    total_rivals_planned: usize,
+    total_rollout_planned: usize,
+    total_items: usize,
+    upgraded_3ply_cubes: usize,
+    games_played: usize,
+    mine_s: f64,
+    broad_s: f64,
+    hard_s: f64,
+    elapsed_s: f64,
+    phase: &'static str,
+    logger: Arc<MetricsLogger>,
+}
+
+struct CheckpointerState {
+    pending: Option<CheckpointJob>,
+    in_flight: bool,
+    shutdown: bool,
+    last_error: Option<String>,
+}
+
+struct AsyncCheckpointer {
+    shared: Arc<(Mutex<CheckpointerState>, Condvar)>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl AsyncCheckpointer {
+    fn spawn() -> Result<Self, String> {
+        let shared = Arc::new((
+            Mutex::new(CheckpointerState {
+                pending: None,
+                in_flight: false,
+                shutdown: false,
+                last_error: None,
+            }),
+            Condvar::new(),
+        ));
+        let worker_shared = Arc::clone(&shared);
+        let handle = std::thread::Builder::new()
+            .name("label-bank-ckpt".to_string())
+            .spawn(move || {
+                let (mtx, cvar) = &*worker_shared;
+                loop {
+                    let job = {
+                        let mut st = mtx.lock().unwrap();
+                        while st.pending.is_none() && !st.shutdown {
+                            st = cvar.wait(st).unwrap();
+                        }
+                        if let Some(j) = st.pending.take() {
+                            st.in_flight = true;
+                            j
+                        } else {
+                            break;
+                        }
+                    };
+
+                    let res = save_bank_npz(
+                        &job.path,
+                        &job.args,
+                        &job.model,
+                        &job.broad_rows,
+                        job.broad_indices.as_deref(),
+                        &job.rollout_rows,
+                        job.rollout_indices.as_deref(),
+                        job.total_broad_planned,
+                        job.total_hard_planned,
+                        job.total_rivals_planned,
+                        job.upgraded_3ply_cubes,
+                        job.games_played,
+                        job.mine_s,
+                        job.broad_s,
+                        job.hard_s,
+                        job.elapsed_s,
+                        true,
+                    );
+
+                    match res {
+                        Ok(_) => {
+                            let done_broad = job.broad_rows.len();
+                            let done_hard = job.rollout_rows.len();
+                            job.logger.emit(
+                                "checkpoint",
+                                json!({
+                                    "kind": "partial",
+                                    "phase": job.phase,
+                                    "path": job.path.display().to_string(),
+                                    "resume_state_path": job.path.display().to_string(),
+                                    "completed_broad": done_broad,
+                                    "completed_hard": done_hard,
+                                    "items": done_broad + done_hard,
+                                    "total_items": job.total_items,
+                                    "elapsed_s": job.elapsed_s,
+                                }),
+                            );
+                            eprintln!(
+                                "checkpoint saved: {} (broad={done_broad}/{}, hard+rival={done_hard}/{})",
+                                job.path.display(),
+                                job.total_broad_planned,
+                                job.total_rollout_planned,
+                            );
+                        }
+                        Err(e) => {
+                            let mut st = mtx.lock().unwrap();
+                            if st.last_error.is_none() {
+                                st.last_error = Some(e);
+                            }
+                        }
+                    }
+
+                    let mut st = mtx.lock().unwrap();
+                    st.in_flight = false;
+                    cvar.notify_all();
+                }
+            })
+            .map_err(|e| format!("spawn async checkpointer thread: {e}"))?;
+        Ok(Self {
+            shared,
+            handle: Some(handle),
+        })
+    }
+
+    /// Enqueue a checkpoint snapshot without blocking compute threads (coalesces if a prior
+    /// unstarted snapshot is still queued).
+    fn submit(&self, job: CheckpointJob) {
+        let (mtx, cvar) = &*self.shared;
+        let mut st = mtx.lock().unwrap();
+        st.pending = Some(job);
+        cvar.notify_one();
+    }
+
+    /// Wait for any in-flight or queued checkpoint write to complete.
+    fn flush(&self) -> Result<(), String> {
+        let (mtx, cvar) = &*self.shared;
+        let mut st = mtx.lock().unwrap();
+        while st.pending.is_some() || st.in_flight {
+            st = cvar.wait(st).unwrap();
+        }
+        if let Some(err) = st.last_error.take() {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Drain all queued writes and join the background I/O thread cleanly.
+    fn finish(mut self) -> Result<(), String> {
+        let res = self.flush();
+        {
+            let (mtx, cvar) = &*self.shared;
+            let mut st = mtx.lock().unwrap();
+            st.shutdown = true;
+            cvar.notify_all();
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        res
+    }
+}
+
+impl Drop for AsyncCheckpointer {
+    fn drop(&mut self) {
+        if let Some(h) = self.handle.take() {
+            {
+                let (mtx, cvar) = &*self.shared;
+                let mut st = mtx.lock().unwrap();
+                st.shutdown = true;
+                cvar.notify_all();
+            }
+            let _ = h.join();
+        }
+    }
+}
+
+// ============================================================================
 // Main Orchestrator
 // ============================================================================
 
 fn run() -> Result<(), String> {
     install_signal_handlers();
-    let args = parse_args()?;
+    let args = Arc::new(parse_args()?);
     let t_start = Instant::now();
-    let logger = MetricsLogger::new(args.metrics_log.as_deref())?;
+    let logger = Arc::new(MetricsLogger::new(args.metrics_log.as_deref())?);
     let partial_path = partial_npz_path(&args.out);
 
     // 1. Load teacher model & validate compatibility with --mode.
@@ -1784,10 +2432,8 @@ fn run() -> Result<(), String> {
     cfg.threads = 1;
     cfg.cache_mb = 32;
 
-    let mut engine = Engine::from_model(Arc::clone(&model), engine_mode)
-        .map_err(|e| format!("build engine: {e}"))?
-        .with_config(cfg)
-        .map_err(|e| format!("configure engine: {e}"))?;
+    let mut engine = Engine::from_model_with_config(Arc::clone(&model), engine_mode, cfg)
+        .map_err(|e| format!("build engine: {e}"))?;
     if let Some(ref bo) = bearoff {
         engine = engine.with_bearoff(Arc::clone(bo));
     }
@@ -1840,17 +2486,47 @@ fn run() -> Result<(), String> {
         args.resume,
     );
 
-    // 4. Mine positions via deterministic self-play.
+    // 4. Build all-core rayon pool upfront (shared across parallel mining & labeling).
+    let pool = build_all_core_pool(args.threads)
+        .map_err(|e| format!("build thread pool ({} threads): {e}", args.threads))?;
+
+    // 5. Mine positions via deterministic parallel self-play (14-core on M4 Pro).
     let t_mine = Instant::now();
     let mined = mine_positions(
+        &pool,
         &engine,
         args.mode,
         args.broad_positions,
         args.hard_positions,
         args.explore_prob,
         args.seed,
+        t_start,
+        &logger,
     )?;
     let mine_s = t_mine.elapsed().as_secs_f64();
+
+    if mined.interrupted {
+        let elapsed = t_start.elapsed().as_secs_f64();
+        logger.emit(
+            "run_end",
+            json!({
+                "status": "interrupted",
+                "phase": "mine",
+                "elapsed_s": elapsed,
+                "items": 0,
+                "total_items": est_total_items,
+                "mined_broad": mined.broad.len(),
+                "mined_hard": mined.hard.len(),
+                "games_played": mined.games_played,
+                "save_path": args.out.display().to_string(),
+            }),
+        );
+        eprintln!(
+            "interrupted cleanly during mining after {} games ({mine_s:.2}s)",
+            mined.games_played
+        );
+        return Ok(());
+    }
 
     let n_broad = mined.broad.len();
     let n_hard = mined.hard.len();
@@ -1869,9 +2545,11 @@ fn run() -> Result<(), String> {
         mined.games_played
     );
 
-    // 5. Optional resume from <out>.partial.npz.
-    let mut broad_rows: Vec<LabeledRow> = Vec::with_capacity(n_broad);
-    let mut rollout_rows: Vec<LabeledRow> = Vec::with_capacity(n_rollout);
+    // 6. Optional resume from <out>.partial.npz.
+    let mut broad_slots: Vec<Option<Arc<LabeledRow>>> = vec![None; n_broad];
+    let mut rollout_slots: Vec<Option<Arc<LabeledRow>>> = vec![None; n_rollout];
+    let mut broad_completed = 0usize;
+    let mut rollout_completed = 0usize;
     let mut prior_elapsed_s = 0.0f64;
     let mut upgraded_3ply_cubes = 0usize;
 
@@ -1879,15 +2557,15 @@ fn run() -> Result<(), String> {
         if partial_path.exists() {
             let state =
                 load_partial_resume(&partial_path, args.mode, args.seed, n_broad, n_rollout)?;
-            broad_rows = state.broad_rows;
-            rollout_rows = state.rollout_rows;
+            broad_slots = state.broad_slots;
+            rollout_slots = state.rollout_slots;
+            broad_completed = state.completed_broad;
+            rollout_completed = state.completed_hard;
             prior_elapsed_s = state.prior_elapsed_s;
             upgraded_3ply_cubes = state.prior_upgraded_3ply_cubes;
             eprintln!(
-                "resumed from {}: broad={}/{n_broad}, hard+rival={}/{n_rollout} (prior_elapsed={prior_elapsed_s:.2}s)",
+                "resumed from {}: broad={broad_completed}/{n_broad}, hard+rival={rollout_completed}/{n_rollout} (prior_elapsed={prior_elapsed_s:.2}s)",
                 partial_path.display(),
-                broad_rows.len(),
-                rollout_rows.len(),
             );
         } else {
             eprintln!(
@@ -1897,7 +2575,7 @@ fn run() -> Result<(), String> {
         }
     }
 
-    let resumed_initial = broad_rows.len() + rollout_rows.len();
+    let resumed_initial = broad_completed + rollout_completed;
     let done_counter = AtomicUsize::new(resumed_initial);
     let last_log = Mutex::new(Instant::now());
     let emit_progress = |phase: &str, force: bool| {
@@ -1941,112 +2619,134 @@ fn run() -> Result<(), String> {
         }
     };
 
-    emit_progress("mine", true);
+    emit_progress(if broad_completed < n_broad { "broad" } else { "hard" }, true);
 
-    // 6. Build all-core rayon pool for outer parallel labeling.
-    let pool = build_all_core_pool(args.threads)
-        .map_err(|e| format!("build thread pool ({} threads): {e}", args.threads))?;
-
-    // 7. Label broad positions in interruptible sub-chunks (2-ply / 3-ply-cube on borderline).
-    let t_broad = Instant::now();
-    let mut last_ckpt_broad = broad_rows.len();
-    let broad_subchunk = (args.threads * 2).max(1);
+    let checkpointer = AsyncCheckpointer::spawn()?;
     let mut interrupted = stop_requested();
 
-    while !interrupted && broad_rows.len() < n_broad {
-        let start = broad_rows.len();
-        let step_cap = if args.checkpoint_every_broad > 0 {
-            let until_ckpt = args
-                .checkpoint_every_broad
-                .saturating_sub(start - last_ckpt_broad)
-                .max(1);
-            broad_subchunk.min(until_ckpt)
-        } else {
-            broad_subchunk
-        };
-        let end = (start + step_cap).min(n_broad);
-        let slice = &mined.broad[start..end];
+    // 7. Label broad positions continuously with LPT scheduling (`BroadCube` first),
+    //    persistent per-worker `SearchScratch`, dynamic work-stealing, and async checkpoints.
+    let t_broad = Instant::now();
+    if !interrupted && broad_completed < n_broad {
+        let mut broad_schedule: Vec<usize> = (0..n_broad)
+            .filter(|&i| broad_slots[i].is_none())
+            .collect();
+        // LPT order: BroadCube (2-ply + potential 3-ply upgrade) before BroadChecker;
+        // stable sort preserves ascending `abs_idx` within each priority tier.
+        broad_schedule.sort_by_key(|&abs_idx| match mined.broad[abs_idx].kind {
+            LabelKind::BroadCube => 0u8,
+            _ => 1u8,
+        });
 
-        let batch: Vec<LabeledRow> = pool.install(|| {
-            slice
-                .par_iter()
-                .map_init(
-                    || engine.new_scratch(),
-                    |scratch, item| {
-                        let res = label_broad_item(&engine, args.mode, item, scratch);
+        struct BroadState {
+            slots: Vec<Option<Arc<LabeledRow>>>,
+            completed: usize,
+            upgraded_3ply_cubes: usize,
+            last_ckpt: usize,
+        }
+
+        let (initial_rollout_rows, initial_rollout_indices) =
+            collect_completed_slots(&rollout_slots);
+        let broad_state = Mutex::new(BroadState {
+            slots: broad_slots,
+            completed: broad_completed,
+            upgraded_3ply_cubes,
+            last_ckpt: broad_completed,
+        });
+
+        let n_broad_workers = args.threads.min(broad_schedule.len()).max(1);
+        let mut worker_scratches: Vec<SearchScratch> = (0..n_broad_workers)
+            .map(|_| engine.new_scratch())
+            .collect();
+        let next_sched = AtomicUsize::new(0);
+        let broad_res: Result<(), String> = pool.install(|| {
+            worker_scratches
+                .par_iter_mut()
+                .try_for_each(|scratch| -> Result<(), String> {
+                    loop {
+                        if stop_requested() {
+                            break;
+                        }
+                        let s_idx = next_sched.fetch_add(1, Ordering::Relaxed);
+                        if s_idx >= broad_schedule.len() {
+                            break;
+                        }
+                        let abs_idx = broad_schedule[s_idx];
+                        let row = label_broad_item(&engine, args.mode, &mined.broad[abs_idx], scratch)?;
+                        let upgraded = row.upgraded_3ply_cube;
+                        let row_arc = Arc::new(row);
+
+                        let ckpt_job = {
+                            let mut st = broad_state.lock().unwrap();
+                            st.slots[abs_idx] = Some(row_arc);
+                            st.completed += 1;
+                            if upgraded {
+                                st.upgraded_3ply_cubes += 1;
+                            }
+                            if args.checkpoint_every_broad > 0
+                                && st.completed - st.last_ckpt >= args.checkpoint_every_broad
+                                && (st.completed < n_broad || n_rollout > 0)
+                                && !stop_requested()
+                            {
+                                st.last_ckpt = st.completed;
+                                let (b_rows, b_idxs) = collect_completed_slots(&st.slots);
+                                let elapsed_now =
+                                    prior_elapsed_s + t_start.elapsed().as_secs_f64();
+                                Some(CheckpointJob {
+                                    path: partial_path.clone(),
+                                    args: Arc::clone(&args),
+                                    model: Arc::clone(&model),
+                                    broad_rows: Arc::new(b_rows),
+                                    broad_indices: b_idxs,
+                                    rollout_rows: initial_rollout_rows.clone(),
+                                    rollout_indices: initial_rollout_indices.clone(),
+                                    total_broad_planned: n_broad,
+                                    total_hard_planned: n_hard,
+                                    total_rivals_planned: n_rivals,
+                                    total_rollout_planned: n_rollout,
+                                    total_items,
+                                    upgraded_3ply_cubes: st.upgraded_3ply_cubes,
+                                    games_played: mined.games_played,
+                                    mine_s,
+                                    broad_s: t_broad.elapsed().as_secs_f64(),
+                                    hard_s: 0.0,
+                                    elapsed_s: elapsed_now,
+                                    phase: "broad",
+                                    logger: Arc::clone(&logger),
+                                })
+                            } else {
+                                None
+                            }
+                        };
+
+                        if let Some(job) = ckpt_job {
+                            checkpointer.submit(job);
+                        }
                         done_counter.fetch_add(1, Ordering::Relaxed);
                         emit_progress("broad", false);
-                        res
-                    },
-                )
-                .collect::<Result<Vec<_>, String>>()
-        })?;
+                    }
+                    Ok(())
+                })
+        });
 
-        for row in batch {
-            if row.upgraded_3ply_cube {
-                upgraded_3ply_cubes += 1;
-            }
-            broad_rows.push(row);
-        }
-
-        if stop_requested() {
+        let st = broad_state.into_inner().unwrap();
+        broad_slots = st.slots;
+        broad_completed = st.completed;
+        upgraded_3ply_cubes = st.upgraded_3ply_cubes;
+        broad_res?;
+        checkpointer.flush()?;
+        if stop_requested() || broad_completed < n_broad {
             interrupted = true;
-            break;
-        }
-
-        if args.checkpoint_every_broad > 0
-            && broad_rows.len() - last_ckpt_broad >= args.checkpoint_every_broad
-            && (broad_rows.len() < n_broad || n_rollout > 0)
-        {
-            let elapsed_now = prior_elapsed_s + t_start.elapsed().as_secs_f64();
-            save_bank_npz(
-                &partial_path,
-                &args,
-                &model,
-                &broad_rows,
-                &rollout_rows,
-                n_broad,
-                n_hard,
-                n_rivals,
-                upgraded_3ply_cubes,
-                mined.games_played,
-                mine_s,
-                t_broad.elapsed().as_secs_f64(),
-                0.0,
-                elapsed_now,
-                true,
-            )?;
-            last_ckpt_broad = broad_rows.len();
-            logger.emit(
-                "checkpoint",
-                json!({
-                    "kind": "partial",
-                    "phase": "broad",
-                    "path": partial_path.display().to_string(),
-                    "resume_state_path": partial_path.display().to_string(),
-                    "completed_broad": broad_rows.len(),
-                    "completed_hard": rollout_rows.len(),
-                    "items": broad_rows.len() + rollout_rows.len(),
-                    "total_items": total_items,
-                    "elapsed_s": elapsed_now,
-                }),
-            );
-            eprintln!(
-                "checkpoint saved: {} (broad={}/{n_broad}, hard+rival={}/{n_rollout})",
-                partial_path.display(),
-                broad_rows.len(),
-                rollout_rows.len()
-            );
         }
     }
     let broad_s = t_broad.elapsed().as_secs_f64();
     emit_progress("broad", true);
     eprintln!(
-        "labeled {}/{n_broad} broad items in {broad_s:.2}s (3ply_cube_upgrades={upgraded_3ply_cubes})",
-        broad_rows.len()
+        "labeled {broad_completed}/{n_broad} broad items in {broad_s:.2}s (3ply_cube_upgrades={upgraded_3ply_cubes})"
     );
 
-    // 8. Label hard + rival positions in interruptible sub-chunks with truncated VR rollouts.
+    // 8. Label hard + rival positions continuously with LPT scheduling (`HardCube` first)
+    //    and non-blocking async checkpoints.
     let t_hard = Instant::now();
     let cancel = CancelToken::new();
     let truncate_plies = if args.rollout_truncate == 0 {
@@ -2066,35 +2766,39 @@ fn run() -> Result<(), String> {
         disable_playout_bearoff: false,
     };
 
-    let mut last_ckpt_hard = rollout_rows.len();
-    let hard_subchunk = args.threads.max(1);
+    if !interrupted && rollout_completed < n_rollout {
+        // Broad phase is 100% complete here -> share immutable Arc across all hard checkpoints
+        // with zero per-row cloning.
+        let broad_done_arc: Arc<Vec<Arc<LabeledRow>>> = Arc::new(
+            broad_slots
+                .iter()
+                .map(|s| Arc::clone(s.as_ref().expect("broad slot complete")))
+                .collect(),
+        );
 
-    while !interrupted && rollout_rows.len() < n_rollout {
-        let start = rollout_rows.len();
-        let remaining = n_rollout - start;
-        let step_cap = if args.checkpoint_every_hard > 0 {
-            let until_ckpt = args
-                .checkpoint_every_hard
-                .saturating_sub(start - last_ckpt_hard)
-                .max(1);
-            hard_subchunk.min(until_ckpt)
-        } else {
-            hard_subchunk
-        };
-        let end = (start + step_cap).min(n_rollout);
-        let chunk_len = end - start;
+        let mut hard_schedule: Vec<usize> = (0..n_rollout)
+            .filter(|&i| rollout_slots[i].is_none())
+            .collect();
+        // LPT order: HardCube (2 rollout branches: NoDouble + DoubleTake) first, then HardContact,
+        // then RivalCandidate; stable sort preserves deterministic tie-breaking.
+        hard_schedule.sort_by_key(|&abs_idx| match rollout_items[abs_idx].kind {
+            LabelKind::HardCube => 0u8,
+            LabelKind::HardContact => 1u8,
+            _ => 2u8,
+        });
 
-        if remaining < args.threads && args.threads > 1 {
-            // Small remaining tail: parallelize trials inside each single rollout across all cores.
+        if hard_schedule.len() < args.threads && args.threads > 1 {
+            // Small remaining set: parallelize trials inside each rollout across all cores.
             base_ro_cfg.threads = args.threads;
-            for idx in start..end {
+            let mut last_ckpt_hard = rollout_completed;
+            for &abs_idx in &hard_schedule {
                 if stop_requested() {
                     interrupted = true;
                     break;
                 }
-                let item = &rollout_items[idx];
+                let item = &rollout_items[abs_idx];
                 debug_assert!(item.kind.is_rollout());
-                let item_seed = args.seed ^ SplitMix64::mix(idx as u64 + 1);
+                let item_seed = args.seed ^ SplitMix64::mix(abs_idx as u64 + 1);
                 let row = label_rollout_item(
                     &engine,
                     args.mode,
@@ -2104,102 +2808,159 @@ fn run() -> Result<(), String> {
                     item_seed,
                     &cancel,
                 )?;
-                rollout_rows.push(row);
+                rollout_slots[abs_idx] = Some(Arc::new(row));
+                rollout_completed += 1;
                 done_counter.fetch_add(1, Ordering::Relaxed);
                 emit_progress("hard", false);
+
                 if stop_requested() {
                     interrupted = true;
                     break;
                 }
+
+                if args.checkpoint_every_hard > 0
+                    && rollout_completed - last_ckpt_hard >= args.checkpoint_every_hard
+                    && rollout_completed < n_rollout
+                {
+                    last_ckpt_hard = rollout_completed;
+                    let (r_rows, r_idxs) = collect_completed_slots(&rollout_slots);
+                    let elapsed_now = prior_elapsed_s + t_start.elapsed().as_secs_f64();
+                    checkpointer.submit(CheckpointJob {
+                        path: partial_path.clone(),
+                        args: Arc::clone(&args),
+                        model: Arc::clone(&model),
+                        broad_rows: Arc::clone(&broad_done_arc),
+                        broad_indices: None,
+                        rollout_rows: r_rows,
+                        rollout_indices: r_idxs,
+                        total_broad_planned: n_broad,
+                        total_hard_planned: n_hard,
+                        total_rivals_planned: n_rivals,
+                        total_rollout_planned: n_rollout,
+                        total_items,
+                        upgraded_3ply_cubes,
+                        games_played: mined.games_played,
+                        mine_s,
+                        broad_s,
+                        hard_s: t_hard.elapsed().as_secs_f64(),
+                        elapsed_s: elapsed_now,
+                        phase: "hard",
+                        logger: Arc::clone(&logger),
+                    });
+                }
             }
         } else {
-            // Parallelize across items on the all-core pool (1 thread per rollout).
+            // Continuous dynamic work-stealing across ALL hard + rival items on the all-core pool
+            // (1 internal thread per rollout, pooled RolloutScratchGuard reused across items).
             base_ro_cfg.threads = 1;
-            let slice = &rollout_items[start..end];
-            let batch: Vec<LabeledRow> = pool.install(|| {
-                slice
-                    .par_iter()
-                    .enumerate()
-                    .map(|(rel_idx, item)| {
-                        debug_assert!(item.kind.is_rollout());
-                        let abs_idx = start + rel_idx;
-                        let item_seed = args.seed ^ SplitMix64::mix(abs_idx as u64 + 1);
-                        let res = label_rollout_item(
-                            &engine,
-                            args.mode,
-                            item,
-                            &base_ro_cfg,
-                            args.hard_weight,
-                            item_seed,
-                            &cancel,
-                        );
-                        done_counter.fetch_add(1, Ordering::Relaxed);
-                        emit_progress("hard", false);
-                        res
-                    })
-                    .collect::<Result<Vec<_>, String>>()
-            })?;
-            debug_assert_eq!(batch.len(), chunk_len);
-            rollout_rows.extend(batch);
-            if stop_requested() {
-                interrupted = true;
-                break;
+            struct HardState {
+                slots: Vec<Option<Arc<LabeledRow>>>,
+                completed: usize,
+                last_ckpt: usize,
             }
-        }
 
-        if interrupted {
-            break;
-        }
+            let hard_state = Mutex::new(HardState {
+                slots: rollout_slots,
+                completed: rollout_completed,
+                last_ckpt: rollout_completed,
+            });
+            let n_hard_workers = args.threads.min(hard_schedule.len()).max(1);
+            let next_sched = AtomicUsize::new(0);
+            let hard_res: Result<(), String> = pool.install(|| {
+                (0..n_hard_workers)
+                    .into_par_iter()
+                    .try_for_each(|_| -> Result<(), String> {
+                        loop {
+                            if stop_requested() {
+                                break;
+                            }
+                            let s_idx = next_sched.fetch_add(1, Ordering::Relaxed);
+                            if s_idx >= hard_schedule.len() {
+                                break;
+                            }
+                            let abs_idx = hard_schedule[s_idx];
+                            let item = &rollout_items[abs_idx];
+                            debug_assert!(item.kind.is_rollout());
+                            let item_seed = args.seed ^ SplitMix64::mix(abs_idx as u64 + 1);
+                            let row = label_rollout_item(
+                                &engine,
+                                args.mode,
+                                item,
+                                &base_ro_cfg,
+                                args.hard_weight,
+                                item_seed,
+                                &cancel,
+                            )?;
+                            let row_arc = Arc::new(row);
 
-        if args.checkpoint_every_hard > 0
-            && rollout_rows.len() - last_ckpt_hard >= args.checkpoint_every_hard
-            && rollout_rows.len() < n_rollout
-        {
-            let elapsed_now = prior_elapsed_s + t_start.elapsed().as_secs_f64();
-            save_bank_npz(
-                &partial_path,
-                &args,
-                &model,
-                &broad_rows,
-                &rollout_rows,
-                n_broad,
-                n_hard,
-                n_rivals,
-                upgraded_3ply_cubes,
-                mined.games_played,
-                mine_s,
-                broad_s,
-                t_hard.elapsed().as_secs_f64(),
-                elapsed_now,
-                true,
-            )?;
-            last_ckpt_hard = rollout_rows.len();
-            logger.emit(
-                "checkpoint",
-                json!({
-                    "kind": "partial",
-                    "phase": "hard",
-                    "path": partial_path.display().to_string(),
-                    "resume_state_path": partial_path.display().to_string(),
-                    "completed_broad": broad_rows.len(),
-                    "completed_hard": rollout_rows.len(),
-                    "items": broad_rows.len() + rollout_rows.len(),
-                    "total_items": total_items,
-                    "elapsed_s": elapsed_now,
-                }),
-            );
-            eprintln!(
-                "checkpoint saved: {} (broad={}/{n_broad}, hard+rival={}/{n_rollout})",
-                partial_path.display(),
-                broad_rows.len(),
-                rollout_rows.len()
-            );
+                            let ckpt_job = {
+                                let mut st = hard_state.lock().unwrap();
+                                st.slots[abs_idx] = Some(row_arc);
+                                st.completed += 1;
+                                if args.checkpoint_every_hard > 0
+                                    && st.completed - st.last_ckpt >= args.checkpoint_every_hard
+                                    && st.completed < n_rollout
+                                    && !stop_requested()
+                                {
+                                    st.last_ckpt = st.completed;
+                                    let (r_rows, r_idxs) = collect_completed_slots(&st.slots);
+                                    let elapsed_now =
+                                        prior_elapsed_s + t_start.elapsed().as_secs_f64();
+                                    Some(CheckpointJob {
+                                        path: partial_path.clone(),
+                                        args: Arc::clone(&args),
+                                        model: Arc::clone(&model),
+                                        broad_rows: Arc::clone(&broad_done_arc),
+                                        broad_indices: None,
+                                        rollout_rows: r_rows,
+                                        rollout_indices: r_idxs,
+                                        total_broad_planned: n_broad,
+                                        total_hard_planned: n_hard,
+                                        total_rivals_planned: n_rivals,
+                                        total_rollout_planned: n_rollout,
+                                        total_items,
+                                        upgraded_3ply_cubes,
+                                        games_played: mined.games_played,
+                                        mine_s,
+                                        broad_s,
+                                        hard_s: t_hard.elapsed().as_secs_f64(),
+                                        elapsed_s: elapsed_now,
+                                        phase: "hard",
+                                        logger: Arc::clone(&logger),
+                                    })
+                                } else {
+                                    None
+                                }
+                            };
+
+                            if let Some(job) = ckpt_job {
+                                checkpointer.submit(job);
+                            }
+                            done_counter.fetch_add(1, Ordering::Relaxed);
+                            emit_progress("hard", false);
+                        }
+                        Ok(())
+                    })
+            });
+
+            let st = hard_state.into_inner().unwrap();
+            rollout_slots = st.slots;
+            rollout_completed = st.completed;
+            hard_res?;
+            if stop_requested() || rollout_completed < n_rollout {
+                interrupted = true;
+            }
         }
     }
     let hard_s = t_hard.elapsed().as_secs_f64();
     emit_progress("hard", true);
 
+    // Join background checkpointer cleanly before final/interrupt write so no rename races occur.
+    checkpointer.finish()?;
+
     let final_elapsed = prior_elapsed_s + t_start.elapsed().as_secs_f64();
+    let (broad_rows, broad_indices) = collect_completed_slots(&broad_slots);
+    let (rollout_rows, rollout_indices) = collect_completed_slots(&rollout_slots);
 
     // 9. Handle graceful interruption -> atomic <out>.partial.npz flush + clean exit.
     if interrupted && (broad_rows.len() < n_broad || rollout_rows.len() < n_rollout) {
@@ -2208,7 +2969,9 @@ fn run() -> Result<(), String> {
             &args,
             &model,
             &broad_rows,
+            broad_indices.as_deref(),
             &rollout_rows,
+            rollout_indices.as_deref(),
             n_broad,
             n_hard,
             n_rivals,
@@ -2256,13 +3019,18 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
-    // 10. Normal completion: atomically write final .npz and remove partial checkpoint.
+    // 10. Normal completion: atomically write final .npz (100% deterministic original `abs_idx` order)
+    //     and remove partial checkpoint.
+    debug_assert!(broad_indices.is_none());
+    debug_assert!(rollout_indices.is_none());
     let tag_counts = save_bank_npz(
         &args.out,
         &args,
         &model,
         &broad_rows,
+        None,
         &rollout_rows,
+        None,
         n_broad,
         n_hard,
         n_rivals,
@@ -2313,5 +3081,259 @@ fn main() {
     if let Err(e) = run() {
         eprintln!("error: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_cubeful_model_path() -> Option<PathBuf> {
+        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../local-exports/cubeful_money_512_512_256_256.bin");
+        p.is_file().then_some(p)
+    }
+
+    #[test]
+    fn parallel_mine_positions_is_deterministic_and_emits_mine_telemetry() {
+        let Some(model_path) = test_cubeful_model_path() else {
+            eprintln!("skipping: local-exports/cubeful_money_512_512_256_256.bin not found");
+            return;
+        };
+        let model = Arc::new(Model::load(&model_path).expect("load model"));
+        let mut cfg = SearchConfig::default();
+        cfg.clamp_cubeful_leaves = true;
+        cfg.board_sanity = true;
+        cfg.threads = 1;
+        cfg.cache_mb = 8;
+        let engine = Engine::from_model_with_config(model, EngineMode::Cubeful, cfg)
+            .expect("build engine");
+
+        let tmp_metrics = env::temp_dir().join(format!(
+            "puretd_label_bank_mine_test_{}.jsonl",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp_metrics);
+
+        let pool1 = build_all_core_pool(1).expect("pool 1");
+        let pool4 = build_all_core_pool(4).expect("pool 4");
+
+        let logger_noop = MetricsLogger::new(None).expect("noop logger");
+        let logger_file = MetricsLogger::new(Some(&tmp_metrics)).expect("file logger");
+
+        let b1 = mine_positions(
+            &pool1,
+            &engine,
+            BankMode::Cubeful,
+            64,
+            16,
+            0.12,
+            20261206,
+            Instant::now(),
+            &logger_noop,
+        )
+        .expect("mine 1t");
+
+        let b4 = mine_positions(
+            &pool4,
+            &engine,
+            BankMode::Cubeful,
+            64,
+            16,
+            0.12,
+            20261206,
+            Instant::now(),
+            &logger_file,
+        )
+        .expect("mine 4t");
+
+        assert_eq!(b1.broad.len(), 64);
+        assert_eq!(b1.hard.len(), 16);
+        assert_eq!(b1.games_played, b4.games_played);
+        assert_eq!(b1.broad.len(), b4.broad.len());
+        assert_eq!(b1.hard.len(), b4.hard.len());
+        assert_eq!(b1.rivals.len(), b4.rivals.len());
+
+        let item_key = |it: &MinedItem| {
+            (
+                make_dedup_key(&it.board, it.cube, it.is_cube_action),
+                it.kind.tag(),
+            )
+        };
+        for (a, b) in b1.broad.iter().zip(b4.broad.iter()) {
+            assert_eq!(item_key(a), item_key(b), "broad mismatch between 1t and 4t");
+        }
+        for (a, b) in b1.hard.iter().zip(b4.hard.iter()) {
+            assert_eq!(item_key(a), item_key(b), "hard mismatch between 1t and 4t");
+        }
+        for (a, b) in b1.rivals.iter().zip(b4.rivals.iter()) {
+            assert_eq!(item_key(a), item_key(b), "rival mismatch between 1t and 4t");
+        }
+
+        // Verify live "mine" progress telemetry was written to metrics.jsonl.
+        let text = fs::read_to_string(&tmp_metrics).expect("read metrics");
+        let _ = fs::remove_file(&tmp_metrics);
+        let events: Vec<Value> = text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).expect("valid json"))
+            .collect();
+        assert!(
+            events.len() >= 2,
+            "expected at least start & end mine progress events, got {}",
+            events.len()
+        );
+        let last = events.last().unwrap();
+        assert_eq!(last.get("event").and_then(Value::as_str), Some("progress"));
+        assert_eq!(last.get("phase").and_then(Value::as_str), Some("mine"));
+        assert_eq!(last.get("items").and_then(Value::as_u64), Some(80));
+        assert_eq!(last.get("total_items").and_then(Value::as_u64), Some(80));
+        assert_eq!(last.get("mined_broad").and_then(Value::as_u64), Some(64));
+        assert_eq!(last.get("mined_hard").and_then(Value::as_u64), Some(16));
+        assert!(last.get("games_played").and_then(Value::as_u64).unwrap_or(0) > 0);
+    }
+
+    #[test]
+    fn fast_crc32_matches_scalar_reference_across_lengths_and_alignments() {
+        let crc32_ref = |data: &[u8]| -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in data {
+                let idx = ((crc ^ (b as u32)) & 0xFF) as usize;
+                crc = CRC32_TABLES[0][idx] ^ (crc >> 8);
+            }
+            !crc
+        };
+
+        // Standard IEEE 802.3 test vector ("123456789" -> 0xCBF43926).
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32_slice_by_8(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32(&[]), 0x0000_0000);
+
+        let mut buf = vec![0u8; 65_551];
+        let mut rng = SplitMix64::new(0xC0DE_CAFE_1234_5678);
+        for b in &mut buf {
+            *b = (rng.next_u64() & 0xFF) as u8;
+        }
+
+        // Check every length 0..=129 across unaligned offsets 0..8.
+        for off in 0..8usize {
+            for len in 0..=129usize {
+                let slice = &buf[off..off + len];
+                let expected = crc32_ref(slice);
+                assert_eq!(crc32_slice_by_8(slice), expected, "slice8 mismatch off={off} len={len}");
+                assert_eq!(crc32(slice), expected, "crc32 mismatch off={off} len={len}");
+            }
+        }
+        // Check large buffer.
+        let large_expected = crc32_ref(&buf);
+        assert_eq!(crc32_slice_by_8(&buf), large_expected);
+        assert_eq!(crc32(&buf), large_expected);
+    }
+
+    #[test]
+    fn npy_f32_bulk_roundtrip_and_sparse_partial_resume() {
+        // 1) Bulk little-endian f32 NPY encode/decode round-trip (bit-exact).
+        let vals: Vec<f32> = (0..1024).map(|i| (i as f32) * 0.125 - 42.5).collect();
+        let encoded = make_npy_f32(&[32, 32], &vals);
+        let (shape, decoded) = decode_npy_f32(&encoded).expect("decode f32 npy");
+        assert_eq!(shape, vec![32, 32]);
+        for (a, b) in vals.iter().zip(decoded.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+
+        // 2) Sparse LPT partial checkpoint save & resume round-trip.
+        let Some(model_path) = test_cubeful_model_path() else {
+            return;
+        };
+        let model = Arc::new(Model::load(&model_path).expect("load model"));
+        let tmp_npz = env::temp_dir().join(format!(
+            "puretd_label_bank_sparse_resume_{}.partial.npz",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp_npz);
+
+        let args = CliArgs {
+            model: model_path,
+            bearoff: None,
+            bearoff_explicit: false,
+            mode: BankMode::Cubeful,
+            broad_positions: 6,
+            hard_positions: 4,
+            hard_weight: 3.0,
+            rollout_trials: 36,
+            rollout_truncate: 12,
+            rollout_vr_plies: 6,
+            explore_prob: 0.12,
+            threads: 2,
+            seed: 4242,
+            out: tmp_npz.clone(),
+            metrics_log: None,
+            resume: true,
+            checkpoint_every_broad: 2,
+            checkpoint_every_hard: 2,
+            raw_argv: vec![],
+        };
+
+        let make_row = |v: f32, tag: u8| {
+            Arc::new(LabeledRow {
+                x: vec![v; args.mode.feature_dim()],
+                tgt_scalar: v,
+                tgt_prob5: [0.0; 5],
+                w: if tag >= 2 { 3.0 } else { 1.0 },
+                tag,
+                upgraded_3ply_cube: false,
+            })
+        };
+
+        // Simulate sparse LPT completion: broad slots {1, 4} and hard slots {0, 3}.
+        let mut broad_slots: Vec<Option<Arc<LabeledRow>>> = vec![None; 6];
+        broad_slots[1] = Some(make_row(0.25, TAG_BROAD_CUBE));
+        broad_slots[4] = Some(make_row(-0.5, TAG_BROAD_CHECKER));
+        let mut hard_slots: Vec<Option<Arc<LabeledRow>>> = vec![None; 4];
+        hard_slots[0] = Some(make_row(0.75, TAG_HARD_CUBE));
+        hard_slots[3] = Some(make_row(-0.125, TAG_RIVAL_CANDIDATE));
+
+        let (b_rows, b_idxs) = collect_completed_slots(&broad_slots);
+        let (h_rows, h_idxs) = collect_completed_slots(&hard_slots);
+        assert_eq!(b_idxs, Some(vec![1, 4]));
+        assert_eq!(h_idxs, Some(vec![0, 3]));
+
+        save_bank_npz(
+            &tmp_npz,
+            &args,
+            &model,
+            &b_rows,
+            b_idxs.as_deref(),
+            &h_rows,
+            h_idxs.as_deref(),
+            6,
+            2,
+            2,
+            1,
+            10,
+            0.1,
+            0.2,
+            0.3,
+            0.6,
+            true,
+        )
+        .expect("save sparse partial");
+
+        let resumed = load_partial_resume(&tmp_npz, BankMode::Cubeful, 4242, 6, 4)
+            .expect("load sparse partial");
+        let _ = fs::remove_file(&tmp_npz);
+
+        assert_eq!(resumed.completed_broad, 2);
+        assert_eq!(resumed.completed_hard, 2);
+        assert!(resumed.broad_slots[0].is_none());
+        assert_eq!(resumed.broad_slots[1].as_ref().unwrap().tgt_scalar, 0.25);
+        assert!(resumed.broad_slots[2].is_none());
+        assert!(resumed.broad_slots[3].is_none());
+        assert_eq!(resumed.broad_slots[4].as_ref().unwrap().tgt_scalar, -0.5);
+        assert!(resumed.broad_slots[5].is_none());
+        assert_eq!(resumed.rollout_slots[0].as_ref().unwrap().tgt_scalar, 0.75);
+        assert!(resumed.rollout_slots[1].is_none());
+        assert!(resumed.rollout_slots[2].is_none());
+        assert_eq!(resumed.rollout_slots[3].as_ref().unwrap().tgt_scalar, -0.125);
     }
 }

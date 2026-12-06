@@ -14,7 +14,7 @@ from typing import Any, Callable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from puretd_rs._puretd_rs import RustEngine
+from puretd_rs._puretd_rs import RustEngine, play_batch_vr as _play_batch_vr_raw
 
 
 def _find_repo_root() -> Optional[Path]:
@@ -327,8 +327,21 @@ class RustAgent(Agent):
         cube = match_state if match_state is not None else self._default_cube()
         return float(self.engine.value(state, cube if self.is_cubeful else None, is_cube_action))
 
-    def evaluate_batch(self, states: Sequence[BoardState]) -> np.ndarray:
-        return np.asarray([self.evaluate(s) for s in states], dtype=np.float32)
+    def evaluate_batch(
+        self,
+        states: Sequence[BoardState],
+        match_state=None,
+        is_cube_action: bool = False,
+    ) -> np.ndarray:
+        if not states:
+            return np.empty(0, dtype=np.float32)
+        cube = match_state if match_state is not None else self._default_cube()
+        vals = self.engine.evaluate_batch(
+            states,
+            cube if self.is_cubeful else None,
+            is_cube_action,
+        )
+        return np.asarray(vals, dtype=np.float32)
 
     def value_prob5(self, state: BoardState) -> Tuple[np.ndarray, float]:
         probs, eq = self.engine.value_prob5(state)
@@ -501,3 +514,74 @@ class RustAgent(Agent):
         return self.engine.rollout_match_cube(
             state, match_ctx, on_progress=on_progress, **kwargs
         )
+
+
+def _unwrap_engine(obj: RustAgent | RustEngine) -> RustEngine:
+    if isinstance(obj, RustAgent):
+        return obj.engine
+    if isinstance(obj, RustEngine):
+        return obj
+    raise TypeError(f"expected RustAgent or RustEngine, got {type(obj).__name__}")
+
+
+def play_batch_vr(
+    side1: RustAgent | RustEngine,
+    side2: RustAgent | RustEngine,
+    reference: Optional[RustAgent | RustEngine],
+    pair_seeds: Sequence[int],
+    *,
+    cubeful: bool = False,
+    jacoby: bool = True,
+    plies1: Optional[int] = None,
+    plies2: Optional[int] = None,
+    every: int = 1,
+    single_pass: bool = True,
+    threads: int = 1,
+    cube_cap: Optional[int] = None,
+    pair_start: int = 0,
+) -> dict[str, np.ndarray]:
+    """Play a batch of paired-dice VR money games natively in Rust.
+
+    Accepts either :class:`RustAgent` or :class:`RustEngine` instances for
+    ``side1``, ``side2``, and ``reference`` (``None`` disables luck correction).
+    Releases the Python GIL for the entire batch and shares ``Arc<Model>``
+    weights across Rust worker threads when ``threads == 0`` (all cores) or
+    ``threads > 1``.
+
+    Returns a ``dict[str, np.ndarray]`` with ``(len(pair_seeds), 2)`` arrays
+    matching ``experiments/head_to_head/variance_external.py:RustRunner.chunk()``.
+    """
+    e1 = _unwrap_engine(side1)
+    e2 = _unwrap_engine(side2)
+    e_ref = _unwrap_engine(reference) if reference is not None else None
+    p1 = (side1.plies if isinstance(side1, RustAgent) else 0) if plies1 is None else int(plies1)
+    p2 = (side2.plies if isinstance(side2, RustAgent) else 0) if plies2 is None else int(plies2)
+    seeds_list = [int(s) for s in pair_seeds]
+    n = len(seeds_list)
+
+    raw_dict = _play_batch_vr_raw(
+        e1,
+        e2,
+        e_ref,
+        seeds_list,
+        cubeful=bool(cubeful),
+        jacoby=bool(jacoby),
+        plies1=p1,
+        plies2=p2,
+        every=int(every),
+        single_pass=bool(single_pass),
+        threads=int(threads),
+        cube_cap=None if cube_cap is None else int(cube_cap),
+        pair_start=int(pair_start),
+    )
+
+    return {
+        "raw": np.asarray(raw_dict["raw"], dtype=np.float64).reshape(n, 2),
+        "luck": np.asarray(raw_dict["luck"], dtype=np.float64).reshape(n, 2),
+        "turns": np.asarray(raw_dict["turns"], dtype=np.int32).reshape(n, 2),
+        "corrected": np.asarray(raw_dict["corrected"], dtype=np.int32).reshape(n, 2),
+        "cube_value": np.asarray(raw_dict["cube_value"], dtype=np.int32).reshape(n, 2),
+        "ended_by_drop": np.asarray(raw_dict["ended_by_drop"], dtype=bool).reshape(n, 2),
+        "seconds": np.asarray(raw_dict["seconds"], dtype=np.float64).reshape(n, 2),
+        "cpu_seconds": np.asarray(raw_dict["cpu_seconds"], dtype=np.float64).reshape(n, 2),
+    }

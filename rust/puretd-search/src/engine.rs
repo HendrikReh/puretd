@@ -3,6 +3,7 @@
 //! with bit-exact 32 MB transposition caching, flat `rayon` parallelism, cooperative
 //! cancellation (`CancelToken`), and iterative-deepening streaming.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,8 +20,8 @@ use rayon::prelude::*;
 use crate::bearoff_api::{BearoffLookup, BearoffScratch, BearoffTier};
 use crate::cache::{CacheKey, CacheStats, CacheValue, TranspositionCache};
 use crate::expand::{
-    expand21_with_dedup, expand_roll_root, ExpandScratch, ReplyRef, DICE_MULTIPLICITIES,
-    DICE_WEIGHTS,
+    expand21_with_dedup, expand_roll_root, pack_board, ExpandScratch, ReplyRef,
+    DICE_MULTIPLICITIES, DICE_WEIGHTS,
 };
 use crate::leaves::{
     clamp_cubeful_leaf, eval_prob5_net_single, flip_scalar, jan_pick_better_mover,
@@ -85,6 +86,8 @@ fn eval_prob5_batch_vecs(
     board_sanity: bool,
     eval: &mut EvalScratch,
     raw_out: &mut Vec<f32>,
+    compact_feats: &mut Vec<f32>,
+    compact_idx: &mut Vec<usize>,
     probs_out: &mut Vec<[f64; 5]>,
     handled_by_bo: &mut Vec<bool>,
 ) {
@@ -96,10 +99,10 @@ fn eval_prob5_batch_vecs(
     }
     probs_out.resize(n, [0.0; 5]);
 
-    let mut need_nn = true;
+    let mut n_nn = n;
     if let Some(bo) = bearoff {
         handled_by_bo.resize(n, false);
-        let mut all_handled = true;
+        n_nn = 0;
         for (i, b) in boards.iter().enumerate() {
             if let Some(p0) = bo.ts_win_prob(b) {
                 probs_out[i] = clamp_prob5_f64([p0, 0.0, 0.0, 0.0, 0.0]);
@@ -108,45 +111,80 @@ fn eval_prob5_batch_vecs(
                 probs_out[i] = clamp_prob5_f64(p);
                 handled_by_bo[i] = true;
             } else {
-                all_handled = false;
+                n_nn += 1;
             }
         }
-        need_nn = !all_handled;
     }
 
-    if !need_nn {
+    if n_nn == 0 {
         return;
     }
 
-    raw_out.resize(n * 5, 0.0);
-    model.forward_batch(feats196, BASE_FEATURES_196, n, raw_out, eval);
+    if n_nn == n {
+        raw_out.resize(n * 5, 0.0);
+        model.forward_batch(feats196, BASE_FEATURES_196, n, raw_out, eval);
 
-    let check_bo = !handled_by_bo.is_empty();
-    for i in 0..n {
-        if check_bo && handled_by_bo[i] {
-            continue;
+        for i in 0..n {
+            let base = i * 5;
+            let raw = [
+                raw_out[base],
+                raw_out[base + 1],
+                raw_out[base + 2],
+                raw_out[base + 3],
+                raw_out[base + 4],
+            ];
+            let sanity = if board_sanity {
+                Some(&feats196[i * BASE_FEATURES_196..(i + 1) * BASE_FEATURES_196])
+            } else {
+                None
+            };
+            let (clamped, _) = prob5_postprocess(raw, sanity);
+            probs_out[i] = [
+                clamped[0] as f64,
+                clamped[1] as f64,
+                clamped[2] as f64,
+                clamped[3] as f64,
+                clamped[4] as f64,
+            ];
         }
-        let base = i * 5;
-        let raw = [
-            raw_out[base],
-            raw_out[base + 1],
-            raw_out[base + 2],
-            raw_out[base + 3],
-            raw_out[base + 4],
-        ];
-        let sanity = if board_sanity {
-            Some(&feats196[i * BASE_FEATURES_196..(i + 1) * BASE_FEATURES_196])
-        } else {
-            None
-        };
-        let (clamped, _) = prob5_postprocess(raw, sanity);
-        probs_out[i] = [
-            clamped[0] as f64,
-            clamped[1] as f64,
-            clamped[2] as f64,
-            clamped[3] as f64,
-            clamped[4] as f64,
-        ];
+    } else {
+        compact_feats.clear();
+        compact_idx.clear();
+        compact_feats.reserve(n_nn * BASE_FEATURES_196);
+        compact_idx.reserve(n_nn);
+        for i in 0..n {
+            if !handled_by_bo[i] {
+                compact_feats
+                    .extend_from_slice(&feats196[i * BASE_FEATURES_196..(i + 1) * BASE_FEATURES_196]);
+                compact_idx.push(i);
+            }
+        }
+        raw_out.resize(n_nn * 5, 0.0);
+        model.forward_batch(compact_feats, BASE_FEATURES_196, n_nn, raw_out, eval);
+
+        for (ci, &orig_i) in compact_idx.iter().enumerate() {
+            let base = ci * 5;
+            let raw = [
+                raw_out[base],
+                raw_out[base + 1],
+                raw_out[base + 2],
+                raw_out[base + 3],
+                raw_out[base + 4],
+            ];
+            let sanity = if board_sanity {
+                Some(&compact_feats[ci * BASE_FEATURES_196..(ci + 1) * BASE_FEATURES_196])
+            } else {
+                None
+            };
+            let (clamped, _) = prob5_postprocess(raw, sanity);
+            probs_out[orig_i] = [
+                clamped[0] as f64,
+                clamped[1] as f64,
+                clamped[2] as f64,
+                clamped[3] as f64,
+                clamped[4] as f64,
+            ];
+        }
     }
 }
 
@@ -286,6 +324,41 @@ impl Drop for ScratchGuard<'_> {
     }
 }
 
+/// RAII guard returning a checked-out [`SearchScratch`] to `Engine::search_scratch_pool` on drop.
+struct SearchScratchGuard<'a> {
+    pool: &'a Mutex<Vec<SearchScratch>>,
+    scratch: Option<SearchScratch>,
+}
+
+impl<'a> SearchScratchGuard<'a> {
+    fn checkout(pool: &'a Mutex<Vec<SearchScratch>>, model: &Model) -> Self {
+        let scratch = pool
+            .lock()
+            .ok()
+            .and_then(|mut g| g.pop())
+            .unwrap_or_else(|| SearchScratch::new(model));
+        Self {
+            pool,
+            scratch: Some(scratch),
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self) -> &mut SearchScratch {
+        self.scratch.as_mut().expect("scratch checked out")
+    }
+}
+
+impl Drop for SearchScratchGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(s) = self.scratch.take() {
+            if let Ok(mut guard) = self.pool.lock() {
+                guard.push(s);
+            }
+        }
+    }
+}
+
 #[inline]
 fn check_cancel(cancel: Option<&CancelToken>) -> Result<(), SearchError> {
     if cancel.is_some_and(CancelToken::is_cancelled) {
@@ -410,9 +483,21 @@ pub struct Engine {
     met: Arc<MatchEquityTable>,
     config: SearchConfig,
     cache: Arc<TranspositionCache>,
-    pool: Arc<rayon::ThreadPool>,
+    pool: Option<Arc<rayon::ThreadPool>>,
     scratch_pool: Mutex<Vec<WorkerScratch>>,
+    search_scratch_pool: Mutex<Vec<SearchScratch>>,
     match_scratch_pool: Mutex<Vec<MatchWorkerScratch>>,
+}
+
+fn build_opt_pool(threads: usize) -> Result<Option<Arc<rayon::ThreadPool>>, SearchError> {
+    let n = threads.max(1);
+    if n <= 1 {
+        Ok(None)
+    } else {
+        Ok(Some(Arc::new(build_pcore_pool(n).map_err(|e| {
+            SearchError::InvalidArguments(format!("thread pool error: {e}"))
+        })?)))
+    }
 }
 
 impl Engine {
@@ -435,20 +520,28 @@ impl Engine {
         Self::from_model(model, EngineMode::Prob5Jan)
     }
 
-    /// Construct an engine from a loaded [`Model`] and explicit [`EngineMode`].
+    /// Construct an engine from a loaded [`Model`] and explicit [`EngineMode`] with mode defaults.
     pub fn from_model(model: Arc<Model>, mode: EngineMode) -> Result<Self, SearchError> {
+        let config = SearchConfig::default_for_mode(mode);
+        Self::from_model_with_config(model, mode, config)
+    }
+
+    /// Construct an engine from a loaded [`Model`], explicit [`EngineMode`], and [`SearchConfig`],
+    /// allocating the requested cache and thread pool exactly once.
+    pub fn from_model_with_config(
+        model: Arc<Model>,
+        mode: EngineMode,
+        config: SearchConfig,
+    ) -> Result<Self, SearchError> {
         if !mode.is_compatible_with(model.kind()) {
             return Err(SearchError::IncompatibleModel(format!(
                 "engine mode {mode:?} is incompatible with model kind {:?}",
                 model.kind()
             )));
         }
-        let config = SearchConfig::default_for_mode(mode);
+        config.validate(mode)?;
         let cache = Arc::new(TranspositionCache::new(config.cache_mb));
-        let pool = Arc::new(
-            build_pcore_pool(config.threads)
-                .map_err(|e| SearchError::InvalidArguments(format!("thread pool error: {e}")))?,
-        );
+        let pool = build_opt_pool(config.threads)?;
         Ok(Self {
             model,
             mode,
@@ -458,6 +551,7 @@ impl Engine {
             cache,
             pool,
             scratch_pool: Mutex::new(Vec::new()),
+            search_scratch_pool: Mutex::new(Vec::new()),
             match_scratch_pool: Mutex::new(Vec::new()),
         })
     }
@@ -474,8 +568,9 @@ impl Engine {
             met,
             config: self.config,
             cache: Arc::clone(&self.cache),
-            pool: Arc::clone(&self.pool),
+            pool: self.pool.as_ref().map(Arc::clone),
             scratch_pool: Mutex::new(Vec::new()),
+            search_scratch_pool: Mutex::new(Vec::new()),
             match_scratch_pool: Mutex::new(Vec::new()),
         }
     }
@@ -513,9 +608,8 @@ impl Engine {
     pub fn with_threads(mut self, threads: usize) -> Self {
         let n = threads.max(1);
         self.config.threads = n;
-        self.pool = Arc::new(
-            build_pcore_pool(n).expect("failed to build rayon thread pool for requested threads"),
-        );
+        self.pool = build_opt_pool(n)
+            .expect("failed to build rayon thread pool for requested threads");
         self
     }
 
@@ -547,10 +641,7 @@ impl Engine {
             self.cache = Arc::new(TranspositionCache::new(config.cache_mb));
         }
         if threads_changed {
-            self.pool =
-                Arc::new(build_pcore_pool(config.threads.max(1)).map_err(|e| {
-                    SearchError::InvalidArguments(format!("thread pool error: {e}"))
-                })?);
+            self.pool = build_opt_pool(config.threads)?;
         }
         Ok(())
     }
@@ -610,7 +701,9 @@ impl Engine {
 
     #[inline]
     pub(crate) fn pool_ref(&self) -> &rayon::ThreadPool {
-        &self.pool
+        self.pool
+            .as_deref()
+            .expect("parallel pool accessed when threads <= 1")
     }
 
     #[inline]
@@ -1960,6 +2053,10 @@ impl Engine {
 
     /// Execute a flat worklist of `FlatChildTask`s across `self.pool` using pre-allocated
     /// checked-out worker scratches and dynamic `AtomicUsize` work stealing.
+    ///
+    /// Deduplicates identical `(packed_board, depth_child)` tasks across rolls and across
+    /// root candidates (merging their `sub_cubes` sets) before parallel execution, then
+    /// fans results back to original task indices for 0-ULP bit-exactness.
     fn execute_flat_tasks(
         &self,
         tasks: &[FlatChildTask],
@@ -1967,32 +2064,136 @@ impl Engine {
         inner_filters: [MoveFilter; 2],
         cancel: Option<&CancelToken>,
     ) -> Result<Vec<FlatTaskResult>, SearchError> {
+        struct DedupFlatTask {
+            board: BoardState,
+            sub_cubes: [CubeState; MAX_MONEY_CTXS],
+            sub_len: u8,
+            depth_child: u8,
+        }
+
+        #[derive(Clone, Copy)]
+        struct FlatTaskRemap {
+            dedup_idx: usize,
+            slot_in_dedup: [u8; MAX_MONEY_CTXS],
+        }
+
         check_cancel(cancel)?;
         let n_tasks = tasks.len();
         if n_tasks == 0 {
             return Ok(Vec::new());
         }
 
-        let n_workers = self.threads().min(n_tasks);
+        let is_cubeful = self.mode.is_cubeful();
+        let mut by_key: HashMap<([u64; 4], u8), usize> = HashMap::with_capacity(n_tasks);
+        let mut dedup: Vec<DedupFlatTask> = Vec::with_capacity(n_tasks);
+        let mut remaps: Vec<FlatTaskRemap> = Vec::with_capacity(n_tasks);
+
+        for task in tasks {
+            let key = (pack_board(&task.board), task.depth_child);
+            if !is_cubeful {
+                if let Some(&d_idx) = by_key.get(&key) {
+                    remaps.push(FlatTaskRemap {
+                        dedup_idx: d_idx,
+                        slot_in_dedup: [0; MAX_MONEY_CTXS],
+                    });
+                } else {
+                    let d_idx = dedup.len();
+                    dedup.push(DedupFlatTask {
+                        board: task.board,
+                        sub_cubes: task.sub_cubes,
+                        sub_len: 1,
+                        depth_child: task.depth_child,
+                    });
+                    by_key.insert(key, d_idx);
+                    remaps.push(FlatTaskRemap {
+                        dedup_idx: d_idx,
+                        slot_in_dedup: [0; MAX_MONEY_CTXS],
+                    });
+                }
+                continue;
+            }
+
+            let sub_n = task.sub_len as usize;
+            let mut merged_existing = false;
+            if let Some(&d_idx) = by_key.get(&key) {
+                let d_task = &mut dedup[d_idx];
+                let cur_len = d_task.sub_len as usize;
+                let mut temp_cubes = d_task.sub_cubes;
+                let mut temp_len = cur_len;
+                let mut slot_in_dedup = [0u8; MAX_MONEY_CTXS];
+                let mut fits = true;
+                for (s_i, &c) in task.sub_cubes.iter().enumerate().take(sub_n) {
+                    if let Some(pos) = temp_cubes[..temp_len].iter().position(|x| *x == c) {
+                        slot_in_dedup[s_i] = pos as u8;
+                    } else if temp_len < MAX_MONEY_CTXS {
+                        slot_in_dedup[s_i] = temp_len as u8;
+                        temp_cubes[temp_len] = c;
+                        temp_len += 1;
+                    } else {
+                        fits = false;
+                        break;
+                    }
+                }
+                if fits {
+                    d_task.sub_cubes = temp_cubes;
+                    d_task.sub_len = temp_len as u8;
+                    remaps.push(FlatTaskRemap {
+                        dedup_idx: d_idx,
+                        slot_in_dedup,
+                    });
+                    merged_existing = true;
+                }
+            }
+
+            if !merged_existing {
+                let mut sub_cubes = [CubeState::default(); MAX_MONEY_CTXS];
+                let mut sub_len = 0usize;
+                let mut slot_in_dedup = [0u8; MAX_MONEY_CTXS];
+                for (s_i, &c) in task.sub_cubes.iter().enumerate().take(sub_n) {
+                    if let Some(pos) = sub_cubes[..sub_len].iter().position(|x| *x == c) {
+                        slot_in_dedup[s_i] = pos as u8;
+                    } else {
+                        slot_in_dedup[s_i] = sub_len as u8;
+                        sub_cubes[sub_len] = c;
+                        sub_len += 1;
+                    }
+                }
+                let d_idx = dedup.len();
+                dedup.push(DedupFlatTask {
+                    board: task.board,
+                    sub_cubes,
+                    sub_len: sub_len as u8,
+                    depth_child: task.depth_child,
+                });
+                by_key.entry(key).or_insert(d_idx);
+                remaps.push(FlatTaskRemap {
+                    dedup_idx: d_idx,
+                    slot_in_dedup,
+                });
+            }
+        }
+
+        let n_dedup = dedup.len();
+        let n_workers = self.threads().min(n_dedup);
         let mut guard = ScratchGuard::checkout(&self.scratch_pool, &self.model, n_workers);
         let next_idx = AtomicUsize::new(0);
 
         let per_worker: Result<Vec<Vec<(usize, FlatTaskResult)>>, SearchError> =
-            self.pool.install(|| {
+            self.pool_ref().install(|| {
                 guard
                     .scratches
                     .par_iter_mut()
                     .map(|scratch| {
-                        let mut local = Vec::with_capacity((n_tasks / n_workers) + 4);
+                        let mut local = Vec::with_capacity((n_dedup / n_workers) + 4);
                         loop {
                             check_cancel(cancel)?;
                             let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                            if idx >= n_tasks {
+                            if idx >= n_dedup {
                                 break;
                             }
-                            let task = &tasks[idx];
+                            let task = &dedup[idx];
                             let sub_n = task.sub_len as usize;
-                            let sub_arg: &[CubeState] = if self.mode.is_cubeful() {
+                            let sub_arg: &[CubeState] = if is_cubeful {
                                 &task.sub_cubes[..sub_n]
                             } else {
                                 &[]
@@ -2012,9 +2213,8 @@ impl Engine {
                             )?;
                             let mut res = FlatTaskResult::default();
                             for s_i in 0..sub_n {
-                                let m = task.sub_map[s_i] as usize;
-                                res.vals[m] = flip_scalar(self.mode, opp_v[s_i]);
-                                res.secs[m] = -opp_s[s_i];
+                                res.vals[s_i] = flip_scalar(self.mode, opp_v[s_i]);
+                                res.secs[s_i] = -opp_s[s_i];
                             }
                             local.push((idx, res));
                         }
@@ -2024,11 +2224,26 @@ impl Engine {
             });
 
         let batches = per_worker?;
-        let mut out = vec![FlatTaskResult::default(); n_tasks];
+        let mut dedup_results = vec![FlatTaskResult::default(); n_dedup];
         for batch in batches {
             for (idx, res) in batch {
-                out[idx] = res;
+                dedup_results[idx] = res;
             }
+        }
+
+        let mut out = vec![FlatTaskResult::default(); n_tasks];
+        for (orig_idx, task) in tasks.iter().enumerate() {
+            let rm = remaps[orig_idx];
+            let dres = &dedup_results[rm.dedup_idx];
+            let sub_n = task.sub_len as usize;
+            let mut res = FlatTaskResult::default();
+            for s_i in 0..sub_n {
+                let m = task.sub_map[s_i] as usize;
+                let d_slot = rm.slot_in_dedup[s_i] as usize;
+                res.vals[m] = dres.vals[d_slot];
+                res.secs[m] = dres.secs[d_slot];
+            }
+            out[orig_idx] = res;
         }
         Ok(out)
     }
@@ -2350,6 +2565,243 @@ impl Engine {
         }
     }
 
+    /// Batched 0-ply static evaluation from each board's `board.turn` view.
+    ///
+    /// Runs a single batched `Model::forward_batch` across all non-terminal / non-bearoff
+    /// boards while matching [`Self::value`] bit-for-bit (0-ULP) for every mode.
+    pub fn value_batch(
+        &self,
+        boards: &[BoardState],
+        cube: Option<CubeState>,
+        is_cube_action: bool,
+        scratch: &mut SearchScratch,
+    ) -> Result<Vec<f32>, SearchError> {
+        let cube = self.require_cube(cube)?;
+        let n = boards.len();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let mut out = vec![0.0f32; n];
+        match self.mode {
+            EngineMode::Cubeful => {
+                let c = cube.expect("Cubeful requires cube");
+                const STRIDE: usize = BASE_FEATURES_196 + 4;
+                let mut feats = vec![0.0f32; n * STRIDE];
+                let ica = if is_cube_action { 1.0f32 } else { 0.0f32 };
+                for (i, b) in boards.iter().enumerate() {
+                    let row = &mut feats[i * STRIDE..(i + 1) * STRIDE];
+                    let base: &mut [f32; NUM_FEATURES_196] =
+                        (&mut row[..NUM_FEATURES_196]).try_into().unwrap();
+                    encode_state(b, base);
+                    let persp = c.persp_for(b.turn) as usize;
+                    row[BASE_FEATURES_196 + persp] = 1.0;
+                    row[BASE_FEATURES_196 + 3] = ica;
+                }
+                self.model
+                    .forward_batch(&feats, STRIDE, n, &mut out, &mut scratch.eval);
+                if self.config.clamp_cubeful_leaves {
+                    let gc = c.gammons_count();
+                    for (i, slot) in out.iter_mut().enumerate() {
+                        let base = &feats[i * STRIDE..i * STRIDE + BASE_FEATURES_196];
+                        *slot = clamp_cubeful_leaf(*slot as f64, base, gc) as f32;
+                    }
+                }
+                Ok(out)
+            }
+            EngineMode::Prob | EngineMode::Equity => {
+                let mut nn_indices = Vec::with_capacity(n);
+                let mut feats = Vec::with_capacity(n * BASE_FEATURES_196);
+                for (i, b) in boards.iter().enumerate() {
+                    if b.is_game_over() {
+                        out[i] = leaf_post_cube_single(
+                            &self.model,
+                            self.mode,
+                            b,
+                            None,
+                            None,
+                            &self.config,
+                            &mut scratch.eval,
+                            &mut scratch.bearoff,
+                        ) as f32;
+                    } else {
+                        nn_indices.push(i);
+                        let off = feats.len();
+                        feats.resize(off + BASE_FEATURES_196, 0.0);
+                        let row: &mut [f32; NUM_FEATURES_196] =
+                            (&mut feats[off..off + NUM_FEATURES_196])
+                                .try_into()
+                                .unwrap();
+                        encode_state(b, row);
+                    }
+                }
+                let m = nn_indices.len();
+                if m > 0 {
+                    let mut raw = vec![0.0f32; m];
+                    self.model
+                        .forward_batch(&feats, BASE_FEATURES_196, m, &mut raw, &mut scratch.eval);
+                    for (j, &idx) in nn_indices.iter().enumerate() {
+                        out[idx] = raw[j];
+                    }
+                }
+                Ok(out)
+            }
+            EngineMode::Prob5 => {
+                let bo = if self.config.prob5_bearoff {
+                    self.bearoff_ref()
+                } else {
+                    None
+                };
+                let mut nn_indices = Vec::with_capacity(n);
+                let mut feats = Vec::with_capacity(n * BASE_FEATURES_196);
+                for (i, b) in boards.iter().enumerate() {
+                    if b.is_game_over() {
+                        out[i] = leaf_post_cube_single(
+                            &self.model,
+                            self.mode,
+                            b,
+                            None,
+                            bo,
+                            &self.config,
+                            &mut scratch.eval,
+                            &mut scratch.bearoff,
+                        ) as f32;
+                        continue;
+                    }
+                    if let Some(bo) = bo {
+                        if bo.exact_tier(b, false) == BearoffTier::TwoSided {
+                            if let Some(p0) = bo.ts_win_prob(b) {
+                                out[i] = (2.0 * p0 - 1.0) as f32;
+                                continue;
+                            }
+                        } else if let Some(p) = bo.exact_probs5(b) {
+                            out[i] = bgc_jan_cubeless_equity(&p) as f32;
+                            continue;
+                        }
+                    }
+                    nn_indices.push(i);
+                    let off = feats.len();
+                    feats.resize(off + BASE_FEATURES_196, 0.0);
+                    let row: &mut [f32; NUM_FEATURES_196] =
+                        (&mut feats[off..off + NUM_FEATURES_196])
+                            .try_into()
+                            .unwrap();
+                    encode_state(b, row);
+                }
+                let m = nn_indices.len();
+                if m > 0 {
+                    let mut raw = vec![0.0f32; m * 5];
+                    self.model
+                        .forward_batch(&feats, BASE_FEATURES_196, m, &mut raw, &mut scratch.eval);
+                    for (j, &idx) in nn_indices.iter().enumerate() {
+                        let r5 = [
+                            raw[j * 5],
+                            raw[j * 5 + 1],
+                            raw[j * 5 + 2],
+                            raw[j * 5 + 3],
+                            raw[j * 5 + 4],
+                        ];
+                        let sanity = if self.config.board_sanity {
+                            Some(&feats[j * BASE_FEATURES_196..(j + 1) * BASE_FEATURES_196])
+                        } else {
+                            None
+                        };
+                        out[idx] = prob5_postprocess(r5, sanity).1;
+                    }
+                }
+                Ok(out)
+            }
+            EngineMode::Prob5Jan => {
+                let c = cube.expect("Prob5Jan requires cube");
+                let bo = self.bearoff_ref();
+                let mut nn_indices = Vec::with_capacity(n);
+                let mut feats = Vec::with_capacity(n * BASE_FEATURES_196);
+                for (i, b) in boards.iter().enumerate() {
+                    if b.is_game_over() {
+                        out[i] = leaf_post_cube_single(
+                            &self.model,
+                            self.mode,
+                            b,
+                            Some(c),
+                            bo,
+                            &self.config,
+                            &mut scratch.eval,
+                            &mut scratch.bearoff,
+                        ) as f32;
+                        continue;
+                    }
+                    if let Some(bo) = bo {
+                        let persp = c.persp_for(b.turn);
+                        let tier = bo.exact_tier(b, self.config.bearoff_hazard);
+                        if tier != BearoffTier::None {
+                            if let Some(v) = bo.race_equity(
+                                b,
+                                persp,
+                                false,
+                                self.config.bearoff_hazard,
+                                &mut scratch.bearoff,
+                            ) {
+                                out[i] = v as f32;
+                                continue;
+                            }
+                        } else if let Some(p) = bo.exact_probs5(b) {
+                            out[i] = bgc_jan_equity(
+                                &p,
+                                persp_to_c(persp),
+                                self.config.janowski_x,
+                                c.jacoby,
+                            ) as f32;
+                            continue;
+                        }
+                    }
+                    nn_indices.push(i);
+                    let off = feats.len();
+                    feats.resize(off + BASE_FEATURES_196, 0.0);
+                    let row: &mut [f32; NUM_FEATURES_196] =
+                        (&mut feats[off..off + NUM_FEATURES_196])
+                            .try_into()
+                            .unwrap();
+                    encode_state(b, row);
+                }
+                let m = nn_indices.len();
+                if m > 0 {
+                    let mut raw = vec![0.0f32; m * 5];
+                    self.model
+                        .forward_batch(&feats, BASE_FEATURES_196, m, &mut raw, &mut scratch.eval);
+                    for (j, &idx) in nn_indices.iter().enumerate() {
+                        let r5 = [
+                            raw[j * 5],
+                            raw[j * 5 + 1],
+                            raw[j * 5 + 2],
+                            raw[j * 5 + 3],
+                            raw[j * 5 + 4],
+                        ];
+                        let sanity = if self.config.board_sanity {
+                            Some(&feats[j * BASE_FEATURES_196..(j + 1) * BASE_FEATURES_196])
+                        } else {
+                            None
+                        };
+                        let (clamped, _) = prob5_postprocess(r5, sanity);
+                        let p = [
+                            clamped[0] as f64,
+                            clamped[1] as f64,
+                            clamped[2] as f64,
+                            clamped[3] as f64,
+                            clamped[4] as f64,
+                        ];
+                        let persp = c.persp_for(boards[idx].turn);
+                        out[idx] = bgc_jan_equity(
+                            &p,
+                            persp_to_c(persp),
+                            self.config.janowski_x,
+                            c.jacoby,
+                        ) as f32;
+                    }
+                }
+                Ok(out)
+            }
+        }
+    }
+
     /// 0-ply `prob5` probabilities and cubeless equity (matching `bgc_value_prob5`).
     pub fn value_prob5(
         &self,
@@ -2434,6 +2886,8 @@ impl Engine {
             self.config.board_sanity,
             eval,
             &mut depth_scratch.leaves.raw_out,
+            &mut depth_scratch.leaves.compact_feats,
+            &mut depth_scratch.leaves.compact_idx,
             &mut depth_scratch.prob5_vecs,
             &mut depth_scratch.prob5_bo_handled,
         );
@@ -2530,6 +2984,8 @@ impl Engine {
             self.config.board_sanity,
             &mut scratch.eval,
             &mut d1.leaves.raw_out,
+            &mut d1.leaves.compact_feats,
+            &mut d1.leaves.compact_idx,
             &mut d1.prob5_vecs,
             &mut d1.prob5_bo_handled,
         );
@@ -2600,7 +3056,7 @@ impl Engine {
                 let mut guard = ScratchGuard::checkout(&self.scratch_pool, &self.model, n_workers);
                 let next_idx = AtomicUsize::new(0);
                 let unique_boards = &d1.expand.unique_boards;
-                let worker_results: Vec<Vec<(usize, [f64; 5])>> = self.pool.install(|| {
+                let worker_results: Vec<Vec<(usize, [f64; 5])>> = self.pool_ref().install(|| {
                     guard
                         .scratches
                         .par_iter_mut()
@@ -2930,7 +3386,8 @@ impl Engine {
         F: FnMut(DepthUpdate),
     {
         check_cancel(Some(cancel))?;
-        let mut scratch = self.new_scratch();
+        let mut scratch_guard = SearchScratchGuard::checkout(&self.search_scratch_pool, &self.model);
+        let scratch = scratch_guard.get_mut();
         match preset {
             AnalysisPreset::Analysis1Ply => {
                 let moves1 = self.analyze_moves_impl(
@@ -2942,7 +3399,7 @@ impl Engine {
                     MoveFilter::ALL,
                     None,
                     Some(cancel),
-                    &mut scratch,
+                    scratch,
                 )?;
                 check_cancel(Some(cancel))?;
                 on_depth(DepthUpdate {
@@ -2962,7 +3419,7 @@ impl Engine {
                     preset.level1_filter(),
                     None,
                     Some(cancel),
-                    &mut scratch,
+                    scratch,
                 )?;
                 check_cancel(Some(cancel))?;
                 on_depth(DepthUpdate {
@@ -2996,7 +3453,7 @@ impl Engine {
                     MoveFilter::ALL,
                     None,
                     Some(cancel),
-                    &mut scratch,
+                    scratch,
                 )?;
                 check_cancel(Some(cancel))?;
                 on_depth(DepthUpdate {
@@ -3025,7 +3482,7 @@ impl Engine {
                     eff_preset.level1_filter(),
                     Some((&prior_scores, &prior_sec)),
                     Some(cancel),
-                    &mut scratch,
+                    scratch,
                 )?;
                 check_cancel(Some(cancel))?;
                 on_depth(DepthUpdate {
@@ -3423,7 +3880,7 @@ impl Engine {
         };
 
         type BatchOut = Vec<(usize, (f64, f64))>;
-        let batches: Result<Vec<BatchOut>, SearchError> = self.pool.install(|| {
+        let batches: Result<Vec<BatchOut>, SearchError> = self.pool_ref().install(|| {
             guard
                 .scratches
                 .par_iter_mut()
@@ -3536,7 +3993,7 @@ impl Engine {
             let mut guard = ScratchGuard::checkout(&self.scratch_pool, &self.model, n_workers);
             let next_idx = AtomicUsize::new(0);
             let batches: Result<Vec<Vec<(usize, BuiltCand)>>, SearchError> =
-                self.pool.install(|| {
+                self.pool_ref().install(|| {
                     guard
                         .scratches
                         .par_iter_mut()
@@ -3792,7 +4249,8 @@ impl Engine {
         F: FnMut(DepthUpdate),
     {
         check_cancel(Some(cancel))?;
-        let mut scratch = self.new_scratch();
+        let mut scratch_guard = SearchScratchGuard::checkout(&self.search_scratch_pool, &self.model);
+        let scratch = scratch_guard.get_mut();
         match preset {
             AnalysisPreset::Analysis1Ply => {
                 let ev1 = self.analyze_cube_impl(
@@ -3801,7 +4259,7 @@ impl Engine {
                     1,
                     [MoveFilter::ALL; 2],
                     Some(cancel),
-                    &mut scratch,
+                    scratch,
                 )?;
                 check_cancel(Some(cancel))?;
                 on_depth(DepthUpdate {
@@ -3818,7 +4276,7 @@ impl Engine {
                     2,
                     preset.inner_filters(),
                     Some(cancel),
-                    &mut scratch,
+                    scratch,
                 )?;
                 check_cancel(Some(cancel))?;
                 on_depth(DepthUpdate {
@@ -3835,7 +4293,7 @@ impl Engine {
                     1,
                     [MoveFilter::ALL; 2],
                     Some(cancel),
-                    &mut scratch,
+                    scratch,
                 )?;
                 check_cancel(Some(cancel))?;
                 on_depth(DepthUpdate {
@@ -3850,7 +4308,7 @@ impl Engine {
                     2,
                     preset.inner_filters(),
                     Some(cancel),
-                    &mut scratch,
+                    scratch,
                 )?;
                 check_cancel(Some(cancel))?;
                 on_depth(DepthUpdate {
@@ -3867,7 +4325,7 @@ impl Engine {
                     1,
                     [MoveFilter::ALL; 2],
                     Some(cancel),
-                    &mut scratch,
+                    scratch,
                 )?;
                 check_cancel(Some(cancel))?;
                 on_depth(DepthUpdate {
@@ -3882,7 +4340,7 @@ impl Engine {
                     2,
                     AnalysisPreset::Analysis2Ply.inner_filters(),
                     Some(cancel),
-                    &mut scratch,
+                    scratch,
                 )?;
                 check_cancel(Some(cancel))?;
                 on_depth(DepthUpdate {
@@ -3897,7 +4355,7 @@ impl Engine {
                     3,
                     preset.inner_filters(),
                     Some(cancel),
-                    &mut scratch,
+                    scratch,
                 )?;
                 check_cancel(Some(cancel))?;
                 on_depth(DepthUpdate {
