@@ -32,6 +32,8 @@ Usage mirrors ``train_batch.py``::
 import os
 if "OMP_NUM_THREADS" not in os.environ:
     os.environ["OMP_NUM_THREADS"] = "1"
+if "VECLIB_MAXIMUM_THREADS" not in os.environ:
+    os.environ["VECLIB_MAXIMUM_THREADS"] = "1"
 
 import argparse
 import atexit
@@ -63,13 +65,15 @@ from encoding import (
 from model import (ProbNetwork, prob5_to_equity, prob5_postprocess,
                    suggested_depth_expand_eps)
 import row_transport
-from c_api.puretd_py import BACKENDS as CAPI_BACKENDS
+from c_api.puretd_py import BACKENDS as CAPI_BACKENDS, PLAY_BACKEND as DEFAULT_C_COLLECT_BACKEND
 from cuda_graph_step import (ENV as GRAPH_ENV, GraphedTrainStep, StepSpec,
                              env_explicit as graph_env_explicit,
                              env_label as graph_env_label,
                              mode_from_env, resolve_mode as resolve_graph_mode)
 from trainer import (DEFAULT_MAX_EPISODE_PLIES, CCollectUnavailable,
-                     _CWeights, c_collect_library, c_collect_tmpdir)
+                     _CWeights, build_optimizer, c_collect_library,
+                     c_collect_tmpdir, set_macos_qos_user_initiated)
+set_macos_qos_user_initiated()
 from train_cli import parse_hidden_sizes, resolve_save_path
 from pool_guard import (PoolWatch, WorkerDied, announce_restart,
                         max_pool_restarts, shutdown_pool, GuardedPool)
@@ -614,7 +618,9 @@ def _collect_worker(args):
     episodes in C instead (--c-collect). With a slab in it the result is
     a row_transport.SlabRows (BG_COLLECT_SHM)."""
     os.environ["OMP_NUM_THREADS"] = "1"
+    os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "1")
     torch.set_num_threads(1)
+    set_macos_qos_user_initiated()
 
     (state_dict, hidden_sizes, input_size, activation, encoder_name,
      raw_logits, num_episodes, seed, oneply, oneply_device, max_plies) = args
@@ -891,7 +897,9 @@ def _vectorized_collect_worker(args):
     """Worker subprocess: drive `batch_games` episodes in lockstep, one
     fused forward per step."""
     os.environ["OMP_NUM_THREADS"] = "1"
+    os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "1")
     torch.set_num_threads(1)
+    set_macos_qos_user_initiated()
 
     # Arity must stay in sync with `_build_vec_args` in train().
     (state_dict, hidden_sizes, input_size, activation, encoder_name,
@@ -1044,8 +1052,7 @@ def _make_loss_fn(raw_logits: bool, use_mse: bool, weights: torch.Tensor):
         per_output = F.binary_cross_entropy
 
     def loss_fn(pred, yb):
-        per_out = torch.stack([per_output(pred[:, j], yb[:, j])
-                               for j in range(NUM_OUTPUTS)])
+        per_out = per_output(pred, yb, reduction="none").mean(dim=0)
         return (per_out * weights).mean(), per_out
     return loss_fn
 
@@ -1086,7 +1093,7 @@ def train(
     vectorized_shared_context: Optional[bool] = None,
     gpu_eval_servers: Optional[int] = None,
     c_collect: bool = False,
-    c_collect_backend: str = "simd",
+    c_collect_backend: str = DEFAULT_C_COLLECT_BACKEND,
     metrics_out: Optional[dict] = None,
     c_collect_auto: bool = False,
     max_episode_plies: int = DEFAULT_MAX_EPISODE_PLIES,
@@ -1142,7 +1149,9 @@ def train(
     BG_ROUND_PHASES=1 one dict of phase seconds per round
     ("round_phases").
     """
-    optimizer = torch.optim.Adam(net.parameters(), lr=lr)
+    optimizer = build_optimizer(
+        torch.optim.Adam, net.parameters(), lr=lr, device=device,
+    )
     if net.raw_logits:
         loss_name = "BCEWithLogits"
     elif use_mse:
@@ -2592,7 +2601,7 @@ def main():
                               "collector. --python-api "
                               "is the same flag (play_models.py's name).")
     g_train.add_argument("--c-collect-backend", choices=CAPI_BACKENDS,
-                         default="simd",
+                         default=DEFAULT_C_COLLECT_BACKEND,
                          help="libpuretd_<backend>.so the C collection "
                               "workers load (c_api/build.sh <backend>).")
     g_train.add_argument("--gpu-eval-servers", type=int, default=None,

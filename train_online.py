@@ -25,6 +25,8 @@ Examples:
 import os
 if "OMP_NUM_THREADS" not in os.environ:
     os.environ["OMP_NUM_THREADS"] = "1"
+if "VECLIB_MAXIMUM_THREADS" not in os.environ:
+    os.environ["VECLIB_MAXIMUM_THREADS"] = "1"
 
 import argparse
 import time

@@ -17,6 +17,7 @@ callers.
 """
 
 import atexit
+import ctypes
 import math
 import multiprocessing as mp
 import os
@@ -32,6 +33,7 @@ import torch
 
 from agents import Agent
 from backgammon_engine import BoardState, opening_roll, switch_turn
+from c_api.puretd_py import PLAY_BACKEND as DEFAULT_C_COLLECT_BACKEND
 from cuda_graph_step import (ENV as GRAPH_ENV, GraphedTrainStep, mode_from_env,
                              env_explicit as graph_env_explicit,
                              env_label as graph_env_label,
@@ -542,7 +544,9 @@ def _collect_worker(args):
     in Trainer.train.
     """
     os.environ["OMP_NUM_THREADS"] = "1"
+    os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "1")
     torch.set_num_threads(1)
+    set_macos_qos_user_initiated()
 
     (state_dict, hidden_sizes, input_size, output_mode, encoder_name,
      activation, mode, num_episodes, seed, oneply, oneply_acting,
@@ -629,6 +633,42 @@ def _unique_ckpt_path(path: str) -> str:
     return f"{root}_r{n}{ext}"
 
 
+def set_macos_qos_user_initiated() -> None:
+    """Hint macOS to schedule the calling thread on a Performance core
+    (QOS_CLASS_USER_INITIATED = 0x19). No-op on non-Darwin platforms."""
+    if sys.platform != "darwin":
+        return
+    try:
+        libc = ctypes.CDLL(None)
+        libc.pthread_set_qos_class_self_np.argtypes = [ctypes.c_uint, ctypes.c_int]
+        libc.pthread_set_qos_class_self_np.restype = ctypes.c_int
+        libc.pthread_set_qos_class_self_np(0x19, 0)
+    except (OSError, AttributeError):
+        pass
+
+
+def build_optimizer(
+    optimizer_cls: type,
+    params,
+    lr: float,
+    device,
+    optimizer_kwargs: Optional[dict] = None,
+):
+    """Build optimizer, enabling fused Adam on CPU where supported (bitwise
+    identical to unfused Adam on CPU, ~25-42% faster on Apple Silicon)."""
+    kwargs = dict(optimizer_kwargs or {})
+    if (
+        optimizer_cls is torch.optim.Adam
+        and "fused" not in kwargs
+        and torch.device(device).type == "cpu"
+    ):
+        try:
+            return optimizer_cls(params, lr=lr, fused=True, **kwargs)
+        except (TypeError, RuntimeError):
+            pass
+    return optimizer_cls(params, lr=lr, **kwargs)
+
+
 class Trainer:
     """Owns the optimizer and training loop. Agents play and collect
     without one.
@@ -651,8 +691,12 @@ class Trainer:
             grad_clip: max gradient norm. None disables clipping.
         """
         self.agent = agent
-        self.optimizer = optimizer_cls(
-            agent.network.parameters(), lr=lr, **(optimizer_kwargs or {}),
+        self.optimizer = build_optimizer(
+            optimizer_cls,
+            agent.network.parameters(),
+            lr=lr,
+            device=getattr(agent, "device", "cpu"),
+            optimizer_kwargs=optimizer_kwargs,
         )
         self.grad_clip = grad_clip
 
@@ -753,7 +797,7 @@ class Trainer:
         vectorized_auto: bool = False,
         train_params: Optional[dict] = None,
         c_collect: bool = False,
-        c_collect_backend: str = "simd",
+        c_collect_backend: str = DEFAULT_C_COLLECT_BACKEND,
         c_collect_auto: bool = False,
     ) -> List[float]:
         """Round-based batch TD(0). A round collects

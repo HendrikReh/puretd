@@ -85,8 +85,14 @@ class _LazyP:
 
 P = _LazyP()
 
+import platform
+
+_PLAY_BACKEND = (
+    "neon" if platform.machine().lower() in ("arm64", "aarch64") else "simd"
+)
 _env_b = (os.environ.get("CCOLLECT_BACKENDS") or os.environ.get("CAPI_BACKENDS")
-          or ("ref,simd" if os.environ.get("BG_TESTS_SLOW") == "1" else "simd")).strip()
+          or (f"ref,{_PLAY_BACKEND}" if os.environ.get("BG_TESTS_SLOW") == "1"
+              else _PLAY_BACKEND)).strip()
 BACKENDS = [b for b in _env_b.split(",")
             if b and os.path.isfile(os.path.join(CAPI, f"backend_{b}.build.sh"))]
 

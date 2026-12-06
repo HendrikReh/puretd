@@ -4,6 +4,7 @@ members = [
     "puretd-sys",
     "puretd-nn",
     "puretd-search",
+    "puretd-capi-neon",
 ]
 exclude = [
     "puretd-py",

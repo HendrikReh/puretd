@@ -51,7 +51,7 @@ pub enum Activation {
 }
 
 impl Activation {
-    fn from_i32(v: i32) -> Result<Self, BgnvError> {
+    pub fn from_i32(v: i32) -> Result<Self, BgnvError> {
         match v {
             0 => Ok(Self::Relu),
             1 => Ok(Self::Sigmoid),
@@ -78,7 +78,7 @@ pub enum OutputMode {
 }
 
 impl OutputMode {
-    fn from_i32(v: i32) -> Result<Self, BgnvError> {
+    pub fn from_i32(v: i32) -> Result<Self, BgnvError> {
         match v {
             0 => Ok(Self::Probability),
             1 => Ok(Self::Equity),
@@ -564,6 +564,103 @@ impl Model {
         })
     }
 
+    /// Construct a `Model` directly from raw layer weights and biases without
+    /// requiring a BGNV v2 encoder name (used by the C API `neon` backend so
+    /// legacy format-1 files and arbitrary input widths are supported).
+    pub fn from_raw_layers(
+        input_size: usize,
+        activation: Activation,
+        output_mode: OutputMode,
+        hidden_sizes: Vec<usize>,
+        weights_rm: &[&[f32]],
+        biases: &[&[f32]],
+    ) -> Result<Self, BgnvError> {
+        if input_size == 0 {
+            return Err(BgnvError::InvalidHeader(
+                "bad input_size=0 (must be > 0)".to_string(),
+            ));
+        }
+        if hidden_sizes.is_empty() || hidden_sizes.len() > MAX_HIDDEN_LAYERS {
+            return Err(BgnvError::InvalidHeader(format!(
+                "bad num_hidden={} (expected 1..={MAX_HIDDEN_LAYERS})",
+                hidden_sizes.len()
+            )));
+        }
+        let out_dim = output_mode.output_dim();
+        let total = hidden_sizes.len() + 1;
+        if weights_rm.len() != total || biases.len() != total {
+            return Err(BgnvError::InvalidHeader(
+                "weight/bias layer count mismatch".to_string(),
+            ));
+        }
+
+        let mut layers = Vec::with_capacity(total);
+        let mut prev_dim = input_size;
+        let mut max_dim = input_size;
+        let mut max_padded_dim = input_size.div_ceil(PANEL_WIDTH) * PANEL_WIDTH;
+
+        for (i, &layer_out) in hidden_sizes
+            .iter()
+            .chain(std::iter::once(&out_dim))
+            .enumerate()
+        {
+            if layer_out == 0 {
+                return Err(BgnvError::InvalidHeader(format!(
+                    "bad layer_out=0 at layer {i} (must be > 0)"
+                )));
+            }
+            let expected_w = layer_out.checked_mul(prev_dim).ok_or_else(|| {
+                BgnvError::InvalidHeader(format!(
+                    "layer {i} weight size overflow ({layer_out} x {prev_dim})"
+                ))
+            })?;
+            if weights_rm[i].len() != expected_w || biases[i].len() != layer_out {
+                return Err(BgnvError::InvalidHeader(format!(
+                    "layer {i} slice length mismatch (got w={}, b={}, expected w={expected_w}, b={layer_out})",
+                    weights_rm[i].len(),
+                    biases[i].len()
+                )));
+            }
+            let layer = Layer::from_row_major(prev_dim, layer_out, weights_rm[i], biases[i]);
+            max_dim = max_dim.max(layer_out);
+            max_padded_dim = max_padded_dim.max(layer.out_dim_padded);
+            layers.push(layer);
+            prev_dim = layer_out;
+        }
+
+        let kind = match output_mode {
+            OutputMode::Probability => EngineKind::Prob,
+            OutputMode::Prob5 => EngineKind::Prob5,
+            OutputMode::Equity => {
+                if input_size == BASE_FEATURES_196 + CUBE_FEATURES {
+                    EngineKind::Cubeful
+                } else {
+                    EngineKind::Equity
+                }
+            }
+        };
+        let (base_input_size, cube_cols) = if kind == EngineKind::Cubeful {
+            (BASE_FEATURES_196, CUBE_FEATURES)
+        } else {
+            (input_size, 0)
+        };
+
+        Ok(Self {
+            format_version: BGNV_FORMAT_VERSION,
+            encoder_name: String::new(),
+            kind,
+            base_input_size,
+            cube_cols,
+            input_size,
+            activation,
+            output_mode,
+            hidden_sizes,
+            layers,
+            max_dim,
+            max_padded_dim,
+        })
+    }
+
     #[inline]
     pub fn format_version(&self) -> i32 {
         self.format_version
@@ -750,5 +847,88 @@ impl<'a> ByteCursor<'a> {
             out.push(f32::from_le_bytes(*chunk));
         }
         Some(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_raw_layers_builds_all_kinds_and_validates_shapes() {
+        // 200-input Equity -> Cubeful (196 base + 4 cube cols)
+        let w0 = vec![0.1f32; 32 * 200];
+        let b0 = vec![0.0f32; 32];
+        let w1 = vec![0.2f32; 32];
+        let b1 = vec![0.0f32; 1];
+        let m = Model::from_raw_layers(
+            200,
+            Activation::Relu,
+            OutputMode::Equity,
+            vec![32],
+            &[&w0, &w1],
+            &[&b0, &b1],
+        )
+        .unwrap();
+        assert_eq!(m.kind(), EngineKind::Cubeful);
+        assert_eq!(m.base_input_size(), BASE_FEATURES_196);
+        assert_eq!(m.cube_cols(), CUBE_FEATURES);
+
+        // Arbitrary width Prob5 -> Prob5 with 0 cube cols
+        let pw0 = vec![0.0f32; 16 * 50];
+        let pb0 = vec![0.0f32; 16];
+        let pw1 = vec![0.0f32; 5 * 16];
+        let pb1 = vec![0.0f32; 5];
+        let pm = Model::from_raw_layers(
+            50,
+            Activation::Sigmoid,
+            OutputMode::Prob5,
+            vec![16],
+            &[&pw0, &pw1],
+            &[&pb0, &pb1],
+        )
+        .unwrap();
+        assert_eq!(pm.kind(), EngineKind::Prob5);
+        assert_eq!(pm.input_size(), 50);
+        assert_eq!(pm.output_dim(), 5);
+        assert_eq!(pm.cube_cols(), 0);
+
+        // Error cases
+        assert!(Model::from_raw_layers(
+            0,
+            Activation::Relu,
+            OutputMode::Equity,
+            vec![16],
+            &[&w0, &w1],
+            &[&b0, &b1]
+        )
+        .is_err());
+        assert!(Model::from_raw_layers(
+            200,
+            Activation::Relu,
+            OutputMode::Equity,
+            vec![],
+            &[&w1],
+            &[&b1]
+        )
+        .is_err());
+        assert!(Model::from_raw_layers(
+            200,
+            Activation::Relu,
+            OutputMode::Equity,
+            vec![32],
+            &[&w0],
+            &[&b0, &b1]
+        )
+        .is_err());
+        assert!(Model::from_raw_layers(
+            200,
+            Activation::Relu,
+            OutputMode::Equity,
+            vec![32],
+            &[&w0[..10], &w1],
+            &[&b0, &b1]
+        )
+        .is_err());
     }
 }
