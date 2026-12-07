@@ -427,7 +427,7 @@ def test_distill_exit_bank_targets_weights_cosine_and_metrics(tmp_path):
 
 def test_mlx_trainer_lazy_import_and_signatures():
     """mlx_trainer must import without touching Metal and expose grad_clip & MlxDistillTrainer."""
-    import mlx_trainer as MT
+    from puretd.training import mlx_trainer as MT
 
     sig_p5 = inspect.signature(MT.MlxProb5Trainer.__init__)
     assert "grad_clip" in sig_p5.parameters
@@ -491,7 +491,7 @@ def test_distill_mlx_matches_cpu_parity(tmp_path, kind, schedule):
 
 @pytest.mark.skipif(not _HAS_MLX, reason="MLX Metal GPU unavailable in sandbox")
 def test_mlx_prob5_grad_clip_matches_pytorch():
-    from mlx_trainer import MlxProb5Trainer
+    from puretd.training.mlx_trainer import MlxProb5Trainer
 
     torch.manual_seed(55)
     net_pt = ProbNetwork(hidden_sizes=[32, 16])

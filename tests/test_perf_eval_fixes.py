@@ -20,7 +20,7 @@ if str(ROOT) not in sys.path:
 
 from experiments.head_to_head import variance as V
 from experiments.head_to_head import variance_external as VE
-import gpu_context
+from puretd.training import gpu_context
 import play_models as PM
 from tools import collect_positions as CP
 from tools.dashboard.advisor import build_advisor
@@ -629,7 +629,7 @@ def test_collect_positions_single_round_no_wave_barrier(monkeypatch, tmp_path):
     pytest.importorskip("torch")
     from concurrent.futures import Future
     import export_weights
-    import threaded_collect
+    from puretd.training import threaded_collect
     from tools.metrics_log import MetricsLogger
 
     submit_calls = []

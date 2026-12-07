@@ -53,7 +53,7 @@ def test_mlx_td_single_eval_and_summary_mode_parity(monkeypatch):
     supports resident to_device_pool(), and matches return_batch_losses=True
     when return_batch_losses=False."""
     import mlx.core as mx
-    from mlx_trainer import MlxTDTrainer
+    from puretd.training.mlx_trainer import MlxTDTrainer
 
     monkeypatch.setenv("BG_MLX_EVAL_EVERY", "4")
     torch.manual_seed(11)
@@ -127,7 +127,7 @@ def test_mlx_prob5_single_eval_and_summary_mode_parity(monkeypatch):
     """MlxProb5Trainer.train_round uses 1 mx.eval barrier per round and
     matches between return_batch_losses=True and False."""
     import mlx.core as mx
-    from mlx_trainer import MlxProb5Trainer
+    from puretd.training.mlx_trainer import MlxProb5Trainer
 
     monkeypatch.setenv("BG_MLX_EVAL_EVERY", "4")
     torch.manual_seed(23)
@@ -179,7 +179,7 @@ def test_mlx_distill_caches_dataset_and_single_eval(monkeypatch):
     """MlxDistillTrainer caches NumPy datasets across epochs, uses 1 mx.eval
     per train_epoch / evaluate, and compiled evaluate tracks updated weights."""
     import mlx.core as mx
-    from mlx_trainer import MlxDistillTrainer
+    from puretd.training.mlx_trainer import MlxDistillTrainer
 
     monkeypatch.setenv("BG_MLX_EVAL_EVERY", "4")
     torch.manual_seed(31)
@@ -243,7 +243,7 @@ def test_mlx_distill_caches_dataset_and_single_eval(monkeypatch):
 def test_mlx_teacher_labels_matches_pytorch(kind):
     """MLX GPU teacher labeling matches PyTorch CPU teacher_labels within fp32
     tolerance across ProbNetwork (raw_logits on/off) and TDNetwork modes."""
-    from mlx_trainer import mlx_teacher_labels
+    from puretd.training.mlx_trainer import mlx_teacher_labels
 
     torch.manual_seed(42)
     if kind == "prob5":
@@ -281,7 +281,7 @@ def test_mlx_teacher_labels_matches_pytorch(kind):
 def test_teacher_labels_mlx_falls_back_cleanly_to_cpu(monkeypatch):
     """When mlx_teacher_labels raises, teacher_labels(..., 'mlx') falls back
     to PyTorch CPU cleanly."""
-    import mlx_trainer
+    from puretd.training import mlx_trainer
 
     torch.manual_seed(5)
     net = TDNetwork(hidden_sizes=[16], output_mode="equity").eval()

@@ -22,8 +22,8 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 
 import export_weights
-import mlx_trainer
-import threaded_collect
+from puretd.training import mlx_trainer
+from puretd.training import threaded_collect
 import train_batch
 import train_prob5 as TP
 from c_api import puretd_py as P
@@ -111,7 +111,7 @@ def test_get_weights_memory_td_and_prob5_detached_and_monotonic():
 @pytest.mark.skipif(not _HAS_MLX, reason="MLX Metal GPU unavailable")
 def test_mlx_export_weights_memory_single_eval_and_matches_sync(monkeypatch):
     import mlx.core as mx
-    from mlx_trainer import MlxProb5Trainer, MlxTDTrainer
+    from puretd.training.mlx_trainer import MlxProb5Trainer, MlxTDTrainer
 
     torch.manual_seed(11)
     td = TDNetwork(
@@ -483,7 +483,7 @@ def test_mlx_threaded_skips_per_round_sync_and_async_checkpoints(tmp_path, monke
     """When in-memory weights are active on MLX + ThreadedCollector,
     sync_to_torch() is skipped on non-checkpoint rounds and only called on
     checkpoints + final exit; async checkpoints + resume sidecar flush cleanly."""
-    from mlx_trainer import MlxTDTrainer
+    from puretd.training.mlx_trainer import MlxTDTrainer
 
     sync_calls = 0
     orig_sync = MlxTDTrainer.sync_to_torch

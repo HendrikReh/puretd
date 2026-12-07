@@ -468,7 +468,7 @@ _WORKER_REMOTE = None
 # Shared-memory slot rows per in-flight game. A step larger than the
 # slot is split into chunked forwards (`_remote_forward`). Defined in
 # gpu_context so the VRAM preflight sizes the server from the same number.
-from gpu_context import SHARED_ROWS_PER_GAME as REMOTE_ROWS_PER_GAME  # noqa: E402
+from .gpu_context import SHARED_ROWS_PER_GAME as REMOTE_ROWS_PER_GAME  # noqa: E402
 
 
 def remote_max_rows(batch_games: int) -> int:
@@ -479,7 +479,7 @@ def remote_worker_init(handles):
     """Pool initializer for the shared-context collector. `handles` is one
     server's ClientHandles or an EvalServerGroup's GroupHandles."""
     global _WORKER_REMOTE
-    from gpu_eval_server import claim_slot
+    from .gpu_eval_server import claim_slot
     _WORKER_REMOTE = claim_slot(handles)
 
 

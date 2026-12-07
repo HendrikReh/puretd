@@ -39,7 +39,7 @@ import torch
 
 from test_c_api import _build, PROD_PROB5, REPO  # noqa: E402
 
-import row_transport  # noqa: E402
+from puretd.training import row_transport  # noqa: E402
 import train_prob5 as TP  # noqa: E402
 from model import ProbNetwork  # noqa: E402
 

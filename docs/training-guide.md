@@ -31,7 +31,7 @@ flowchart LR
     D -. "Every --save-every &\n--save-every-minutes" .-> E["Pure .pt Checkpoint +\nAtomic .resume.pt Sidecar"]
 ```
 
-1. **Collect:** 14 CPU threads share one immutable `Arc<Model>` in L2 cache (`threaded_collect.py` + `libpuretd_neon.so`) and play `4,000` self-play games per round.
+1. **Collect:** 14 CPU threads share one immutable `Arc<Model>` in L2 cache (`puretd/training/threaded_collect.py` + `libpuretd_neon.so`) and play `4,000` self-play games per round.
 2. **Backup:** Each turn's prediction is nudged toward the next turn's evaluation (anchored to exact terminal payoffs `±1 / ±2 / ±3` when games end).
 3. **Train:** The MLX Metal GPU (`--device mlx`) trains one shuffled epoch (`batch_size=256`) while `--pipeline-collect` overlaps round `N+1` CPU collection with round `N` GPU training.
 

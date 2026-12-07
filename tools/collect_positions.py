@@ -65,7 +65,7 @@ def check_game_mode(net, game_mode: str) -> None:
     if cubeful_net != (game_mode == "cubeful-money"):
         raise SystemExit(f"{game_mode} needs a {'cubeful' if not cubeful_net else 'plain'} encoder")
     if not is_p5:
-        from train_cli import build_mode
+        from puretd.training.train_cli import build_mode
         try:
             build_mode(game_mode).validate_agent(net)
         except ValueError as e:
@@ -147,7 +147,7 @@ def _worker(args):
             return _collect_one_episode(net, rng, encode_fn, gpe_fn, oneply=False, device="cpu")
     else:
         from td_agent import TDAgent
-        from train_cli import build_mode
+        from puretd.training.train_cli import build_mode
         from trainer import collect_episode
         agent = TDAgent(net, oneply=oneply)
         mode = build_mode(game_mode, jacoby=jacoby)
@@ -213,7 +213,7 @@ def _collect_via_c(
     """
     import numpy as np
     import export_weights
-    import threaded_collect
+    from puretd.training import threaded_collect
     from c_api.puretd_py import Engine
     from trainer import DEFAULT_MAX_EPISODE_PLIES
 
@@ -360,7 +360,7 @@ def main(argv=None):
     os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "1")
     import numpy as np
     from c_api import puretd_py as P
-    from gpu_context import physical_cores
+    from puretd.training.gpu_context import physical_cores
     from model import load_model
 
     if a.python_collect and a.c_collect:

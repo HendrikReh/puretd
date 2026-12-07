@@ -17,7 +17,7 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from gpu_eval_server import EvalServer, RemoteEvaluator, claim_slot
+from puretd.training.gpu_eval_server import EvalServer, RemoteEvaluator, claim_slot
 from model import TDNetwork
 
 N_FEAT = 196

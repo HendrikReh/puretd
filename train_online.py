@@ -27,7 +27,7 @@ import time
 import torch
 
 from td_agent import TDAgent
-from train_cli import (
+from puretd.training.train_cli import (
     add_common_args, apply_cubeful_money_upgrades, build_mode, build_network,
     eval_vs_random, resolve_save_path,
 )

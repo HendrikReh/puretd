@@ -56,10 +56,10 @@ from encoding import (
 )
 from model import (ProbNetwork, prob5_to_equity, prob5_postprocess,
                    suggested_depth_expand_eps)
-import row_transport
-import threaded_collect
+from puretd.training import row_transport
+from puretd.training import threaded_collect
 from c_api.puretd_py import BACKENDS as CAPI_BACKENDS, PLAY_BACKEND as DEFAULT_C_COLLECT_BACKEND
-from cuda_graph_step import (ENV as GRAPH_ENV, GraphedTrainStep, StepSpec,
+from puretd.training.cuda_graph_step import (ENV as GRAPH_ENV, GraphedTrainStep, StepSpec,
                              env_explicit as graph_env_explicit,
                              env_label as graph_env_label,
                              mode_from_env, resolve_mode as resolve_graph_mode)
@@ -72,8 +72,8 @@ from trainer import (DEFAULT_MAX_EPISODE_PLIES, AsyncCheckpointWriter,
                      set_macos_qos_user_initiated,
                      set_macos_qos_user_interactive, snapshot_model_payload)
 set_macos_qos_user_interactive()
-from train_cli import parse_hidden_sizes, resolve_save_path
-from pool_guard import (PoolWatch, WorkerDied, announce_restart,
+from puretd.training.train_cli import parse_hidden_sizes, resolve_save_path
+from puretd.training.pool_guard import (PoolWatch, WorkerDied, announce_restart,
                         max_pool_restarts, shutdown_pool, GuardedPool)
 from tools.metrics_log import (
     InterruptGuard, MetricsLogger, apply_torch_optimizer_state,
@@ -173,7 +173,7 @@ def _worker_init_gpu(handles):
     the pool must not recycle workers (no maxtasksperchild).
     """
     global _WORKER_REMOTE
-    from gpu_eval_server import claim_slot
+    from puretd.training.gpu_eval_server import claim_slot
     _WORKER_REMOTE = claim_slot(handles)   # one server, or a sharded group
 
 
@@ -1254,7 +1254,7 @@ def train(
         import export_weights
         from c_api.puretd_py import Engine, KIND_PROB5
         if will_use_inmem_threads:
-            from mlx_trainer import get_weights_memory
+            from puretd.training.mlx_trainer import get_weights_memory
             mw_probe = get_weights_memory(net)
             eng = threaded_collect._open_engine_from_memory(
                 mw_probe, c_collect_backend,
@@ -1334,7 +1334,7 @@ def train(
     # `collect_device` to the CPU below.
     vec_shared = False
     if vectorized_collect and device.startswith("cuda") and torch.cuda.is_available():
-        import gpu_context as _gc
+        from puretd.training import gpu_context as _gc
         if vectorized_shared_context is None:
             vectorized_shared_context = _gc.VEC_SHARED_CONTEXT_DEFAULT
         vec_shared = bool(vectorized_shared_context)
@@ -1489,9 +1489,9 @@ def train(
         elif not torch.cuda.is_available():
             print("  NOTE: --gpu-eval-server ignored (no CUDA device)")
         else:
-            from gpu_eval_server import EvalServerGroup
-            from vectorized_collect import remote_max_rows
-            import gpu_context as _gc2
+            from puretd.training.gpu_eval_server import EvalServerGroup
+            from puretd.training.vectorized_collect import remote_max_rows
+            from puretd.training import gpu_context as _gc2
             if _shared_server_spec is not None:
                 _spec = _shared_server_spec
                 _max_rows = remote_max_rows(vectorized_collect)
@@ -1763,7 +1763,7 @@ def train(
 
     mlx_trainer = None
     if mlx_active:
-        from mlx_trainer import MlxProb5Trainer
+        from puretd.training.mlx_trainer import MlxProb5Trainer
         mlx_trainer = MlxProb5Trainer(
             net, lr=lr, pw_weight=pw_weight, use_mse=use_mse,
             grad_clip=clip_val, amp_bf16=amp_bf16,
@@ -1810,7 +1810,7 @@ def train(
                     already_evaled=True,
                 )
             else:
-                from mlx_trainer import get_weights_memory
+                from puretd.training.mlx_trainer import get_weights_memory
                 mw = get_weights_memory(net)
             cached_mem_weights = (mw, weight_gen)
             return mw
@@ -2980,7 +2980,7 @@ def _build_network(args) -> ProbNetwork:
 
 # ── VRAM preflight for the vectorized GPU collector ───────────────────
 # Constants shared with trainer.py; documented in gpu_context.py.
-from gpu_context import (  # noqa: E402
+from puretd.training.gpu_context import (  # noqa: E402
     VEC_FALLBACK_PER_WORKER_BYTES as VEC_PER_WORKER_BYTES,
     VEC_MIN_WORKERS,
     VEC_RESERVE_BYTES,

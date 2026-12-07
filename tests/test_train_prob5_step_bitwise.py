@@ -31,9 +31,9 @@ import numpy as np
 import pytest
 import torch
 
-import cuda_graph_step
+from puretd.training import cuda_graph_step
 import train_prob5 as TP
-from cuda_graph_step import GraphedTrainStep, StepSpec
+from puretd.training.cuda_graph_step import GraphedTrainStep, StepSpec
 from model import ProbNetwork
 from test_c_api import _build, PROD_PROB5
 

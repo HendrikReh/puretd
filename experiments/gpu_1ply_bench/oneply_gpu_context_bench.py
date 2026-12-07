@@ -46,7 +46,7 @@ sys.path.insert(0, _REPO)
 
 import numpy as np  # noqa: E402
 
-from gpu_context import physical_cores  # noqa: E402
+from puretd.training.gpu_context import physical_cores  # noqa: E402
 
 PY = sys.executable
 ROUND_RE = re.compile(r"^Round\s+(\d+)/(\d+)")

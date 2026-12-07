@@ -2,18 +2,16 @@
 //! and truncated cubeful VR rollouts for PureTD.
 
 pub mod bearoff;
-pub mod bearoff_api;
-pub mod cache;
-pub mod engine;
-pub mod expand;
-pub mod leaves;
-pub mod match_engine;
-pub mod met;
+pub mod expectimax;
+pub mod match_play;
 pub mod parallel;
 pub mod rollout;
-pub mod rollout_rng;
-pub mod types;
-pub mod vr_match;
+
+// Preserve module paths used by downstream crates.
+pub use bearoff::lookup as bearoff_api;
+pub use expectimax::{cache, engine, expand, leaves, types};
+pub use match_play::{engine as match_engine, met};
+pub use rollout::{rng as rollout_rng, vr_match};
 
 pub use bearoff::{BearoffError, BearoffStore};
 pub use bearoff_api::{

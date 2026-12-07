@@ -22,8 +22,8 @@ import os
 import pytest
 import torch
 
-import cuda_graph_step
-from cuda_graph_step import GraphedTrainStep
+from puretd.training import cuda_graph_step
+from puretd.training.cuda_graph_step import GraphedTrainStep
 from model import TDNetwork
 from modes import CubefulMoneyMode, DMPMode
 from td_agent import TDAgent

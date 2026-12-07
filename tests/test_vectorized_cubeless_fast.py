@@ -16,7 +16,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from backgammon_engine import BoardState, get_legal_plays, switch_turn
 from model import TDNetwork
 from td_agent import TDAgent
-import vectorized_collect as V
+from puretd.training import vectorized_collect as V
 
 ATOL = 1e-6  # float32 round-off headroom
 

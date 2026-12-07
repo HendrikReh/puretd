@@ -26,7 +26,7 @@ from model import TDNetwork
 from modes import CubefulMoneyMode
 from td_agent import TDAgent
 import trainer as T
-import vectorized_collect as V
+from puretd.training import vectorized_collect as V
 
 
 def _net():
@@ -233,7 +233,7 @@ class TestTrainerWiring:
                             lambda *a, **kw: (64 << 30, 64 << 30))
         # The per-worker-context preflight also PROBES one worker's VRAM
         # in a spawned child. Stub it so this stays a no-GPU test.
-        import gpu_context as GC
+        from puretd.training import gpu_context as GC
         monkeypatch.setattr(GC, "probe_worker_vram",
                             lambda *a, **kw: 500 << 20)
 

@@ -38,8 +38,8 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO not in sys.path:
     sys.path.insert(0, REPO)
 
-import mlx_trainer
-import threaded_collect
+from puretd.training import mlx_trainer
+from puretd.training import threaded_collect
 import train_batch
 import train_online
 import train_prob5 as TP

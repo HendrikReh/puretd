@@ -121,7 +121,7 @@ WIDE_NET_WEIGHT_THRESHOLD_MB = 3.0
 def _host_core_counts() -> tuple[int, int]:
     """Return `(p_cores, total_physical_cores)` for Apple Silicon / host CPU."""
     try:
-        from gpu_context import p_cores as _p_cores, physical_cores as _phys_cores
+        from puretd.training.gpu_context import p_cores as _p_cores, physical_cores as _phys_cores
         total = max(1, int(_phys_cores()))
         p_cnt = max(1, min(int(_p_cores()), total))
         return p_cnt, total
@@ -1997,7 +1997,7 @@ def inspect_system(repo_root: Path, force: bool = False) -> dict[str, Any]:
                 "ok": mlx_ok,
                 "label": "MLX Metal GPU",
                 "detail": mlx_detail,
-                "path": str(repo_root / "mlx_trainer.py"),
+                "path": str(repo_root / "puretd" / "training" / "mlx_trainer.py"),
             },
             "libpuretd_neon": {
                 "ok": neon_ok,

@@ -19,7 +19,7 @@ import multiprocessing as mp
 import pytest
 import torch
 
-from pool_guard import GuardedPool, PoolWatch, WorkerDied, shutdown_pool
+from puretd.training.pool_guard import GuardedPool, PoolWatch, WorkerDied, shutdown_pool
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -125,7 +125,9 @@ def test_native_crash_prints_a_traceback(tmp_path):
     code = (
         "import multiprocessing as mp, sys\n"
         f"sys.path[:0] = [{REPO!r}, {os.path.dirname(__file__)!r}]\n"
-        "from pool_guard import GuardedPool, PoolWatch, WorkerDied, shutdown_pool\n"
+        "from puretd.training.pool_guard import (\n"
+        "    GuardedPool, PoolWatch, WorkerDied, shutdown_pool,\n"
+        ")\n"
         "from test_pool_guard import _segfault\n"
         "if __name__ == '__main__':\n"
         "    pool = GuardedPool(2, context=mp.get_context('spawn'))\n"

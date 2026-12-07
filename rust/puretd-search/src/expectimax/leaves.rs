@@ -19,9 +19,9 @@ use puretd_sys::{
     bgc_jan_cubeless_equity, bgc_jan_equity, bgc_jan_equity_folded, BoardState, NUM_FEATURES_196,
 };
 
-use crate::bearoff_api::{BearoffJanEval, BearoffLookup, BearoffScratch};
-use crate::expand::encode_board_196;
-use crate::types::{persp_to_c, CubeLevels, CubeState, EngineMode, SearchConfig};
+use crate::bearoff::lookup::{BearoffJanEval, BearoffLookup, BearoffScratch};
+use crate::expectimax::expand::encode_board_196;
+use crate::expectimax::types::{persp_to_c, CubeLevels, CubeState, EngineMode, SearchConfig};
 
 /// Maximum simultaneous money-game cube contexts (`Centered`, `Mine`, `Theirs`).
 pub const MAX_MONEY_CTXS: usize = 3;

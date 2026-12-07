@@ -7,7 +7,7 @@ use puretd_sys::{
     BgcCube, Play, SysError, BLACK, CUBE_OWNER_BLACK, CUBE_OWNER_CENTERED, CUBE_OWNER_WHITE, WHITE,
 };
 
-use crate::cache::DEFAULT_CACHE_MB;
+use crate::expectimax::cache::DEFAULT_CACHE_MB;
 use crate::parallel::default_pcore_threads;
 
 /// Default Janowski cube-life index (`janowski.DEFAULT_X` / `JAN_DEFAULT_X`).

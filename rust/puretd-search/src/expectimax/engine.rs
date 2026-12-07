@@ -14,24 +14,24 @@ use puretd_nn::{
 use puretd_sys::{bgc_jan_cubeless_equity, bgc_jan_equity, BoardState, NUM_FEATURES_196};
 use rayon::prelude::*;
 
-use crate::bearoff_api::{BearoffJanEval, BearoffLookup, BearoffScratch, BearoffTier};
-use crate::cache::{
+use crate::bearoff::lookup::{BearoffJanEval, BearoffLookup, BearoffScratch, BearoffTier};
+use crate::expectimax::cache::{
     CacheKey, CacheStats, CacheValue, LocalTranspositionCache, TranspositionCache,
 };
-use crate::expand::{
+use crate::expectimax::expand::{
     encode_board_196, encode_board_ptr, expand21_with_dedup, expand_roll_root, pack_board,
     push_encoded_board_196, ExpandScratch, ReplyRef, DICE_MULTIPLICITIES, DICE_WEIGHTS,
 };
-use crate::leaves::{
+use crate::expectimax::leaves::{
     clamp_cubeful_leaf_board, eval_prob5_net_single, flip_scalar, jan_pick_better_mover,
     jan_pick_better_opp, jan_terminal_leaf, leaf_jan_batch, leaf_post_cube_single,
     leaf_pre_cube_single, leaf_scalar_batch, prob5_postprocess_board, terminal_mover_value,
     terminal_opp_value, JanBranch, JanLeaf, LeafScratch, MAX_MONEY_CTXS,
 };
-use crate::match_engine::MatchWorkerScratch;
-use crate::met::MatchEquityTable;
+use crate::match_play::engine::MatchWorkerScratch;
+use crate::match_play::met::MatchEquityTable;
 use crate::parallel::{build_pcore_pool, CancelToken};
-use crate::types::{
+use crate::expectimax::types::{
     filter_hash, fold_money_cube, persp_to_c, AnalysisPreset, CubeEval, CubeLevels, CubeState,
     DepthUpdate, EngineMode, MoveFilter, ScoredMove, SearchConfig, SearchError,
 };
@@ -4403,7 +4403,7 @@ impl Engine {
 
     /// Full money-game cube analysis at `plies` (`0..=MAX_DEPTH`): computes
     /// `(v_no_double, v_double_take_raw) = W(board, {cube, after_take(cube)}, plies)` in one pass
-    /// and applies [`crate::types::money_cube_decision`].
+    /// and applies [`crate::expectimax::types::money_cube_decision`].
     pub fn analyze_cube(
         &self,
         board: &BoardState,
