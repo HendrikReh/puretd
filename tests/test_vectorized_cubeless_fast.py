@@ -84,7 +84,7 @@ class TestCubelessFastPathParity:
 
     def test_env_var_selects_fast_path(self):
         code = (
-            "import os, vectorized_collect as V; "
+            "from puretd.training import vectorized_collect as V\n"
             "print(V._CUBELESS_1PLY_GEN.__name__)"
         )
         for env_val, expected in ((None, "_value_oneply_checker_cubeless_gen"),
