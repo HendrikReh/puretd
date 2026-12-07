@@ -148,10 +148,8 @@ def _prob5_equity_np(m: np.ndarray) -> np.ndarray:
     """Bit-exact numpy mirror of ``model.prob5_to_equity`` for an
     (N, 5) float32 array.
 
-    The statement order is load-bearing: it reproduces torch's fp32
-    summation order,
-        (((p0 + p4) + p1) + p2) + p3        then ``- 1.0``
-    The ``- 1.0`` stays (rounding can move a first-occurrence tie).
+    Keep the same float32 operation order as the native equity5 function
+    and the PyTorch path. Rounding can change which tied move wins.
     ``tests/test_prob5_oneply_fast.py`` asserts the equality.
     """
     e = m[:, 0] * np.float32(2.0)

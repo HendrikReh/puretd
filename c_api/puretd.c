@@ -140,7 +140,7 @@ static double now_s(void) {
     return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
 }
 
-/* model.prob5_to_equity of a 5-vector in torch's fp32 order
+/* model.prob5_to_equity of a 5-vector in the shared fp32 order
    (((2p0 - p4) + p1) + p2) - p3, then - 1 (= train_prob5._prob5_equity_np). */
 static float equity5(const float p[5]) {
     float e = p[0] * 2.0f;
