@@ -336,13 +336,14 @@ fn parse_args() -> Result<CliArgs, String> {
     let mode = mode.ok_or_else(|| "--mode {cubeful,prob5} is required".to_string())?;
     let out = out.ok_or_else(|| "--out PATH is required".to_string())?;
     if broad_positions == 0 && hard_positions == 0 {
-        return Err("at least one of --broad-positions or --hard-positions must be > 0".to_string());
+        return Err(
+            "at least one of --broad-positions or --hard-positions must be > 0".to_string(),
+        );
     }
 
     let checkpoint_every_broad =
         checkpoint_every_override.unwrap_or(DEFAULT_CHECKPOINT_EVERY_BROAD);
-    let checkpoint_every_hard =
-        checkpoint_every_override.unwrap_or(DEFAULT_CHECKPOINT_EVERY_HARD);
+    let checkpoint_every_hard = checkpoint_every_override.unwrap_or(DEFAULT_CHECKPOINT_EVERY_HARD);
 
     Ok(CliArgs {
         model,
@@ -723,7 +724,8 @@ fn mine_single_game(
 
     let mut broad: Vec<(DedupKey, MinedItem)> = Vec::with_capacity(max_broad_per_game);
     let mut hard: Vec<MinedHardEntry> = Vec::with_capacity(max_hard_per_game);
-    let mut seen_game: Vec<DedupKey> = Vec::with_capacity(max_broad_per_game + max_hard_per_game * 3);
+    let mut seen_game: Vec<DedupKey> =
+        Vec::with_capacity(max_broad_per_game + max_hard_per_game * 3);
 
     for ply in 0..MAX_GAME_PLIES {
         if board.is_game_over() {
@@ -801,10 +803,11 @@ fn mine_single_game(
 
         // Classify difficulty & collect checker-phase positions.
         let (has_contact, is_backgame, is_hard_board) = classify_board_difficulty(&board);
-        let close_decision =
-            moves.len() >= 2 && (moves[0].score - moves[1].score).abs() < 0.06;
+        let close_decision = moves.len() >= 2 && (moves[0].score - moves[1].score).abs() < 0.06;
         let is_hard_contact = has_contact
-            && (is_backgame || (is_hard_board && close_decision) || (need.relaxed && close_decision));
+            && (is_backgame
+                || (is_hard_board && close_decision)
+                || (need.relaxed && close_decision));
 
         if ply >= 2
             && is_hard_contact
@@ -873,25 +876,24 @@ fn mine_single_game(
 
         // Mild root exploration: with probability `explore_prob`, sample uniformly among
         // top-3 legal moves within `0.10` equity of best.
-        let chosen_idx =
-            if explore_prob > 0.0 && moves.len() > 1 && rng.next_f64() < explore_prob {
-                let best_score = moves[0].score;
-                let mut elig = 1usize;
-                for m in moves.iter().skip(1).take(2) {
-                    if best_score - m.score <= EXPLORE_EQUITY_WINDOW {
-                        elig += 1;
-                    } else {
-                        break;
-                    }
-                }
-                if elig > 1 {
-                    rng.bounded(elig)
+        let chosen_idx = if explore_prob > 0.0 && moves.len() > 1 && rng.next_f64() < explore_prob {
+            let best_score = moves[0].score;
+            let mut elig = 1usize;
+            for m in moves.iter().skip(1).take(2) {
+                if best_score - m.score <= EXPLORE_EQUITY_WINDOW {
+                    elig += 1;
                 } else {
-                    0
+                    break;
                 }
+            }
+            if elig > 1 {
+                rng.bounded(elig)
             } else {
                 0
-            };
+            }
+        } else {
+            0
+        };
 
         board = moves[chosen_idx].play.resulting_state;
     }
@@ -1037,40 +1039,43 @@ fn mine_positions(
         };
 
         let next_off = AtomicUsize::new(0);
-        let worker_batches: Result<Vec<Vec<(usize, MinedGameResult)>>, String> = pool.install(|| {
-            mine_scratches
-                .par_iter_mut()
-                .map(|scratch| {
-                    let mut local = Vec::with_capacity((batch_len / n_mine_workers) + 4);
-                    loop {
-                        let off = next_off.fetch_add(1, Ordering::Relaxed);
-                        if off >= batch_len {
-                            break;
+        let worker_batches: Result<Vec<Vec<(usize, MinedGameResult)>>, String> =
+            pool.install(|| {
+                mine_scratches
+                    .par_iter_mut()
+                    .map(|scratch| {
+                        let mut local = Vec::with_capacity((batch_len / n_mine_workers) + 4);
+                        loop {
+                            let off = next_off.fetch_add(1, Ordering::Relaxed);
+                            if off >= batch_len {
+                                break;
+                            }
+                            let game_idx = batch_start + off;
+                            let res = mine_single_game(
+                                engine_0ply,
+                                scratch,
+                                mode,
+                                explore_prob,
+                                seed,
+                                game_idx,
+                                need,
+                            )?;
+                            local.push((off, res));
                         }
-                        let game_idx = batch_start + off;
-                        let res = mine_single_game(
-                            engine_0ply,
-                            scratch,
-                            mode,
-                            explore_prob,
-                            seed,
-                            game_idx,
-                            need,
-                        )?;
-                        local.push((off, res));
-                    }
-                    Ok(local)
-                })
-                .collect()
-        });
+                        Ok(local)
+                    })
+                    .collect()
+            });
         let mut ordered: Vec<Option<MinedGameResult>> = (0..batch_len).map(|_| None).collect();
         for local in worker_batches? {
             for (off, res) in local {
                 ordered[off] = Some(res);
             }
         }
-        let batch_results: Vec<MinedGameResult> =
-            ordered.into_iter().map(|o| o.expect("mined game slot")).collect();
+        let batch_results: Vec<MinedGameResult> = ordered
+            .into_iter()
+            .map(|o| o.expect("mined game slot"))
+            .collect();
 
         for game_res in batch_results {
             games_played += 1;
@@ -1081,7 +1086,9 @@ fn mine_positions(
                     break;
                 }
                 let ok_quota = match item.kind {
-                    LabelKind::BroadChecker => broad_checker_count < broad_checker_target || relaxed,
+                    LabelKind::BroadChecker => {
+                        broad_checker_count < broad_checker_target || relaxed
+                    }
                     LabelKind::BroadCube => broad_cube_count < broad_cube_target || relaxed,
                     _ => false,
                 };
@@ -1241,7 +1248,13 @@ fn label_broad_item(
             Ok(LabeledRow {
                 x,
                 tgt_scalar: 0.0,
-                tgt_prob5: [c[0] as f32, c[1] as f32, c[2] as f32, c[3] as f32, c[4] as f32],
+                tgt_prob5: [
+                    c[0] as f32,
+                    c[1] as f32,
+                    c[2] as f32,
+                    c[3] as f32,
+                    c[4] as f32,
+                ],
                 w: 1.0,
                 tag: item.kind.tag(),
                 upgraded_3ply_cube: false,
@@ -1296,7 +1309,13 @@ fn finalize_rollout_row(
             Ok(LabeledRow {
                 x,
                 tgt_scalar: 0.0,
-                tgt_prob5: [c[0] as f32, c[1] as f32, c[2] as f32, c[3] as f32, c[4] as f32],
+                tgt_prob5: [
+                    c[0] as f32,
+                    c[1] as f32,
+                    c[2] as f32,
+                    c[3] as f32,
+                    c[4] as f32,
+                ],
                 w: hard_weight,
                 tag: item.kind.tag(),
                 upgraded_3ply_cube: false,
@@ -1426,17 +1445,9 @@ fn label_rollout_tail_trial_split(
                             )
                             .map_err(|e| format!("prepare tail position rollout failed: {e}"))
                     }
-                    (BankMode::Prob5, LabelKind::HardContact | LabelKind::RivalCandidate) => {
-                        engine
-                            .prepare_money_position_rollout(
-                                &item.board,
-                                None,
-                                false,
-                                &ro_cfg,
-                                cancel,
-                            )
-                            .map_err(|e| format!("prepare tail prob5 rollout failed: {e}"))
-                    }
+                    (BankMode::Prob5, LabelKind::HardContact | LabelKind::RivalCandidate) => engine
+                        .prepare_money_position_rollout(&item.board, None, false, &ro_cfg, cancel)
+                        .map_err(|e| format!("prepare tail prob5 rollout failed: {e}")),
                     other => Err(format!("unexpected tail rollout item kind {other:?}")),
                 }
             })
@@ -1659,10 +1670,9 @@ fn build_npy_header(descr: &str, shape: &[usize]) -> Vec<u8> {
             format!("({})", parts.join(", "))
         }
     };
-    let mut header = format!(
-        "{{'descr': '{descr}', 'fortran_order': False, 'shape': {shape_str}, }}"
-    )
-    .into_bytes();
+    let mut header =
+        format!("{{'descr': '{descr}', 'fortran_order': False, 'shape': {shape_str}, }}")
+            .into_bytes();
     // NPY v1.0 preamble is 10 bytes (6 magic + 2 version + 2 u16 header_len).
     // Pad header with spaces + trailing '\n' so total header size is 64-byte aligned.
     let unpadded = 10 + header.len() + 1;
@@ -1734,8 +1744,8 @@ fn write_zip_local_header<W: Write>(
     let local_off = u32::try_from(*offset)
         .map_err(|_| "archive offset exceeds 4 GiB standard ZIP limit".to_string())?;
     let name_bytes = name.as_bytes();
-    let name_len = u16::try_from(name_bytes.len())
-        .map_err(|_| format!("entry name '{name}' too long"))?;
+    let name_len =
+        u16::try_from(name_bytes.len()).map_err(|_| format!("entry name '{name}' too long"))?;
 
     w.write_all(&0x0403_4B50u32.to_le_bytes())
         .and_then(|_| w.write_all(&20u16.to_le_bytes()))
@@ -1797,8 +1807,8 @@ fn finish_zip_stream<W: Write>(
 
     let cd_size_u32 = u32::try_from(cd_size)
         .map_err(|_| "central directory size exceeds 4 GiB standard ZIP limit".to_string())?;
-    let n_entries = u16::try_from(cd_entries.len())
-        .map_err(|_| "too many zip entries".to_string())?;
+    let n_entries =
+        u16::try_from(cd_entries.len()).map_err(|_| "too many zip entries".to_string())?;
 
     w.write_all(&0x0605_4B50u32.to_le_bytes())
         .and_then(|_| w.write_all(&0u16.to_le_bytes()))
@@ -1830,9 +1840,13 @@ fn read_u32_le(buf: &[u8], off: usize) -> Result<u32, String> {
 }
 
 fn read_uncompressed_npz(path: &Path) -> Result<HashMap<String, Vec<u8>>, String> {
-    let bytes = fs::read(path).map_err(|e| format!("read partial npz '{}': {e}", path.display()))?;
+    let bytes =
+        fs::read(path).map_err(|e| format!("read partial npz '{}': {e}", path.display()))?;
     if bytes.len() < 22 {
-        return Err(format!("'{}' is too short to be a valid ZIP/NPZ", path.display()));
+        return Err(format!(
+            "'{}' is too short to be a valid ZIP/NPZ",
+            path.display()
+        ));
     }
 
     // Locate End of Central Directory (PK\x05\x06) scanning backwards.
@@ -1848,8 +1862,14 @@ fn read_uncompressed_npz(path: &Path) -> Result<HashMap<String, Vec<u8>>, String
     let n_entries = read_u16_le(&bytes, eocd + 10)? as usize;
     let cd_size = read_u32_le(&bytes, eocd + 12)? as usize;
     let cd_off = read_u32_le(&bytes, eocd + 16)? as usize;
-    if cd_off.checked_add(cd_size).is_none_or(|end| end > bytes.len()) {
-        return Err(format!("invalid central directory bounds in '{}'", path.display()));
+    if cd_off
+        .checked_add(cd_size)
+        .is_none_or(|end| end > bytes.len())
+    {
+        return Err(format!(
+            "invalid central directory bounds in '{}'",
+            path.display()
+        ));
     }
 
     let mut out = HashMap::with_capacity(n_entries);
@@ -1860,7 +1880,9 @@ fn read_uncompressed_npz(path: &Path) -> Result<HashMap<String, Vec<u8>>, String
         }
         let method = read_u16_le(&bytes, pos + 10)?;
         if method != 0 {
-            return Err(format!("unsupported ZIP compression method {method} (expected STORE=0)"));
+            return Err(format!(
+                "unsupported ZIP compression method {method} (expected STORE=0)"
+            ));
         }
         let expected_crc = read_u32_le(&bytes, pos + 16)?;
         let size = read_u32_le(&bytes, pos + 20)? as usize;
@@ -1925,8 +1947,8 @@ fn parse_npy(raw: &[u8]) -> Result<(String, Vec<usize>, &[u8]), String> {
     let header_bytes = raw
         .get(header_start..data_start)
         .ok_or_else(|| "truncated NPY header".to_string())?;
-    let header = std::str::from_utf8(header_bytes)
-        .map_err(|_| "non-UTF-8 NPY header".to_string())?;
+    let header =
+        std::str::from_utf8(header_bytes).map_err(|_| "non-UTF-8 NPY header".to_string())?;
 
     // Extract `'descr': '<val>'`
     let descr_key = header
@@ -2035,8 +2057,7 @@ fn decode_npy_meta_json(raw: &[u8]) -> Result<Value, String> {
         Some(idx) => &payload[..=idx],
         None => &[],
     };
-    let s = std::str::from_utf8(trimmed)
-        .map_err(|e| format!("invalid UTF-8 in meta.npy: {e}"))?;
+    let s = std::str::from_utf8(trimmed).map_err(|e| format!("invalid UTF-8 in meta.npy: {e}"))?;
     serde_json::from_str(s).map_err(|e| format!("parse meta.npy JSON: {e}"))
 }
 
@@ -2117,20 +2138,15 @@ fn load_partial_resume(
         ));
     }
 
-    let completed_broad = meta
-        .get("completed_broad")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| "partial meta missing 'completed_broad'".to_string())?
-        as usize;
-    let completed_hard = meta
-        .get("completed_hard")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| "partial meta missing 'completed_hard'".to_string())?
-        as usize;
-    let prior_elapsed_s = meta
-        .get("elapsed_s")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
+    let completed_broad =
+        meta.get("completed_broad")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "partial meta missing 'completed_broad'".to_string())? as usize;
+    let completed_hard =
+        meta.get("completed_hard")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "partial meta missing 'completed_hard'".to_string())? as usize;
+    let prior_elapsed_s = meta.get("elapsed_s").and_then(Value::as_f64).unwrap_or(0.0);
     let prior_upgraded_3ply_cubes = meta
         .get("upgraded_3ply_cubes")
         .and_then(Value::as_u64)
@@ -2142,18 +2158,10 @@ fn load_partial_resume(
         ));
     }
 
-    let broad_indices = parse_optional_index_list(
-        &meta,
-        "completed_broad_indices",
-        completed_broad,
-        max_broad,
-    )?;
-    let hard_indices = parse_optional_index_list(
-        &meta,
-        "completed_hard_indices",
-        completed_hard,
-        max_rollout,
-    )?;
+    let broad_indices =
+        parse_optional_index_list(&meta, "completed_broad_indices", completed_broad, max_broad)?;
+    let hard_indices =
+        parse_optional_index_list(&meta, "completed_hard_indices", completed_hard, max_rollout)?;
 
     let (x_shape, x_vals) = decode_npy_f32(
         entries
@@ -2309,10 +2317,7 @@ fn append_checkpoint_shard(
                 .map_err(|e| format!("create shard dir '{}': {e}", parent.display()))?;
         }
     }
-    let need_header = !path.exists()
-        || fs::metadata(path)
-            .map(|m| m.len() == 0)
-            .unwrap_or(true);
+    let need_header = !path.exists() || fs::metadata(path).map(|m| m.len() == 0).unwrap_or(true);
     let file = OpenOptions::new()
         .create(true)
         .append(true)
@@ -2394,12 +2399,16 @@ fn replay_checkpoint_shards(
     rollout_completed: &mut usize,
     upgraded_3ply_cubes: &mut usize,
 ) -> Result<usize, String> {
-    let bytes = fs::read(path).map_err(|e| format!("read shard journal '{}': {e}", path.display()))?;
+    let bytes =
+        fs::read(path).map_err(|e| format!("read shard journal '{}': {e}", path.display()))?;
     if bytes.len() < 28 {
         return Ok(0);
     }
     if &bytes[0..8] != SHARD_MAGIC {
-        return Err(format!("invalid shard journal magic in '{}'", path.display()));
+        return Err(format!(
+            "invalid shard journal magic in '{}'",
+            path.display()
+        ));
     }
     let version = read_u32_le(&bytes, 8)?;
     if version != SHARD_VERSION {
@@ -2664,7 +2673,14 @@ fn save_bank_npz(
         }
     }
     let x_size = (x_hdr.len() as u64) + (total_rows as u64) * (feat_dim as u64) * 4;
-    write_zip_local_header(&mut w, "x.npy", !x_crc, x_size, &mut offset, &mut cd_entries)?;
+    write_zip_local_header(
+        &mut w,
+        "x.npy",
+        !x_crc,
+        x_size,
+        &mut offset,
+        &mut cd_entries,
+    )?;
     w.write_all(&x_hdr)
         .map_err(|e| format!("write x.npy header: {e}"))?;
     for row in broad_rows.iter().chain(rollout_rows.iter()) {
@@ -2737,7 +2753,14 @@ fn save_bank_npz(
         w_crc = crc32_update(w_crc, &row.w.to_le_bytes());
     }
     let w_size = (w_hdr.len() as u64) + (total_rows as u64) * 4;
-    write_zip_local_header(&mut w, "w.npy", !w_crc, w_size, &mut offset, &mut cd_entries)?;
+    write_zip_local_header(
+        &mut w,
+        "w.npy",
+        !w_crc,
+        w_size,
+        &mut offset,
+        &mut cd_entries,
+    )?;
     w.write_all(&w_hdr)
         .map_err(|e| format!("write w.npy header: {e}"))?;
     for row in broad_rows.iter().chain(rollout_rows.iter()) {
@@ -2784,8 +2807,13 @@ fn save_bank_npz(
     finish_zip_stream(&mut w, offset, &cd_entries)?;
     drop(w);
 
-    fs::rename(&tmp_path, path)
-        .map_err(|e| format!("rename '{}' -> '{}': {e}", tmp_path.display(), path.display()))?;
+    fs::rename(&tmp_path, path).map_err(|e| {
+        format!(
+            "rename '{}' -> '{}': {e}",
+            tmp_path.display(),
+            path.display()
+        )
+    })?;
     Ok(tag_counts)
 }
 
@@ -3231,7 +3259,14 @@ fn run() -> Result<(), String> {
         }
     };
 
-    emit_progress(if broad_completed < n_broad { "broad" } else { "hard" }, true);
+    emit_progress(
+        if broad_completed < n_broad {
+            "broad"
+        } else {
+            "hard"
+        },
+        true,
+    );
 
     let checkpointer = AsyncCheckpointer::spawn()?;
     let mut interrupted = stop_requested();
@@ -3241,9 +3276,8 @@ fn run() -> Result<(), String> {
     //    dynamic work-stealing, and O(delta) append-only shard checkpoints.
     let t_broad = Instant::now();
     if !interrupted && broad_completed < n_broad {
-        let mut broad_schedule: Vec<usize> = (0..n_broad)
-            .filter(|&i| broad_slots[i].is_none())
-            .collect();
+        let mut broad_schedule: Vec<usize> =
+            (0..n_broad).filter(|&i| broad_slots[i].is_none()).collect();
         // LPT order: BroadCube (2-ply + potential 3-ply upgrade) before BroadChecker,
         // sub-sorted by pip count descending so longest contact searches start first.
         broad_schedule.sort_by_key(|&abs_idx| {
@@ -3251,7 +3285,11 @@ fn run() -> Result<(), String> {
                 LabelKind::BroadCube => 0u8,
                 _ => 1u8,
             };
-            (tier, Reverse(estimated_pip_count(&mined.broad[abs_idx].board)), abs_idx)
+            (
+                tier,
+                Reverse(estimated_pip_count(&mined.broad[abs_idx].board)),
+                abs_idx,
+            )
         });
 
         struct BroadState {
@@ -3315,8 +3353,7 @@ fn run() -> Result<(), String> {
                                 && !stop_requested()
                             {
                                 let records = std::mem::take(&mut st.pending_shards);
-                                let elapsed_now =
-                                    prior_elapsed_s + t_start.elapsed().as_secs_f64();
+                                let elapsed_now = prior_elapsed_s + t_start.elapsed().as_secs_f64();
                                 Some(ShardFlushJob {
                                     shards_path: shards_path.clone(),
                                     mode: args.mode,
@@ -3729,8 +3766,8 @@ mod tests {
         cfg.board_sanity = true;
         cfg.threads = 1;
         cfg.cache_mb = 8;
-        let engine = Engine::from_model_with_config(model, EngineMode::Cubeful, cfg)
-            .expect("build engine");
+        let engine =
+            Engine::from_model_with_config(model, EngineMode::Cubeful, cfg).expect("build engine");
 
         let tmp_metrics = env::temp_dir().join(format!(
             "puretd_label_bank_mine_test_{}.jsonl",
@@ -3813,7 +3850,12 @@ mod tests {
         assert_eq!(last.get("total_items").and_then(Value::as_u64), Some(80));
         assert_eq!(last.get("mined_broad").and_then(Value::as_u64), Some(64));
         assert_eq!(last.get("mined_hard").and_then(Value::as_u64), Some(16));
-        assert!(last.get("games_played").and_then(Value::as_u64).unwrap_or(0) > 0);
+        assert!(
+            last.get("games_played")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                > 0
+        );
     }
 
     #[test]
@@ -3843,7 +3885,11 @@ mod tests {
             for len in 0..=129usize {
                 let slice = &buf[off..off + len];
                 let expected = crc32_ref(slice);
-                assert_eq!(crc32_slice_by_8(slice), expected, "slice8 mismatch off={off} len={len}");
+                assert_eq!(
+                    crc32_slice_by_8(slice),
+                    expected,
+                    "slice8 mismatch off={off} len={len}"
+                );
                 assert_eq!(crc32(slice), expected, "crc32 mismatch off={off} len={len}");
             }
         }
@@ -3961,7 +4007,10 @@ mod tests {
         assert_eq!(resumed.rollout_slots[0].as_ref().unwrap().tgt_scalar, 0.75);
         assert!(resumed.rollout_slots[1].is_none());
         assert!(resumed.rollout_slots[2].is_none());
-        assert_eq!(resumed.rollout_slots[3].as_ref().unwrap().tgt_scalar, -0.125);
+        assert_eq!(
+            resumed.rollout_slots[3].as_ref().unwrap().tgt_scalar,
+            -0.125
+        );
 
         // 3) Append-only shard journal replay + truncated-tail crash tolerance.
         let tmp_shards = env::temp_dir().join(format!(
@@ -4024,8 +4073,8 @@ mod tests {
         cfg.threads = 1;
         cfg.cache_mb = 0;
         cfg.cache_stats = false;
-        let engine = Engine::from_model_with_config(model, EngineMode::Cubeful, cfg)
-            .expect("build engine");
+        let engine =
+            Engine::from_model_with_config(model, EngineMode::Cubeful, cfg).expect("build engine");
 
         let board = BoardState::initial();
         let cube = CubeState::centered(true);

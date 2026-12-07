@@ -1,6 +1,6 @@
 use super::*;
-use crate::rollout::DEFAULT_ROLLOUT_SEED;
 use crate::match_play::met::MatchCubeOwner;
+use crate::rollout::DEFAULT_ROLLOUT_SEED;
 use puretd_nn::bgnv::{Activation, OutputMode};
 use puretd_sys::board_initial;
 
@@ -140,7 +140,15 @@ fn opening_vr_cache_is_zero_ulp_bit_exact_money_and_match() {
     for (bi, spec) in mspecs.iter().enumerate() {
         for trial in 0..36u32 {
             let got = p5_eng
-                .play_match_trial(board.turn, spec, &mcaches[bi], trial, &cfg, &cancel, mscratch)
+                .play_match_trial(
+                    board.turn,
+                    spec,
+                    &mcaches[bi],
+                    trial,
+                    &cfg,
+                    &cancel,
+                    mscratch,
+                )
                 .unwrap();
             let exp = p5_eng
                 .play_match_trial(board.turn, spec, &empty, trial, &cfg, &cancel, mscratch)
@@ -175,7 +183,13 @@ fn lockstep_microbatch_is_zero_ulp_bit_identical_all_modes_and_match() {
     let money_cases = [
         (
             EngineMode::Prob,
-            make_test_model("perspective196", 196, &[32, 32], OutputMode::Probability, 11),
+            make_test_model(
+                "perspective196",
+                196,
+                &[32, 32],
+                OutputMode::Probability,
+                11,
+            ),
             None,
             false,
         ),
@@ -193,7 +207,13 @@ fn lockstep_microbatch_is_zero_ulp_bit_identical_all_modes_and_match() {
         ),
         (
             EngineMode::Cubeful,
-            make_test_model("cubeful_perspective196", 200, &[32, 32], OutputMode::Equity, 44),
+            make_test_model(
+                "cubeful_perspective196",
+                200,
+                &[32, 32],
+                OutputMode::Equity,
+                44,
+            ),
             Some(CubeState::centered(true)),
             true,
         ),
@@ -231,7 +251,9 @@ fn lockstep_microbatch_is_zero_ulp_bit_identical_all_modes_and_match() {
                 pre_cube_at_start: true,
             }]
         };
-        let caches = eng.build_money_opening_caches(&specs, &cfg, &cancel).unwrap();
+        let caches = eng
+            .build_money_opening_caches(&specs, &cfg, &cancel)
+            .unwrap();
         let mut guard = RolloutScratchGuard::checkout(eng.model(), 1, false);
         let scratch = &mut guard.scratches[0];
 
@@ -264,7 +286,11 @@ fn lockstep_microbatch_is_zero_ulp_bit_identical_all_modes_and_match() {
                     )
                     .unwrap();
                 let got = mb_out[t * n_cands + c_idx];
-                assert_eq!(got.value.to_bits(), exp.value.to_bits(), "{mode:?} t={t} c={c_idx}");
+                assert_eq!(
+                    got.value.to_bits(),
+                    exp.value.to_bits(),
+                    "{mode:?} t={t} c={c_idx}"
+                );
                 assert_eq!(got.raw_value.to_bits(), exp.raw_value.to_bits());
                 assert_eq!(got.plies_played, exp.plies_played);
                 for j in 0..5 {
@@ -323,7 +349,11 @@ fn lockstep_microbatch_is_zero_ulp_bit_identical_all_modes_and_match() {
                 )
                 .unwrap();
             let got = mmb_out[t * 2 + c_idx];
-            assert_eq!(got.value.to_bits(), exp.value.to_bits(), "match t={t} c={c_idx}");
+            assert_eq!(
+                got.value.to_bits(),
+                exp.value.to_bits(),
+                "match t={t} c={c_idx}"
+            );
             assert_eq!(got.raw_value.to_bits(), exp.raw_value.to_bits());
             assert_eq!(got.plies_played, exp.plies_played);
             for j in 0..5 {

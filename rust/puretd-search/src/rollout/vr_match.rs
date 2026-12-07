@@ -21,8 +21,8 @@ use rayon::prelude::*;
 
 use crate::expectimax::engine::{Engine, SearchScratch, MAX_DEPTH};
 use crate::expectimax::expand::{dice_index, DICE_WEIGHTS};
-use crate::parallel::{build_all_core_pool, default_all_core_threads, CancelToken};
 use crate::expectimax::types::{CubeOwner, CubeState, SearchError};
+use crate::parallel::{build_all_core_pool, default_all_core_threads, CancelToken};
 
 /// Maximum pre-double cube value allowed before doubling (`new_value <= 2^30`, matching
 /// `variance_external.py:58` and `c_api/puretd.c:1573`).
@@ -466,9 +466,7 @@ pub fn play_game_vr(
         }
     }
 
-    let winner = state
-        .winner()
-        .expect("terminal board must have a winner");
+    let winner = state.winner().expect("terminal board must have a winner");
     let mut result = state.game_result();
     if cubeful && cube.jacoby && cube.owner == CubeOwner::Centered {
         result = 1;
@@ -672,7 +670,9 @@ pub fn play_batch_vr(
             }
         }
     } else if let Some(ref_eng) = reference {
-        if ref_eng.mode().is_cubeful() || ref_eng.mode() == crate::expectimax::types::EngineMode::Prob {
+        if ref_eng.mode().is_cubeful()
+            || ref_eng.mode() == crate::expectimax::types::EngineMode::Prob
+        {
             return Err(SearchError::IncompatibleModel(
                 "cubeless play_batch_vr requires an equity or prob5 reference engine".to_string(),
             ));
@@ -703,7 +703,15 @@ pub fn play_batch_vr(
                 return Err(SearchError::Cancelled);
             }
             out.push(play_one_pair(
-                side1, side2, reference, idx, seed, cfg, &mut sc1, &mut sc2, &mut sc_ref,
+                side1,
+                side2,
+                reference,
+                idx,
+                seed,
+                cfg,
+                &mut sc1,
+                &mut sc2,
+                &mut sc_ref,
             )?);
         }
         return Ok(out);
@@ -762,8 +770,8 @@ pub fn play_batch_vr(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use puretd_nn::{Activation, Model, OutputMode};
     use crate::expectimax::types::{EngineMode, SearchConfig};
+    use puretd_nn::{Activation, Model, OutputMode};
 
     fn make_synthetic_model(
         encoder: &str,
@@ -791,8 +799,16 @@ mod tests {
             biases.push((0..pair[1]).map(|_| next_f32()).collect());
         }
         Arc::new(
-            Model::from_parts(encoder, in_dim, Activation::Relu, out_mode, hidden, &weights, &biases)
-                .unwrap(),
+            Model::from_parts(
+                encoder,
+                in_dim,
+                Activation::Relu,
+                out_mode,
+                hidden,
+                &weights,
+                &biases,
+            )
+            .unwrap(),
         )
     }
 
@@ -847,15 +863,26 @@ mod tests {
             cube_cap: None,
             pair_start: 0,
         };
-        let cfg_4t = VrBatchConfig { threads: 4, ..cfg_1t };
+        let cfg_4t = VrBatchConfig {
+            threads: 4,
+            ..cfg_1t
+        };
 
         let res_1t = play_batch_vr(&e1, &e2, Some(&e1), &seeds, &cfg_1t, None).unwrap();
         let res_4t = play_batch_vr(&e1, &e2, Some(&e1), &seeds, &cfg_4t, None).unwrap();
         assert_eq!(res_1t.len(), seeds.len());
         for (i, (a, b)) in res_1t.iter().zip(res_4t.iter()).enumerate() {
             for leg in 0..2 {
-                assert_eq!(a.raw[leg].to_bits(), b.raw[leg].to_bits(), "pair {i} leg {leg} raw");
-                assert_eq!(a.luck[leg].to_bits(), b.luck[leg].to_bits(), "pair {i} leg {leg} luck");
+                assert_eq!(
+                    a.raw[leg].to_bits(),
+                    b.raw[leg].to_bits(),
+                    "pair {i} leg {leg} raw"
+                );
+                assert_eq!(
+                    a.luck[leg].to_bits(),
+                    b.luck[leg].to_bits(),
+                    "pair {i} leg {leg} luck"
+                );
                 assert_eq!(a.turns[leg], b.turns[leg]);
                 assert_eq!(a.corrected[leg], b.corrected[leg]);
                 assert_eq!(a.cube_value[leg], 1);
@@ -926,7 +953,10 @@ mod tests {
             cube_cap: Some(64),
             pair_start: 0,
         };
-        let cfg_4t = VrBatchConfig { threads: 4, ..cfg_1t };
+        let cfg_4t = VrBatchConfig {
+            threads: 4,
+            ..cfg_1t
+        };
 
         let r1 = play_batch_vr(&e1, &e2, Some(&e1), &seeds, &cfg_1t, None).unwrap();
         let r4 = play_batch_vr(&e1, &e2, Some(&e1), &seeds, &cfg_4t, None).unwrap();
@@ -938,8 +968,7 @@ mod tests {
                 assert_eq!(a.ended_by_drop[leg], b.ended_by_drop[leg]);
                 assert!(a.cube_value[leg] <= 64);
                 assert!(
-                    a.cube_value[leg].is_positive()
-                        && (a.cube_value[leg] as u32).is_power_of_two()
+                    a.cube_value[leg].is_positive() && (a.cube_value[leg] as u32).is_power_of_two()
                 );
             }
         }
@@ -1030,27 +1059,43 @@ mod tests {
         let batch = e_p5.value_batch(&boards, None, false, &mut sc).unwrap();
         for (i, b) in boards.iter().enumerate() {
             let single = e_p5.value(b, None, false, &mut sc).unwrap() as f32;
-            assert_eq!(batch[i].to_bits(), single.to_bits(), "Prob5 mismatch at {i}");
+            assert_eq!(
+                batch[i].to_bits(),
+                single.to_bits(),
+                "Prob5 mismatch at {i}"
+            );
         }
 
         // 2. Prob5Jan (with non-centered cube so turns alternate Mine/Theirs!)
         let e_jan = make_engine(m_p5, EngineMode::Prob5Jan);
         let mut sc_jan = e_jan.new_scratch();
         let cube = CubeState::new(CubeOwner::White, 2, true);
-        let batch_jan = e_jan.value_batch(&boards, Some(cube), false, &mut sc_jan).unwrap();
+        let batch_jan = e_jan
+            .value_batch(&boards, Some(cube), false, &mut sc_jan)
+            .unwrap();
         for (i, b) in boards.iter().enumerate() {
             let single = e_jan.value(b, Some(cube), false, &mut sc_jan).unwrap() as f32;
-            assert_eq!(batch_jan[i].to_bits(), single.to_bits(), "Prob5Jan mismatch at {i}");
+            assert_eq!(
+                batch_jan[i].to_bits(),
+                single.to_bits(),
+                "Prob5Jan mismatch at {i}"
+            );
         }
 
         // 3. Cubeful (mixed turns with White-owned cube + is_cube_action = true)
         let m_cf = make_synthetic_model("cubeful_perspective196", 200, OutputMode::Equity, 1, 22);
         let e_cf = make_engine(m_cf, EngineMode::Cubeful);
         let mut sc_cf = e_cf.new_scratch();
-        let batch_cf = e_cf.value_batch(&boards, Some(cube), true, &mut sc_cf).unwrap();
+        let batch_cf = e_cf
+            .value_batch(&boards, Some(cube), true, &mut sc_cf)
+            .unwrap();
         for (i, b) in boards.iter().enumerate() {
             let single = e_cf.value(b, Some(cube), true, &mut sc_cf).unwrap() as f32;
-            assert_eq!(batch_cf[i].to_bits(), single.to_bits(), "Cubeful mismatch at {i}");
+            assert_eq!(
+                batch_cf[i].to_bits(),
+                single.to_bits(),
+                "Cubeful mismatch at {i}"
+            );
         }
     }
 }
