@@ -52,6 +52,29 @@ class TestCollectEpisode:
 
 
 class TestTrainerPrimitives:
+    def test_cpu_adam_accepts_foreach(self):
+        net = TDNetwork(hidden_sizes=[16])
+        trainer = Trainer(TDAgent(net), optimizer_kwargs={"foreach": True})
+        group = trainer.optimizer.param_groups[0]
+        assert group["foreach"] is True
+        assert not group.get("fused")
+        assert [id(p) for p in group["params"]] == [id(p) for p in net.parameters()]
+
+    def test_cpu_adam_retries_with_all_parameters(self, monkeypatch):
+        init = torch.optim.Adam.__init__
+
+        def reject_fused(optimizer, params, **kwargs):
+            if kwargs.get("fused"):
+                list(params)
+                raise RuntimeError("fused Adam unavailable")
+            init(optimizer, params, **kwargs)
+
+        monkeypatch.setattr(torch.optim.Adam, "__init__", reject_fused)
+        net = TDNetwork(hidden_sizes=[16])
+        trainer = Trainer(TDAgent(net))
+        params = trainer.optimizer.param_groups[0]["params"]
+        assert [id(p) for p in params] == [id(p) for p in net.parameters()]
+
     def test_train_step_decreases_loss_on_repeat(self):
         """A single batch trained on repeatedly should reduce its own loss."""
         net = TDNetwork(hidden_sizes=[16], output_mode="equity")

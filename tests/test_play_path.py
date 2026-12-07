@@ -149,6 +149,18 @@ def test_root_filter_requires_c(P, tmp_path, monkeypatch):
         _resolve(None, (PROD_PROB5, "model", True, 0), RANDOM)
 
 
+def test_head_to_head_accepts_neon(monkeypatch):
+    from experiments.head_to_head import run
+    from unittest.mock import Mock
+
+    play = Mock()
+    monkeypatch.setattr(run, "run_head_to_head", play)
+    monkeypatch.setattr(sys, "argv", ["run.py", "--side1", "random", "--side2", "random",
+                                      "--c-api-backend", "neon"])
+    run.main()
+    assert play.call_args.kwargs["c_api_backend"] == "neon"
+
+
 @pytest.mark.parametrize("cmd,msg", [
     (["play_models.py", "--model1", PROD_PROB5, "--random", "--c-api", "--python-api"],
      "--c-api and --python-api are mutually exclusive"),

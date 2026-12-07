@@ -5,10 +5,10 @@
     idx, next_state, value = eng.best_move(state, (3, 1), match_state, plies=1)
     agent = CAgent("best_models/cubeless_prob5_512_512_256_256.pt", plies=1)
 
-Backend: `backend=` argument, else the PURETD_BACKEND env, else the first
-of torch, simd, neon, cblas, ref whose libpuretd_<b>.so is next to this module
-(or in PURETD_LIBDIR). play_backend() is the play paths' choice (neon on
-arm64, simd on x86-64, unless named). `ensure_lib(backend)` builds a missing library, or one
+The backend argument overrides PURETD_BACKEND. Otherwise prefer the play
+default (neon on arm64, simd on x86-64) when built, then the first built
+backend in BACKENDS. Libraries live next to this module or in PURETD_LIBDIR.
+`ensure_lib(backend)` builds a missing library, or one
 whose ABI tag differs from ABI_VERSION, on demand; load_lib refuses a
 library whose bgc_abi_version or struct sizes differ, naming the rebuild.
 1-ply root move filter: `Engine(..., root_filter=T)` / `set_root_filter(T)`
@@ -208,12 +208,12 @@ def available_backends():
 
 
 def play_backend(backend=None):
-    """The play paths' backend: `backend`, else PURETD_BACKEND, else simd."""
+    """Choose the explicit backend, PURETD_BACKEND, or the architecture default."""
     return backend or os.environ.get("PURETD_BACKEND", "").strip() or PLAY_BACKEND
 
 
 def default_backend():
-    """PURETD_BACKEND, else simd if built, else the first built backend."""
+    """Use PURETD_BACKEND, the built architecture default, or the first built backend."""
     env = os.environ.get("PURETD_BACKEND", "").strip()
     if env:
         return env

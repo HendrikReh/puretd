@@ -180,7 +180,7 @@ class RustAgent(Agent):
         cube_fold: bool = True,
         fold_0ply: bool = True,
         cube_levels_none: bool = False,
-        clamp_cubeful_leaves: bool = False,
+        clamp_cubeful_leaves: Optional[bool] = None,
         parity_internal_fold: bool = False,
         parity_select1_root: bool = False,
         threads: Optional[int] = None,

@@ -197,6 +197,26 @@ def test_twoply_streaming_and_callback_cancel():
             ag.analyze_moves(st, (3, 1), ms, preset="analysis-2ply", on_depth=_abort)
 
 
+def test_three_ply_money_cube_preset_clamps_leaves():
+    # Both sides have borne off checkers. This board produces out-of-bounds network
+    # leaves in the production cubeful model, affecting the searched double/take equity.
+    points = [0] * 24
+    points[13], points[6], points[10], points[17] = 2, 1, -2, -1
+    board = BoardState(points, [0, 0], [12, 12], 0)
+    cube = MatchState()
+    preset = "analysis-3ply-cube"
+    with RustAgent(CUBEFUL_PT, threads=2) as default:
+        depths = []
+        named = default.analyze_cube(board, cube, preset=preset, on_depth=lambda u: depths.append(u["depth"]))
+    assert depths == [1, 2, 3]
+    assert named["plies"] == 3
+    with RustAgent(CUBEFUL_PT, preset=preset, threads=2) as configured:
+        assert configured.analyze_cube(board, cube, plies=3) == named
+    with RustAgent(CUBEFUL_PT, preset=preset, clamp_cubeful_leaves=False, threads=2) as raw:
+        assert raw.analyze_cube(board, cube, plies=3)["v_double_take"] != named["v_double_take"]
+        assert raw.analyze_cube(board, cube, preset=preset) == named
+
+
 # ── 4. Match play (prob5 + MET + Janowski) ───────────────────────────────────
 
 

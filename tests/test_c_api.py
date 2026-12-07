@@ -13,7 +13,7 @@ exists). Acceptance (c_api spec, never widened):
     up to the first near-tie; dice stream equal to Python's
     random.Random; full games equal (counts, result) when no near-tie
 
-Backends: simd by default; every backend (ref, simd, cblas, torch) under
+Backends: neon on arm64, simd on x86-64 by default; every backend under
 --slow / BG_TESTS_SLOW=1; CAPI_BACKENDS=ref,simd picks them explicitly.
 Sizes: CAPI_FULL=1 runs the full pools and 25 prod-net 1-ply points.
 CAPI_N0 (0-ply points per pool, default 300), CAPI_N1 (1-ply points on
@@ -28,6 +28,7 @@ import random
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -125,7 +126,26 @@ def _stale(so, backend):
              os.path.join(REPO, "c_engine", "bg_engine.h"),
              os.path.join(REPO, "c_inference", "nn_eval.c"),
              os.path.join(REPO, "c_inference", "nn_eval.h")]
+    if backend == "neon":
+        rust = Path(REPO) / "rust"
+        srcs.extend([rust / "Cargo.toml", rust / "Cargo.lock"])
+        for crate in ("puretd-capi-neon", "puretd-nn"):
+            srcs.append(rust / crate / "Cargo.toml")
+            srcs.extend((rust / crate / "src").rglob("*.rs"))
     return os.path.getmtime(so) < max(os.path.getmtime(f) for f in srcs)
+
+
+@pytest.mark.parametrize("changed", [
+    "Cargo.toml", "Cargo.lock", "puretd-capi-neon/Cargo.toml",
+    "puretd-capi-neon/src/lib.rs", "puretd-nn/Cargo.toml", "puretd-nn/src/neon.rs",
+])
+def test_rust_input_invalidates_neon_library(changed, tmp_path, monkeypatch):
+    so = tmp_path / "libpuretd_neon.so"
+    so.touch()
+    updated = Path(REPO) / "rust" / changed
+    monkeypatch.setattr(os.path, "getmtime", lambda f: 2 if Path(f) == updated else 1)
+    assert _stale(so, "neon")
+    assert not _stale(so, "ref")
 
 
 @functools.lru_cache(maxsize=None)
