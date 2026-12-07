@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import time
+from textwrap import dedent
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -88,14 +89,6 @@ def test_idle_worker_death_then_shutdown_does_not_hang():
     assert time.monotonic() - t0 < 15
 
 
-def _segfault(x):
-    import ctypes
-    if x == 0:
-        ctypes.string_at(0)   # SIGSEGV
-    time.sleep(0.2)
-    return x
-
-
 def test_death_reports_the_signal():
     pool = GuardedPool(2, context=mp.get_context("spawn"))
     try:
@@ -119,30 +112,42 @@ def test_maxtasksperchild_recycling_is_not_a_death():
         shutdown_pool(pool, timeout=5)
 
 
-def test_native_crash_prints_a_traceback(tmp_path):
-    # faulthandler is enabled in every GuardedPool worker, so a SIGSEGV
-    # leaves a stack on the worker's stderr (the training log).
-    code = (
-        "import multiprocessing as mp, sys\n"
-        f"sys.path[:0] = [{REPO!r}, {os.path.dirname(__file__)!r}]\n"
-        "from puretd.training.pool_guard import (\n"
-        "    GuardedPool, PoolWatch, WorkerDied, shutdown_pool,\n"
-        ")\n"
-        "from test_pool_guard import _segfault\n"
-        "if __name__ == '__main__':\n"
-        "    pool = GuardedPool(2, context=mp.get_context('spawn'))\n"
-        "    try:\n"
-        "        PoolWatch(pool, poll=0.2).map(_segfault, range(4))\n"
-        "    except WorkerDied as e:\n"
-        "        print('DIED:', e, flush=True)\n"
-        "    shutdown_pool(pool, timeout=5)\n")
-    script = tmp_path / "crash.py"
-    script.write_text(code)
+def test_worker_fault_handler_prints_a_traceback(tmp_path):
+    script = tmp_path / "worker_fault.py"
+    script.write_text(dedent(f"""\
+        import faulthandler
+        import multiprocessing as mp
+        import os
+        import signal
+        import sys
+
+        sys.path.insert(0, {REPO!r})
+        from puretd.training.pool_guard import GuardedPool, PoolWatch, WorkerDied, shutdown_pool
+
+        # Spawn runs this before GuardedPool installs its handler. After
+        # dumping the traceback, faulthandler restores this handler and
+        # re-raises SIGSEGV. Exit before macOS can report a native crash.
+        faulthandler.disable()
+        signal.signal(signal.SIGSEGV, lambda *_: os._exit(3))
+
+        def trigger_fault(_):
+            signal.raise_signal(signal.SIGSEGV)
+
+        if __name__ == "__main__":
+            pool = GuardedPool(1, context=mp.get_context("spawn"))
+            try:
+                PoolWatch(pool, poll=0.2).map(trigger_fault, [None])
+            except WorkerDied as error:
+                print(error, flush=True)
+            finally:
+                shutdown_pool(pool, timeout=5)
+        """))
     out = subprocess.run([sys.executable, str(script)], capture_output=True,
                          text=True, timeout=120)
-    assert "Fatal Python error: Segmentation fault" in out.stderr
-    assert "_segfault" in out.stderr
-    assert "killed by SIGSEGV" in out.stdout
+    assert out.returncode == 0, out
+    assert "Fatal Python error: Segmentation fault" in out.stderr, out
+    assert "in trigger_fault" in out.stderr, out
+    assert "exit code 3" in out.stdout, out
 
 
 # ── End to end: kill a worker inside a real training run ─────────────
