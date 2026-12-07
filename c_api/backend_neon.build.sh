@@ -29,8 +29,11 @@ fi
 BACKEND_SRC=backend_neon.c
 BACKEND_CC=gcc
 BACKEND_CFLAGS="-std=gnu11"
-BACKEND_LDFLAGS="$_neon_lib"
+# The archive path follows CARGO_TARGET_DIR and may contain spaces: it goes
+# in the array, so it reaches the linker as one argument.
+BACKEND_LINK_ARGS=("$_neon_lib")
+BACKEND_LDFLAGS=""
 if [ "$(uname -s)" != "Darwin" ]; then
-    BACKEND_LDFLAGS="$BACKEND_LDFLAGS -lpthread -ldl"
+    BACKEND_LDFLAGS="-lpthread -ldl"
 fi
 BACKEND_LINKER=gcc

@@ -15,10 +15,15 @@
 #   CFLAGS_EXTRA    appended to every compile
 #
 # A backend's build file (backend_<b>.build.sh) is sourced and sets
-# BACKEND_SRC, BACKEND_CC, BACKEND_CFLAGS, BACKEND_LDFLAGS, BACKEND_LINKER;
-# it returns non-zero when its dependencies are missing (the backend is
-# skipped; the exit status is 1 only for a backend named on the command
-# line).
+# BACKEND_SRC, BACKEND_CC, BACKEND_CFLAGS, BACKEND_LDFLAGS, BACKEND_LINKER
+# and optionally the array BACKEND_LINK_ARGS; it returns non-zero when its
+# dependencies are missing (the backend is skipped; the exit status is 1
+# only for a backend named on the command line).
+#
+# BACKEND_LDFLAGS is a string split on whitespace into linker arguments.
+# BACKEND_LINK_ARGS is a Bash array, one linker argument per element, passed
+# verbatim ahead of BACKEND_LDFLAGS: use it for anything that holds a path
+# (a path with a space must stay one argument).
 #
 # Each output is linked to a temp name and renamed into place, so a
 # concurrent process never loads a half-written library. Objects go to a
@@ -55,6 +60,7 @@ for b in "${backends[@]}"; do
     bf="backend_$b.build.sh"
     if [ ! -f "$bf" ]; then echo "[$b] skip: no $bf"; skipped+=("$b"); continue; fi
     BACKEND_SRC=""; BACKEND_CC=gcc; BACKEND_CFLAGS=""; BACKEND_LDFLAGS=""; BACKEND_LINKER=gcc
+    BACKEND_LINK_ARGS=()
     if ! source "./$bf"; then echo "[$b] skip: dependencies missing"; skipped+=("$b"); continue; fi
     if [ ! -f "$BACKEND_SRC" ]; then echo "[$b] skip: no source ($BACKEND_SRC)"; skipped+=("$b"); continue; fi
 
@@ -76,7 +82,7 @@ for b in "${backends[@]}"; do
 
     $BACKEND_LINKER -shared $_bgt_link_extra -o "$OUT/.tmp.$$.libbgt_$b.so" \
         "$obj/backend_shim.o" "$obj/backend.o" "$obj/nn_eval.o" "$obj/bg_engine.o" \
-        $BACKEND_LDFLAGS -lm
+        ${BACKEND_LINK_ARGS[@]+"${BACKEND_LINK_ARGS[@]}"} $BACKEND_LDFLAGS -lm
     mv -f "$OUT/.tmp.$$.libbgt_$b.so" "$OUT/libbgt_$b.so"
     echo "[$b] -> $OUT/libbgt_$b.so"
 
@@ -85,7 +91,7 @@ for b in "${backends[@]}"; do
     gcc $BASE_CFLAGS -c puretd_janowski.c -o "$obj/puretd_janowski.o"
     $BACKEND_LINKER -shared $_puretd_link_extra -o "$OUT/.tmp.$$.libpuretd_$b.so" \
         "$obj/puretd.o" "$obj/puretd_collect.o" "$obj/puretd_janowski.o" "$obj/backend.o" "$obj/nn_eval.o" "$obj/bg_engine.o" \
-        $BACKEND_LDFLAGS -lm
+        ${BACKEND_LINK_ARGS[@]+"${BACKEND_LINK_ARGS[@]}"} $BACKEND_LDFLAGS -lm
     mv -f "$OUT/.tmp.$$.libpuretd_$b.so" "$OUT/libpuretd_$b.so"
     echo "[$b] -> $OUT/libpuretd_$b.so"
     gcc $BASE_CFLAGS -o "$OUT/.tmp.$$.puretd_selfplay_$b" example_selfplay.c \

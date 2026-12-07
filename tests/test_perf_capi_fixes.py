@@ -6,7 +6,9 @@ import ctypes
 import os
 import platform
 import random
+import shutil
 import struct
+import subprocess
 import sys
 import threading
 
@@ -87,6 +89,28 @@ def test_build_scripts_flags_and_no_fast_math():
     assert "-mcpu=native" in open(os.path.join(_REPO, "c_engine", "build_unix.sh")).read()
     assert "-mcpu=native" in open(os.path.join(_REPO, "c_engine", "build_nply.sh")).read()
     assert "target-cpu=native" in open(os.path.join(_REPO, "c_api", "backend_neon.build.sh")).read()
+
+
+def test_neon_build_links_with_space_in_cargo_target_dir(tmp_path):
+    """The NEON archive lives under CARGO_TARGET_DIR. A target directory with
+    a space in its path must reach the linker as one argument for both shared
+    libraries (libbgt_neon.so and libpuretd_neon.so)."""
+    if platform.machine() not in ("arm64", "aarch64"):
+        pytest.skip("neon backend needs arm64")
+    if shutil.which("gcc") is None or shutil.which("cargo") is None:
+        pytest.skip("gcc or cargo not found")
+    target = tmp_path / "cargo target"
+    out = tmp_path / "out dir"
+    r = subprocess.run(
+        ["bash", os.path.join(_REPO, "c_api", "build.sh"), "neon"],
+        capture_output=True, text=True,
+        env=dict(os.environ, CARGO_TARGET_DIR=str(target), OUT=str(out)))
+    log = r.stdout + r.stderr
+    assert r.returncode == 0 and "built: neon" in log, log
+    assert (target / "release" / "libpuretd_capi_neon.a").is_file(), log
+    assert (out / "libbgt_neon.so").is_file(), log
+    lib = ctypes.CDLL(str(out / "libpuretd_neon.so"))
+    assert hasattr(lib, "bgc_open_ex")
 
 
 # ── P5: LUT+NEON encode_state & CompactBoard bitmask movegen ─────────────────
