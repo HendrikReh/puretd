@@ -52,8 +52,9 @@ money plays Jacoby by default (`--no-jacoby` to disable) with gnubg's native
 money cube; `--log-runaway 256` archives the record of any game that reaches
 cube 128.
 
-Checkpoint and `janowski:` sides play through the C API (`c_api/`, simd,
-built on demand; needs gcc) with the Python agents' decisions up to float
+Checkpoint and `janowski:` sides play through the C API (`c_api/`, `neon`
+on arm64 and `simd` on x86-64, built on demand with gcc and, for `neon`,
+Cargo) with the Python agents' decisions up to float
 near-ties. A run it cannot serve (2-ply, `--bf16` prob5) plays on the
 Python path after one NOTE; `--c-api` makes that an error, `--python-api`
 selects the Python path, `--c-api-backend` picks the backend. The npz

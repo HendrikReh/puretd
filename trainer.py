@@ -880,14 +880,21 @@ def build_optimizer(
     device,
     optimizer_kwargs: Optional[dict] = None,
 ):
-    """Build optimizer, enabling fused Adam on CPU where supported (bitwise
-    identical to unfused Adam on CPU, ~25-42% faster on Apple Silicon)."""
+    """Prefer fused CPU Adam unless the caller selects an implementation.
+
+    A float32 step matched unfused Adam on Apple Silicon with PyTorch 2.15.
+    Rounding can differ with bfloat16. Pass optimizer_kwargs={"fused": False}
+    to retain the unfused implementation.
+    """
     kwargs = dict(optimizer_kwargs or {})
     if (
         optimizer_cls is torch.optim.Adam
         and "fused" not in kwargs
+        and "foreach" not in kwargs
         and torch.device(device).type == "cpu"
     ):
+        # Adam may consume network.parameters() before rejecting fused mode.
+        params = list(params)
         try:
             return optimizer_cls(params, lr=lr, fused=True, **kwargs)
         except (TypeError, RuntimeError):
