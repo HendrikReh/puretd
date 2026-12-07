@@ -5,6 +5,7 @@ gnubg_fallbacks = "0"."""
 
 import glob
 import os
+import shlex
 import subprocess
 import sys
 
@@ -116,10 +117,24 @@ for line in fh:
 
 
 def _fake(tmp_path):
-    fake = tmp_path / "fake_gnubg.py"
-    fake.write_text(f"#!{sys.executable}\n" + _FAKE_GNUBG)
-    fake.chmod(0o755)
-    return fake
+    script = tmp_path / "fake_gnubg.py"
+    script.write_text(_FAKE_GNUBG)
+    # A shebang cannot quote an interpreter path that contains spaces.
+    launcher = tmp_path / "fake_gnubg"
+    command = shlex.join([sys.executable, str(script)])
+    launcher.write_text(f'#!/bin/sh\nexec {command} "$@"\n')
+    launcher.chmod(0o755)
+    return launcher
+
+
+def test_fake_gnubg_starts_with_spaced_interpreter_path(tmp_path, monkeypatch):
+    fixture_dir = tmp_path / "GNUbg fixture"
+    fixture_dir.mkdir()
+    python = fixture_dir / "test python"
+    python.symlink_to(sys.executable)
+    monkeypatch.setattr(sys, "executable", str(python))
+    subprocess.run([_fake(fixture_dir), "-c"], stdin=subprocess.DEVNULL,
+                   check=True, timeout=10)
 
 
 def test_request_timeout(tmp_path, monkeypatch):
