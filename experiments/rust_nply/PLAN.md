@@ -396,6 +396,19 @@ Repeat with `--mode prob5jan` for Janowski money evaluation. The counts are uppe
 
 `--skip-3ply` runs baselines only. Add `--rollout-cube` to include rollout-fast. Select either `--wide-check N` for the wider filtered reference or `--exact-check N` for the full-width reference. Each compares the first N sampled positions in each requested category, including positions where the prototype kept only one checker move. Exact depth 3 can be expensive in contact. Use `--n-checker 0` or `--n-cube 0` to limit the comparison to one category.
 
+#### Corrected paired results, 7 December 2026
+
+Both modes loaded 231 checker positions and 66 cube positions from the seven reference files, with zero missing files or malformed records. Missing rollouts for a selected move excluded 15 checker positions in cubeful mode and 14 in Janowski mode. Each cube tier was scored on the same 66 offers and 24 takes.
+
+| Mode | Decision | Scored decisions | 0-ply PR | 1-ply PR | 2-ply base PR | 2-ply clamp PR | 3-ply PR | Paired gain over 2-ply base, PR |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| cubeful | Checker | 216 | 6.705 | 5.338 | 5.421 | 5.421 | 4.477 | +0.943 ± 1.546 |
+| cubeful | Cube | 90 | 11.521 | 9.484 | 5.080 | 5.185 | 4.410 | +0.670 ± 2.129 |
+| prob5jan | Checker | 217 | 6.663 | 5.530 | 4.013 | 4.013 | 3.808 | +0.205 ± 1.225 |
+| prob5jan | Cube | 90 | 9.501 | 9.586 | 9.933 | 9.933 | 3.955 | +5.978 ± 9.492 |
+
+Positive gain means lower error at 3-ply. Each reported margin is 1.96 times the standard error of paired decision differences. All four intervals include zero. The two cube subdecisions from the same position can be correlated. These runs measured decision quality under concurrent local workloads.
+
 On 7 December 2026 the full-width path was checked on the first eligible containment cube position (`a109dbbeb0b58aa59e9a426574d2b962`, `--n-checker 0 --n-cube 1 --exact-check 1`). The narrow and full-width policies chose the same action, for 0.000 PR pruning loss on that single decision. The sample is too small to establish the 0.02 PR pruning criterion. A separate checker check on containment position `28732d34354d522af40c48d892633464` verified that a single survivor entered the wide comparison and contributed one paired decision.
 
 ### Historical Phase 6 measurements (6 December 2026)
