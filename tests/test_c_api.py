@@ -1297,15 +1297,18 @@ def _replay_two(P, backend, models, plies, seed):
 def _hh_worker(PM, c_api, backend, oneply, n_pairs, seed_base):
     """play_models._play_matches_worker for a PROD_CUBEFUL_3L (side 1) vs
     prod (side 2) cubeful-money H-H with paired dice from seed_base, pairs
-    [0, n_pairs): the pool worker of experiments/head_to_head/run.py,
-    with (--c-api --c-api-backend backend) or without. The worker pins
-    torch to one thread; restored here."""
+    [0, n_pairs): the agents and game loop (_build_side, _run_match_games)
+    of the pool workers of experiments/head_to_head/run.py, with (--c-api
+    --c-api-backend backend) or without, and without --rust-api. The
+    worker pins torch to one thread; restored here."""
     threads = torch.get_num_threads()
     try:
         return PM._play_matches_worker(
             (PROD_CUBEFUL_3L, PROD_CUBEFUL, 2 * n_pairs, "model", "model", 0, 1, False,
              True, True, oneply, oneply, 0, 0, 0.0, False, (seed_base, 0), None,
-             c_api, backend if c_api else None))
+             c_api, backend if c_api else None,
+             # rust_api, plies1, plies2, rust_preset, rust_threads, rust_cache_mb
+             False, None, None, None, None, 32))
     finally:
         torch.set_num_threads(threads)
 

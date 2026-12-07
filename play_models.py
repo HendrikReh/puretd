@@ -1016,7 +1016,11 @@ def _play_matches_chunk(task):
 
 
 def _play_matches_worker(args):
-    """Pool worker: build both sides and play `num_games` games."""
+    """Build both sides, play `num_games` games and close the engines, in
+    the calling process. The pool itself runs `_init_match_worker` and
+    `_play_matches_chunk`, which share `_build_side` and `_run_match_games`
+    with this function; tests/test_c_api.py calls it directly. `args` is
+    positional: a new field needs the same change in that caller."""
     os.environ["OMP_NUM_THREADS"] = "1"
     os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "1")
     try:
