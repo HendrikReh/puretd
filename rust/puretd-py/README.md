@@ -96,6 +96,11 @@ with RustAgent(
     print(top["moves"], f"{top['stats']['mean']:+.4f} ± {top['stats']['std_err']:.4f}")
 ```
 
+For three-ply money cube analysis, call
+`agent.analyze_cube(state, ms, preset="analysis-3ply-cube")`. This preset applies
+the benchmarked inner move filters and clamps cubeful network leaves at each
+depth, including the previews delivered to `on_depth`.
+
 ### Match Play (`prob5` + Kazaross-XG2 MET + Janowski)
 
 ```python
@@ -120,7 +125,7 @@ with RustAgent(
 | --- | --- | --- |
 | `model` | *(required)* | Path to format-2 BGNV `.bin` or PyTorch `.pt` checkpoint |
 | `plies` | `0` | Default decision depth (`0`, `1`, or `2`) for `Agent` methods |
-| `preset` | `None` | Move-filter preset: `"analysis-1ply"`, `"analysis-2ply"`, `"play-2ply"`, `"exact"` |
+| `preset` | `None` | Fixed-depth search configuration: `"analysis-1ply"`, `"analysis-2ply"`, `"play-2ply"`, `"exact"`, `"analysis-3ply-cube"` |
 | `twoply_k` | `None` | Fixed top-`k` non-terminal L1 filter (`MoveFilter::top_k(k)`), for `TDAgent`/`bg_nply` parity |
 | `root_filter` | `None` | Root filter: `float` threshold, `(min_keep, max_keep, thresh)`, dict, or filter preset name |
 | `level1_filter` | `None` | Level-1 (`d = 2`) filter: same formats as `root_filter` |
@@ -130,7 +135,7 @@ with RustAgent(
 | `prob5_bearoff` | `False` | Route cubeless `prob5` `TIER_TS` positions to exact two-sided bearoff |
 | `board_sanity` | `None` (`True` for `janowski`) | Apply GNUbg 1.08 impossible gammon/backgammon zeroing |
 | `janowski_x` | `0.76` | Janowski cube-life index `x` |
-| `clamp_cubeful_leaves` | `False` | Clamp unbounded cubeful MLP leaf outputs to legal payoff bounds |
+| `clamp_cubeful_leaves` | `None` | Override the fixed-depth leaf clamp. Defaults to enabled for `"analysis-3ply-cube"` and disabled for other configurations |
 | `threads` | `None` (P-core count) | Per-engine expectimax `rayon` thread count (`1` recommended inside worker pools) |
 | `cache_mb` | `32` | Per-engine L2/SLC transposition cache budget in MiB (`0` disables; `16` recommended in pools) |
 

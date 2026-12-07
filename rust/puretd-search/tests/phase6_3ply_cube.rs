@@ -9,12 +9,13 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use puretd_nn::bgnv::{Activation, OutputMode};
 use puretd_nn::Model;
 use puretd_search::{
     filter_hash, AnalysisPreset, BearoffStore, CancelToken, CubeOwner, CubeState, Engine,
-    EngineMode, MatchContext, MatchCubeOwner, MoveFilter, SearchConfig, SearchScratch,
+    EngineMode, MatchContext, MatchCubeOwner, MoveFilter, SearchConfig, SearchError, SearchScratch,
 };
-use puretd_sys::{BoardState, WHITE};
+use puretd_sys::{BoardState, Play, MAX_PLAYS, WHITE};
 
 fn exports_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -23,6 +24,61 @@ fn exports_dir() -> PathBuf {
         .parent()
         .unwrap()
         .join("local-exports")
+}
+
+// Small board-dependent networks keep the parity checks runnable in a clean checkout.
+fn fixture_model(mode: EngineMode) -> Arc<Model> {
+    let (encoder, inputs, output, bias) = match mode {
+        EngineMode::Cubeful => ("cubeful_perspective196", 200, OutputMode::Equity, 1.5),
+        EngineMode::Prob5 | EngineMode::Prob5Jan => ("perspective196", 196, OutputMode::Prob5, 0.0),
+        _ => unreachable!(),
+    };
+    let hidden = 8;
+    let weights = |n: usize| {
+        (0..n)
+            .map(|i| ((i * 13 % 47) as f32 - 23.0) / 50.0)
+            .collect()
+    };
+    let outputs = output.output_dim();
+    Arc::new(
+        Model::from_parts(
+            encoder,
+            inputs,
+            Activation::Relu,
+            output,
+            vec![hidden],
+            &[weights(inputs * hidden), weights(hidden * outputs)],
+            &[vec![0.1; hidden], vec![bias; outputs]],
+        )
+        .unwrap(),
+    )
+}
+
+fn small_contact_board() -> BoardState {
+    let mut points = [0; 24];
+    points[13] = 2;
+    points[6] = 1;
+    points[10] = -2;
+    points[17] = -1;
+    BoardState {
+        points,
+        bar: [0; 2],
+        off: [12; 2],
+        turn: WHITE,
+    }
+}
+
+fn parity_engine(
+    model: &Arc<Model>,
+    mode: EngineMode,
+    bearoff: Option<&Arc<BearoffStore>>,
+    config: SearchConfig,
+) -> Engine {
+    let engine = Engine::from_model_with_config(Arc::clone(model), mode, config).unwrap();
+    match bearoff {
+        Some(bo) => engine.with_bearoff(bo.clone()),
+        None => engine,
+    }
 }
 
 /// Non-trivial contact board with both sides holding points (used for 3-ply cube tests).
@@ -76,53 +132,94 @@ fn preset_and_filter_hash_invariants() {
 }
 
 #[test]
-fn money_cube_3ply_zero_ulp_determinism_and_streaming() {
-    let dir = exports_dir();
-    let cf_path = dir.join("cubeful_money_512_512_256_256.bin");
-    let bo_path = dir.join("bg_bearoff_c.bin");
-    if !cf_path.exists() || !bo_path.exists() {
-        eprintln!("skipping money_cube_3ply test (local-exports missing)");
-        return;
-    }
-
-    let model = Arc::new(Model::load(&cf_path).expect("load cubeful model"));
-    let bearoff = Arc::new(BearoffStore::open(&bo_path).expect("open bearoff"));
-    let board = contact_test_board();
-    let cube = CubeState {
-        owner: CubeOwner::Centered,
-        value: 1,
-        jacoby: true,
-    };
-
-    let base_cfg = SearchConfig::analysis_3ply_cube(EngineMode::Cubeful);
-
-    let eng_1t_nocache = Engine::from_model(model.clone(), EngineMode::Cubeful)
-        .unwrap()
-        .with_bearoff(bearoff.clone())
-        .with_config(SearchConfig {
-            threads: 1,
+fn candidate_evaluation_validates_cube_before_dispatch() {
+    let model = fixture_model(EngineMode::Cubeful);
+    let mut plays = vec![Play::default(); MAX_PLAYS];
+    assert!(BoardState::initial().legal_plays(3, 1, &mut plays) > 0);
+    let candidates = [(0, plays[0].resulting_state)];
+    for threads in [1, 2] {
+        let config = SearchConfig {
+            threads,
             cache_mb: 0,
-            ..base_cfg
-        })
+            ..SearchConfig::default()
+        };
+        let engine = parity_engine(&model, EngineMode::Cubeful, None, config);
+        let mut scratch = engine.new_scratch();
+        assert!(matches!(
+            engine.eval_candidates_at_depth(&candidates, None, 2, &mut scratch),
+            Err(SearchError::MissingCube)
+        ));
+        let invalid = CubeState::new(CubeOwner::Centered, 3, true);
+        assert!(matches!(
+            engine.eval_candidates_at_depth(&candidates, Some(invalid), 2, &mut scratch),
+            Err(SearchError::InvalidArguments(_))
+        ));
+    }
+}
+
+#[test]
+fn named_preset_separates_clamped_and_unclamped_cache_entries() {
+    let mode = EngineMode::Cubeful;
+    let board = small_contact_board();
+    let cube = CubeState::centered(true);
+    let config = SearchConfig {
+        clamp_cubeful_leaves: false,
+        threads: 1,
+        ..SearchConfig::analysis_3ply_cube(mode)
+    };
+    let engine = parity_engine(&fixture_model(mode), mode, None, config);
+    let mut scratch = engine.new_scratch();
+    let raw = engine.analyze_cube(&board, cube, 3, &mut scratch).unwrap();
+    let clamped = engine
+        .analyze_cube_preset(&board, cube, AnalysisPreset::Analysis3PlyCube, &mut scratch)
         .unwrap();
-    let eng_1t_cache = Engine::from_model(model.clone(), EngineMode::Cubeful)
-        .unwrap()
-        .with_bearoff(bearoff.clone())
-        .with_config(SearchConfig {
-            threads: 1,
-            cache_mb: 32,
-            ..base_cfg
-        })
-        .unwrap();
-    let eng_par = Engine::from_model(model.clone(), EngineMode::Cubeful)
-        .unwrap()
-        .with_bearoff(bearoff.clone())
-        .with_config(SearchConfig {
-            threads: 10,
-            cache_mb: 32,
-            ..base_cfg
-        })
-        .unwrap();
+    // On this fixture the take branch exceeds the legal payoff without the clamp.
+    assert_ne!(raw.v_double_take.to_bits(), clamped.v_double_take.to_bits());
+    let fixed_depth = engine.analyze_cube(&board, cube, 3, &mut scratch).unwrap();
+    assert_eq!(
+        raw.v_double_take.to_bits(),
+        fixed_depth.v_double_take.to_bits()
+    );
+}
+
+#[test]
+fn cubeful_money_3ply_parity() {
+    let mode = EngineMode::Cubeful;
+    check_money_parity(fixture_model(mode), mode, None, small_contact_board());
+}
+
+#[test]
+fn janowski_money_3ply_parity() {
+    let mode = EngineMode::Prob5Jan;
+    check_money_parity(fixture_model(mode), mode, None, small_contact_board());
+}
+
+fn check_money_parity(
+    model: Arc<Model>,
+    mode: EngineMode,
+    bearoff: Option<&Arc<BearoffStore>>,
+    board: BoardState,
+) {
+    let cube = CubeState::centered(true);
+    let base_cfg = SearchConfig::analysis_3ply_cube(mode);
+    let engine = |threads, cache_mb| {
+        parity_engine(
+            &model,
+            mode,
+            bearoff,
+            SearchConfig {
+                threads,
+                cache_mb,
+                ..base_cfg
+            },
+        )
+    };
+    let eng_1t_nocache = engine(1, 0);
+    let eng_1t_cache = engine(1, 32);
+    let eng_par = engine(10, 32);
+    // Per-call preset selection on an ordinarily configured engine must match fixed depth
+    // with the benchmark's explicit configuration.
+    let eng_default = parity_engine(&model, mode, bearoff, SearchConfig::default_for_mode(mode));
 
     let mut s1 = SearchScratch::new(&model);
     let mut s2 = SearchScratch::new(&model);
@@ -133,7 +230,7 @@ fn money_cube_3ply_zero_ulp_determinism_and_streaming() {
         .unwrap();
     let r_1t_c = eng_1t_cache.analyze_cube(&board, cube, 3, &mut s2).unwrap();
     let r_par = eng_par.analyze_cube(&board, cube, 3, &mut s3).unwrap();
-    let r_preset = eng_par
+    let r_preset = eng_default
         .analyze_cube_preset(&board, cube, AnalysisPreset::Analysis3PlyCube, &mut s3)
         .unwrap();
 
@@ -160,8 +257,8 @@ fn money_cube_3ply_zero_ulp_determinism_and_streaming() {
     // Streaming emits depths [1, 2, 3] and final depth-3 matches preset bit-identically.
     let cancel = CancelToken::new();
     let mut seen_depths = Vec::new();
-    eng_par.clear_cache();
-    let r_stream = eng_par
+    eng_default.clear_cache();
+    let r_stream = eng_default
         .analyze_cube_streaming(
             &board,
             cube,
@@ -212,17 +309,27 @@ fn money_cube_3ply_zero_ulp_determinism_and_streaming() {
 
 #[test]
 fn match_cube_3ply_zero_ulp_determinism_and_streaming() {
-    let dir = exports_dir();
-    let p5_path = dir.join("cubeless_prob5_512_512_256_256.bin");
-    let bo_path = dir.join("bg_bearoff_c.bin");
-    if !p5_path.exists() || !bo_path.exists() {
-        eprintln!("skipping match_cube_3ply test (local-exports missing)");
-        return;
-    }
+    check_match_parity(
+        fixture_model(EngineMode::Prob5),
+        None,
+        small_contact_board(),
+    );
+}
 
-    let model = Arc::new(Model::load(&p5_path).expect("load prob5 model"));
-    let bearoff = Arc::new(BearoffStore::open(&bo_path).expect("open bearoff"));
+#[test]
+#[ignore = "requires exported production money and prob5 models and the bearoff table"]
+fn production_model_money_and_match_parity() {
+    let dir = exports_dir();
+    let bearoff = Arc::new(BearoffStore::open(dir.join("bg_bearoff_c.bin")).unwrap());
+    let cubeful = Arc::new(Model::load(dir.join("cubeful_money_512_512_256_256.bin")).unwrap());
+    let prob5 = Arc::new(Model::load(dir.join("cubeless_prob5_512_512_256_256.bin")).unwrap());
     let board = contact_test_board();
+    check_money_parity(cubeful, EngineMode::Cubeful, Some(&bearoff), board);
+    check_money_parity(prob5.clone(), EngineMode::Prob5Jan, Some(&bearoff), board);
+    check_match_parity(prob5, Some(&bearoff), board);
+}
+
+fn check_match_parity(model: Arc<Model>, bearoff: Option<&Arc<BearoffStore>>, board: BoardState) {
     let ctx = MatchContext {
         my_away: 5,
         opp_away: 5,
@@ -232,24 +339,20 @@ fn match_cube_3ply_zero_ulp_determinism_and_streaming() {
     };
 
     let base_cfg = SearchConfig::analysis_3ply_cube(EngineMode::Prob5);
-    let eng_1t_nc = Engine::from_model(model.clone(), EngineMode::Prob5)
-        .unwrap()
-        .with_bearoff(bearoff.clone())
-        .with_config(SearchConfig {
-            threads: 1,
-            cache_mb: 0,
-            ..base_cfg
-        })
-        .unwrap();
-    let eng_par = Engine::from_model(model.clone(), EngineMode::Prob5)
-        .unwrap()
-        .with_bearoff(bearoff.clone())
-        .with_config(SearchConfig {
-            threads: 10,
-            cache_mb: 32,
-            ..base_cfg
-        })
-        .unwrap();
+    let engine = |threads, cache_mb| {
+        parity_engine(
+            &model,
+            EngineMode::Prob5,
+            bearoff,
+            SearchConfig {
+                threads,
+                cache_mb,
+                ..base_cfg
+            },
+        )
+    };
+    let eng_1t_nc = engine(1, 0);
+    let eng_par = engine(10, 32);
 
     let r_1t_nc = eng_1t_nc
         .analyze_match_cube(&board, ctx, AnalysisPreset::Analysis3PlyCube)
