@@ -4407,7 +4407,10 @@ impl Engine {
             .then(|| {
                 self.shared_handle(
                     Arc::clone(&self.met),
-                    SearchConfig { clamp_cubeful_leaves: true, ..self.config },
+                    SearchConfig {
+                        clamp_cubeful_leaves: true,
+                        ..self.config
+                    },
                 )
             })
     }
