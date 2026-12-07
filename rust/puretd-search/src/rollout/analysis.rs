@@ -38,15 +38,15 @@ use crate::expectimax::leaves::{
     leaf_jan_batch, leaf_scalar_batch, prob5_postprocess_board, terminal_mover_value, JanBranch,
     JanLeaf, LeafScratch,
 };
+use crate::expectimax::types::{
+    fold_money_cube, money_cube_decision, persp_to_c, CubeLevels, CubeState, EngineMode,
+    SearchError,
+};
 use crate::match_play::met::{
     fold_match_cube, match_cube_decision, match_janowski_mwc, match_janowski_mwc_folded,
     MatchContext, MatchEquityTable,
 };
 use crate::parallel::{build_all_core_pool, CancelToken};
-use crate::expectimax::types::{
-    fold_money_cube, money_cube_decision, persp_to_c, CubeLevels, CubeState, EngineMode,
-    SearchError,
-};
 
 use super::rng::{CandidateRolloutStats, RolloutAccumulator, TrialDiceStream, TrialOutcome};
 use super::types::{
@@ -573,13 +573,20 @@ fn eval_match_prob5_batch_safe(
         compact_idx.reserve(n_nn);
         for i in 0..n {
             if !handled_by_bo[i] {
-                compact_feats
-                    .extend_from_slice(&feats196[i * BASE_FEATURES_196..(i + 1) * BASE_FEATURES_196]);
+                compact_feats.extend_from_slice(
+                    &feats196[i * BASE_FEATURES_196..(i + 1) * BASE_FEATURES_196],
+                );
                 compact_idx.push(i);
             }
         }
         raw_out.resize(n_nn * 5, 0.0);
-        model.forward_batch(compact_feats, BASE_FEATURES_196, n_nn, raw_out, eval_scratch);
+        model.forward_batch(
+            compact_feats,
+            BASE_FEATURES_196,
+            n_nn,
+            raw_out,
+            eval_scratch,
+        );
 
         for (ci, &orig_i) in compact_idx.iter().enumerate() {
             let base = ci * 5;
@@ -1545,11 +1552,8 @@ impl Engine {
         if config.truncate_plies.is_some_and(|lim| lim <= 1) {
             return Ok(());
         }
-        let mut seen: Vec<(
-            BoardState,
-            Option<PreCubeDecision>,
-            Option<Arc<PlyVrEntry>>,
-        )> = Vec::with_capacity(21);
+        let mut seen: Vec<(BoardState, Option<PreCubeDecision>, Option<Arc<PlyVrEntry>>)> =
+            Vec::with_capacity(21);
 
         for r0 in 0..21 {
             if cancel.is_cancelled() {
@@ -1643,41 +1647,34 @@ impl Engine {
         if config.truncate_plies.is_some_and(|lim| lim <= 1) {
             return Ok(());
         }
-        let mut seen0: Vec<(
-            BoardState,
-            Option<PreCubeDecision>,
-            Option<Arc<PlyVrEntry>>,
-        )> = Vec::with_capacity(21);
-        let mut seen1: Vec<(
-            BoardState,
-            Option<PreCubeDecision>,
-            Option<Arc<PlyVrEntry>>,
-        )> = Vec::with_capacity(21);
+        let mut seen0: Vec<(BoardState, Option<PreCubeDecision>, Option<Arc<PlyVrEntry>>)> =
+            Vec::with_capacity(21);
+        let mut seen1: Vec<(BoardState, Option<PreCubeDecision>, Option<Arc<PlyVrEntry>>)> =
+            Vec::with_capacity(21);
 
-        let resolve_pre_cube =
-            |board1: &BoardState,
-             c: CubeState,
-             scratch: &mut RolloutScratch|
-             -> (Option<PreCubeDecision>, CubeState, bool) {
-                if fold_enabled && c.can_offer(board1.turn) && c.value < MAX_ROLLOUT_MONEY_CUBE {
-                    let persp = c.persp_for(board1.turn);
-                    let (v_nd, v_dt) =
-                        self.eval_money_cube_pair(board1, c, config.playout_plies, scratch);
-                    let (offer, take) = money_cube_decision(v_nd, v_dt, persp, c.jacoby);
-                    if offer {
-                        if !take {
-                            return (Some(PreCubeDecision::DoubleDrop), c, true);
-                        }
-                        return (
-                            Some(PreCubeDecision::DoubleTake),
-                            c.after_take(board1.turn),
-                            false,
-                        );
+        let resolve_pre_cube = |board1: &BoardState,
+                                c: CubeState,
+                                scratch: &mut RolloutScratch|
+         -> (Option<PreCubeDecision>, CubeState, bool) {
+            if fold_enabled && c.can_offer(board1.turn) && c.value < MAX_ROLLOUT_MONEY_CUBE {
+                let persp = c.persp_for(board1.turn);
+                let (v_nd, v_dt) =
+                    self.eval_money_cube_pair(board1, c, config.playout_plies, scratch);
+                let (offer, take) = money_cube_decision(v_nd, v_dt, persp, c.jacoby);
+                if offer {
+                    if !take {
+                        return (Some(PreCubeDecision::DoubleDrop), c, true);
                     }
-                    return (Some(PreCubeDecision::NoDouble), c, false);
+                    return (
+                        Some(PreCubeDecision::DoubleTake),
+                        c.after_take(board1.turn),
+                        false,
+                    );
                 }
-                (None, c, false)
-            };
+                return (Some(PreCubeDecision::NoDouble), c, false);
+            }
+            (None, c, false)
+        };
 
         for r0 in 0..21 {
             if cancel.is_cancelled() {
@@ -2182,7 +2179,13 @@ impl Engine {
                 &mut scratch.match_handled_by_bo,
             );
         }
-        self.build_match_ply_vr_entry_from_probs(ctx, &opp_ctx, fold_enabled, playout_plies, scratch)
+        self.build_match_ply_vr_entry_from_probs(
+            ctx,
+            &opp_ctx,
+            fold_enabled,
+            playout_plies,
+            scratch,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2203,11 +2206,8 @@ impl Engine {
         let x = self.config().janowski_x;
         let board_sanity = self.config().board_sanity;
         let ctx1_in = ctx0.flipped();
-        let mut seen: Vec<(
-            BoardState,
-            Option<PreCubeDecision>,
-            Option<Arc<PlyVrEntry>>,
-        )> = Vec::with_capacity(21);
+        let mut seen: Vec<(BoardState, Option<PreCubeDecision>, Option<Arc<PlyVrEntry>>)> =
+            Vec::with_capacity(21);
 
         for r0 in 0..21 {
             if cancel.is_cancelled() {
@@ -2309,53 +2309,46 @@ impl Engine {
         let ctx0_in = ctx0.flipped();
         let ctx1_in = ctx1.flipped();
 
-        let mut seen0: Vec<(
-            BoardState,
-            Option<PreCubeDecision>,
-            Option<Arc<PlyVrEntry>>,
-        )> = Vec::with_capacity(21);
-        let mut seen1: Vec<(
-            BoardState,
-            Option<PreCubeDecision>,
-            Option<Arc<PlyVrEntry>>,
-        )> = Vec::with_capacity(21);
+        let mut seen0: Vec<(BoardState, Option<PreCubeDecision>, Option<Arc<PlyVrEntry>>)> =
+            Vec::with_capacity(21);
+        let mut seen1: Vec<(BoardState, Option<PreCubeDecision>, Option<Arc<PlyVrEntry>>)> =
+            Vec::with_capacity(21);
 
-        let resolve_match_cube =
-            |board1: &BoardState,
-             c_in: MatchContext,
-             p_cached: Option<[f64; 5]>,
-             scratch: &mut RolloutScratch|
-             -> (Option<PreCubeDecision>, MatchContext, bool) {
-                if fold_enabled && c_in.can_offer() {
-                    let (v_nd, v_dt) = if config.playout_plies == 1 {
-                        self.eval_match_w_1ply_pair_seq(board1, &c_in, scratch)
-                    } else {
-                        let p = p_cached.unwrap_or_else(|| {
-                            eval_match_prob5_single_safe(
-                                self.model(),
-                                board1,
-                                self.bearoff_ref(),
-                                board_sanity,
-                                &mut scratch.eval,
-                            )
-                        });
-                        (
-                            match_janowski_mwc(&p, &c_in, met, x),
-                            match_janowski_mwc(&p, &c_in.after_take(), met, x),
+        let resolve_match_cube = |board1: &BoardState,
+                                  c_in: MatchContext,
+                                  p_cached: Option<[f64; 5]>,
+                                  scratch: &mut RolloutScratch|
+         -> (Option<PreCubeDecision>, MatchContext, bool) {
+            if fold_enabled && c_in.can_offer() {
+                let (v_nd, v_dt) = if config.playout_plies == 1 {
+                    self.eval_match_w_1ply_pair_seq(board1, &c_in, scratch)
+                } else {
+                    let p = p_cached.unwrap_or_else(|| {
+                        eval_match_prob5_single_safe(
+                            self.model(),
+                            board1,
+                            self.bearoff_ref(),
+                            board_sanity,
+                            &mut scratch.eval,
                         )
-                    };
-                    let v_dp = c_in.drop_mwc(met);
-                    let (offer, take) = match_cube_decision(v_nd, v_dt, v_dp, true);
-                    if offer {
-                        if !take {
-                            return (Some(PreCubeDecision::DoubleDrop), c_in, true);
-                        }
-                        return (Some(PreCubeDecision::DoubleTake), c_in.after_take(), false);
+                    });
+                    (
+                        match_janowski_mwc(&p, &c_in, met, x),
+                        match_janowski_mwc(&p, &c_in.after_take(), met, x),
+                    )
+                };
+                let v_dp = c_in.drop_mwc(met);
+                let (offer, take) = match_cube_decision(v_nd, v_dt, v_dp, true);
+                if offer {
+                    if !take {
+                        return (Some(PreCubeDecision::DoubleDrop), c_in, true);
                     }
-                    return (Some(PreCubeDecision::NoDouble), c_in, false);
+                    return (Some(PreCubeDecision::DoubleTake), c_in.after_take(), false);
                 }
-                (None, c_in, false)
-            };
+                return (Some(PreCubeDecision::NoDouble), c_in, false);
+            }
+            (None, c_in, false)
+        };
 
         for r0 in 0..21 {
             if cancel.is_cancelled() {
@@ -2397,8 +2390,10 @@ impl Engine {
                     } else {
                         None
                     };
-                    let (dec0, c0_after, drop0) = resolve_match_cube(&b0, ctx0_in, shared_p, scratch);
-                    let (dec1, c1_after, drop1) = resolve_match_cube(&b0, ctx1_in, shared_p, scratch);
+                    let (dec0, c0_after, drop0) =
+                        resolve_match_cube(&b0, ctx0_in, shared_p, scratch);
+                    let (dec1, c1_after, drop1) =
+                        resolve_match_cube(&b0, ctx1_in, shared_p, scratch);
                     let (vr0, vr1) = match (drop0, drop1) {
                         (false, false) => {
                             expand21_dedup(&b0, &mut scratch.expand);
@@ -2476,7 +2471,8 @@ impl Engine {
                 {
                     seen0.push((board1, None, None));
                 } else {
-                    let (dec, c_after, dropped) = resolve_match_cube(&board1, ctx0_in, None, scratch);
+                    let (dec, c_after, dropped) =
+                        resolve_match_cube(&board1, ctx0_in, None, scratch);
                     let vr = if dropped {
                         None
                     } else {
@@ -2505,7 +2501,8 @@ impl Engine {
                 {
                     seen1.push((board1, None, None));
                 } else {
-                    let (dec, c_after, dropped) = resolve_match_cube(&board1, ctx1_in, None, scratch);
+                    let (dec, c_after, dropped) =
+                        resolve_match_cube(&board1, ctx1_in, None, scratch);
                     let vr = if dropped {
                         None
                     } else {
@@ -2846,9 +2843,8 @@ impl Engine {
 
         if let Some(ref pool) = pool {
             let slots = OutcomeSlots::new(total_tasks);
-            let trial_done: Vec<AtomicUsize> = (0..total_trials)
-                .map(|_| AtomicUsize::new(0))
-                .collect();
+            let trial_done: Vec<AtomicUsize> =
+                (0..total_trials).map(|_| AtomicUsize::new(0)).collect();
             let next_item = AtomicUsize::new(0);
             let aborted = AtomicBool::new(false);
             let active_workers = AtomicUsize::new(n_workers);
@@ -2886,8 +2882,7 @@ impl Engine {
                                     unsafe {
                                         slots_ref.write(item, out);
                                     }
-                                    let prev =
-                                        trial_done_ref[t_idx].fetch_add(1, Ordering::SeqCst);
+                                    let prev = trial_done_ref[t_idx].fetch_add(1, Ordering::SeqCst);
                                     if prev + 1 == n_cands
                                         && t_idx <= waiting_trial_ref.load(Ordering::SeqCst)
                                     {
@@ -2946,8 +2941,7 @@ impl Engine {
                         if next_commit >= total_trials {
                             break;
                         }
-                        next_report =
-                            (next_commit + config.batch_size as usize).min(total_trials);
+                        next_report = (next_commit + config.batch_size as usize).min(total_trials);
                         continue;
                     }
 
@@ -3634,12 +3628,8 @@ impl Engine {
                         }
                         if mode == EngineMode::Prob5Jan {
                             if let Some(p) = bo.exact_probs5(&lane.board) {
-                                let nd = bgc_jan_equity(
-                                    &p,
-                                    persp_to_c(persp),
-                                    cfg.janowski_x,
-                                    c.jacoby,
-                                );
+                                let nd =
+                                    bgc_jan_equity(&p, persp_to_c(persp), cfg.janowski_x, c.jacoby);
                                 let at = bgc_jan_equity(
                                     &p,
                                     persp_to_c(CubePerspective::Theirs),
@@ -3791,12 +3781,8 @@ impl Engine {
                                 ];
                                 let c = lanes[li].cube.expect("cube");
                                 let persp = c.persp_for(lanes[li].board.turn);
-                                let nd = bgc_jan_equity(
-                                    &p,
-                                    persp_to_c(persp),
-                                    cfg.janowski_x,
-                                    c.jacoby,
-                                );
+                                let nd =
+                                    bgc_jan_equity(&p, persp_to_c(persp), cfg.janowski_x, c.jacoby);
                                 let at = bgc_jan_equity(
                                     &p,
                                     persp_to_c(CubePerspective::Theirs),
@@ -3974,9 +3960,8 @@ impl Engine {
                     }
                     let rep_start = mb.replies.len();
                     let route_bo = match mode {
-                        EngineMode::Cubeful => {
-                            bo_opt.is_some_and(|bo| bo.may_reach(&lane.board, 1, cfg.bearoff_hazard))
-                        }
+                        EngineMode::Cubeful => bo_opt
+                            .is_some_and(|bo| bo.may_reach(&lane.board, 1, cfg.bearoff_hazard)),
                         EngineMode::Prob5 => cfg.prob5_bearoff && bo_opt.is_some(),
                         EngineMode::Prob5Jan => bo_opt.is_some(),
                         _ => false,
@@ -3994,7 +3979,8 @@ impl Engine {
                             mb.replies.push(ReplyRef::non_terminal(u_idx));
                         }
                     }
-                    mb.lane_spans.push((li, rep_start, mb.replies.len(), route_bo));
+                    mb.lane_spans
+                        .push((li, rep_start, mb.replies.len(), route_bo));
                 }
 
                 let n_nt = mb.non_term_boards.len();
@@ -4458,8 +4444,7 @@ impl Engine {
         let met = self.met();
         let x = self.config().janowski_x;
         let board_sanity = self.config().board_sanity;
-        let fold_enabled =
-            self.config().cube_levels != CubeLevels::None && self.config().cube_fold;
+        let fold_enabled = self.config().cube_levels != CubeLevels::None && self.config().cube_fold;
         let bo_opt = self.bearoff_ref();
 
         let mut remaining = n_lanes;
@@ -5231,13 +5216,8 @@ impl Engine {
             EngineMode::Cubeful | EngineMode::Prob5Jan => {
                 let c = cube.expect("cubeful mode requires cube");
                 let persp = c.persp_for(board.turn);
-                let ev = bo.playout_eval(
-                    board,
-                    persp,
-                    fold,
-                    self.config().bearoff_hazard,
-                    bo_scratch,
-                )?;
+                let ev =
+                    bo.playout_eval(board, persp, fold, self.config().bearoff_hazard, bo_scratch)?;
                 Some((ev.race_equity, [ev.win_prob, 0.0, 0.0, 0.0, 0.0]))
             }
             EngineMode::Prob5 if self.config().prob5_bearoff => {

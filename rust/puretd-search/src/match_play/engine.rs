@@ -19,14 +19,18 @@ use rayon::prelude::*;
 use crate::bearoff::lookup::BearoffLookup;
 use crate::expectimax::cache::{CacheKey, CacheValue};
 use crate::expectimax::engine::{Engine, MAX_DEPTH};
-use crate::expectimax::expand::{expand21_dedup, expand_roll_root, pack_board, ExpandScratch, DICE_WEIGHTS};
+use crate::expectimax::expand::{
+    expand21_dedup, expand_roll_root, pack_board, ExpandScratch, DICE_WEIGHTS,
+};
 use crate::expectimax::leaves::{eval_prob5_net_single, prob5_postprocess_board};
+use crate::expectimax::types::{
+    filter_hash, AnalysisPreset, CubeLevels, EngineMode, MoveFilter, SearchError,
+};
 use crate::match_play::met::{
     fold_match_cube, match_cube_decision, match_janowski_mwc, match_janowski_mwc_folded,
     mwc_to_emg_unit, MatchContext,
 };
 use crate::parallel::CancelToken;
-use crate::expectimax::types::{filter_hash, AnalysisPreset, CubeLevels, EngineMode, MoveFilter, SearchError};
 
 /// Maximum simultaneous match contexts evaluated in a single `V`/`W` node.
 ///
@@ -312,13 +316,20 @@ fn eval_match_prob5_batch(
         compact_idx.reserve(n_nn);
         for i in 0..n {
             if !handled_by_bo[i] {
-                compact_feats
-                    .extend_from_slice(&feats196[i * BASE_FEATURES_196..(i + 1) * BASE_FEATURES_196]);
+                compact_feats.extend_from_slice(
+                    &feats196[i * BASE_FEATURES_196..(i + 1) * BASE_FEATURES_196],
+                );
                 compact_idx.push(i);
             }
         }
         raw_out.resize(n_nn * 5, 0.0);
-        model.forward_batch(compact_feats, BASE_FEATURES_196, n_nn, raw_out, eval_scratch);
+        model.forward_batch(
+            compact_feats,
+            BASE_FEATURES_196,
+            n_nn,
+            raw_out,
+            eval_scratch,
+        );
 
         for (ci, &orig_i) in compact_idx.iter().enumerate() {
             let base = ci * 5;

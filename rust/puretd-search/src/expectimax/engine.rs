@@ -28,13 +28,13 @@ use crate::expectimax::leaves::{
     leaf_pre_cube_single, leaf_scalar_batch, prob5_postprocess_board, terminal_mover_value,
     terminal_opp_value, JanBranch, JanLeaf, LeafScratch, MAX_MONEY_CTXS,
 };
-use crate::match_play::engine::MatchWorkerScratch;
-use crate::match_play::met::MatchEquityTable;
-use crate::parallel::{build_pcore_pool, CancelToken};
 use crate::expectimax::types::{
     filter_hash, fold_money_cube, persp_to_c, AnalysisPreset, CubeEval, CubeLevels, CubeState,
     DepthUpdate, EngineMode, MoveFilter, ScoredMove, SearchConfig, SearchError,
 };
+use crate::match_play::engine::MatchWorkerScratch;
+use crate::match_play::met::MatchEquityTable;
+use crate::parallel::{build_pcore_pool, CancelToken};
 
 /// Maximum supported expectimax depth (`0..=MAX_DEPTH` plies).
 pub const MAX_DEPTH: usize = 3;
@@ -146,8 +146,9 @@ fn eval_prob5_batch_vecs(
         compact_idx.reserve(n_nn);
         for i in 0..n {
             if !handled_by_bo[i] {
-                compact_feats
-                    .extend_from_slice(&feats196[i * BASE_FEATURES_196..(i + 1) * BASE_FEATURES_196]);
+                compact_feats.extend_from_slice(
+                    &feats196[i * BASE_FEATURES_196..(i + 1) * BASE_FEATURES_196],
+                );
                 compact_idx.push(i);
             }
         }
@@ -645,8 +646,8 @@ impl Engine {
     pub fn with_threads(mut self, threads: usize) -> Self {
         let n = threads.max(1);
         self.config.threads = n;
-        self.pool = build_opt_pool(n)
-            .expect("failed to build rayon thread pool for requested threads");
+        self.pool =
+            build_opt_pool(n).expect("failed to build rayon thread pool for requested threads");
         self
     }
 
@@ -671,8 +672,8 @@ impl Engine {
     /// Update the engine's [`SearchConfig`].
     pub fn set_config(&mut self, config: SearchConfig) -> Result<(), SearchError> {
         config.validate(self.mode)?;
-        let cache_changed =
-            config.cache_mb != self.config.cache_mb || config.cache_stats != self.config.cache_stats;
+        let cache_changed = config.cache_mb != self.config.cache_mb
+            || config.cache_stats != self.config.cache_stats;
         let threads_changed = config.threads.max(1) != self.config.threads.max(1);
         self.config = config;
         if cache_changed {
@@ -1215,20 +1216,11 @@ impl Engine {
                 let mut out_v = [0.0; MAX_MONEY_CTXS];
                 if req_cubes.len() == 1 {
                     let persp = req_cubes[0].persp_for(board.turn);
-                    out_v[0] = bo.race_equity(
-                        board,
-                        persp,
-                        fold,
-                        self.config.bearoff_hazard,
-                        bo_scratch,
-                    )?;
+                    out_v[0] =
+                        bo.race_equity(board, persp, fold, self.config.bearoff_hazard, bo_scratch)?;
                 } else {
-                    let eqs = bo.race_equities_all(
-                        board,
-                        fold,
-                        self.config.bearoff_hazard,
-                        bo_scratch,
-                    )?;
+                    let eqs =
+                        bo.race_equities_all(board, fold, self.config.bearoff_hazard, bo_scratch)?;
                     for (i, &c) in req_cubes.iter().enumerate() {
                         out_v[i] = eqs[c.persp_for(board.turn) as usize];
                     }
@@ -1288,12 +1280,8 @@ impl Engine {
                     && cubes[1].persp_for(board.turn) == CubePerspective::Theirs
                 {
                     let persp0 = cubes[0].persp_for(board.turn);
-                    let (nd, dt) = bo.race_cube_values(
-                        board,
-                        persp0,
-                        self.config.bearoff_hazard,
-                        bo_scratch,
-                    )?;
+                    let (nd, dt) =
+                        bo.race_cube_values(board, persp0, self.config.bearoff_hazard, bo_scratch)?;
                     out_v[0] = nd;
                     out_v[1] = dt * 0.5;
                 } else if cubes.len() == 1 {
@@ -1306,12 +1294,8 @@ impl Engine {
                         bo_scratch,
                     )?;
                 } else {
-                    let eqs = bo.race_equities_all(
-                        board,
-                        false,
-                        self.config.bearoff_hazard,
-                        bo_scratch,
-                    )?;
+                    let eqs =
+                        bo.race_equities_all(board, false, self.config.bearoff_hazard, bo_scratch)?;
                     for (i, &c) in cubes.iter().enumerate() {
                         out_v[i] = eqs[c.persp_for(board.turn) as usize];
                     }
@@ -2925,7 +2909,8 @@ impl Engine {
                                     persp_to_c(persp),
                                     self.config.janowski_x,
                                     c.jacoby,
-                                ) as f32,
+                                )
+                                    as f32,
                             };
                             continue;
                         }
@@ -2961,12 +2946,9 @@ impl Engine {
                             clamped[4] as f64,
                         ];
                         let persp = c.persp_for(boards[idx].turn);
-                        out[idx] = bgc_jan_equity(
-                            &p,
-                            persp_to_c(persp),
-                            self.config.janowski_x,
-                            c.jacoby,
-                        ) as f32;
+                        out[idx] =
+                            bgc_jan_equity(&p, persp_to_c(persp), self.config.janowski_x, c.jacoby)
+                                as f32;
                     }
                 }
                 Ok(out)
@@ -3599,7 +3581,8 @@ impl Engine {
         F: FnMut(DepthUpdate),
     {
         check_cancel(Some(cancel))?;
-        let mut scratch_guard = SearchScratchGuard::checkout(&self.search_scratch_pool, &self.model);
+        let mut scratch_guard =
+            SearchScratchGuard::checkout(&self.search_scratch_pool, &self.model);
         let scratch = scratch_guard.get_mut();
         match preset {
             AnalysisPreset::Analysis1Ply => {
@@ -4480,7 +4463,8 @@ impl Engine {
         F: FnMut(DepthUpdate),
     {
         check_cancel(Some(cancel))?;
-        let mut scratch_guard = SearchScratchGuard::checkout(&self.search_scratch_pool, &self.model);
+        let mut scratch_guard =
+            SearchScratchGuard::checkout(&self.search_scratch_pool, &self.model);
         let scratch = scratch_guard.get_mut();
         match preset {
             AnalysisPreset::Analysis1Ply => {

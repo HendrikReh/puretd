@@ -1451,7 +1451,11 @@ mod tests {
         let verify_val = |k: usize, v: CacheValue| match (k % 3, v) {
             (0, CacheValue::Scalar(x)) => {
                 let base = x as u64;
-                assert_eq!((base / 1_000_000) as usize, k, "torn scalar on key {k}: {x}");
+                assert_eq!(
+                    (base / 1_000_000) as usize,
+                    k,
+                    "torn scalar on key {k}: {x}"
+                );
             }
             (1, CacheValue::Janowski { val, sec }) => {
                 assert_eq!(
@@ -1464,7 +1468,11 @@ mod tests {
             (2, CacheValue::Prob5(p)) => {
                 for (j, &pj) in p.iter().enumerate() {
                     let exp = p[0] + 0.5 * (j as f64);
-                    assert_eq!(pj.to_bits(), exp.to_bits(), "torn Prob5[{j}] on key {k}: {p:?}");
+                    assert_eq!(
+                        pj.to_bits(),
+                        exp.to_bits(),
+                        "torn Prob5[{j}] on key {k}: {p:?}"
+                    );
                 }
                 assert_eq!((((p[0] * 4.0) as u64) / 1_000_000) as usize, k);
             }

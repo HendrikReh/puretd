@@ -390,13 +390,9 @@ pub fn leaf_post_cube_single(
             let cube = cube.expect("Prob5Jan leaf requires CubeState");
             let persp = cube.persp_for(board.turn);
             if let Some(bo) = bearoff {
-                if let Some(ev) = bo.jan_leaf_eval(
-                    board,
-                    Some(persp),
-                    false,
-                    config.bearoff_hazard,
-                    bo_scratch,
-                ) {
+                if let Some(ev) =
+                    bo.jan_leaf_eval(board, Some(persp), false, config.bearoff_hazard, bo_scratch)
+                {
                     return match ev {
                         BearoffJanEval::Exact { eqs, .. } => eqs[persp as usize],
                         BearoffJanEval::Probs5(p) => {
@@ -485,13 +481,9 @@ pub fn leaf_pre_cube_single(
             let persp = cube.persp_for(board.turn);
             let fold = config.cube_fold && config.cube_levels != CubeLevels::None;
             if let Some(bo) = bearoff {
-                if let Some(ev) = bo.jan_leaf_eval(
-                    board,
-                    Some(persp),
-                    fold,
-                    config.bearoff_hazard,
-                    bo_scratch,
-                ) {
+                if let Some(ev) =
+                    bo.jan_leaf_eval(board, Some(persp), fold, config.bearoff_hazard, bo_scratch)
+                {
                     return match ev {
                         BearoffJanEval::Exact { eqs, .. } => eqs[persp as usize],
                         BearoffJanEval::Probs5(p) => {

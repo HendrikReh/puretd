@@ -14,9 +14,7 @@ pub use match_play::{engine as match_engine, met};
 pub use rollout::{rng as rollout_rng, vr_match};
 
 pub use bearoff::{BearoffError, BearoffStore};
-pub use bearoff_api::{
-    BearoffLookup, BearoffPlayoutEval, BearoffScratch, BearoffTier,
-};
+pub use bearoff_api::{BearoffLookup, BearoffPlayoutEval, BearoffScratch, BearoffTier};
 pub use cache::{
     CacheKey, CacheStats, CacheValue, LocalTranspositionCache, TranspositionCache, DEFAULT_CACHE_MB,
 };
@@ -52,6 +50,5 @@ pub use types::{
     ScoredMove, SearchConfig, SearchError, DEFAULT_JANOWSKI_X,
 };
 pub use vr_match::{
-    opening_roll, play_batch_vr, play_game_vr, PyMt19937, VrBatchConfig, VrGameResult,
-    VrPairResult,
+    opening_roll, play_batch_vr, play_game_vr, PyMt19937, VrBatchConfig, VrGameResult, VrPairResult,
 };

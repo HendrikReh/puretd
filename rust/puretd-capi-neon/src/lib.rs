@@ -179,10 +179,9 @@ fn lookup_cached_model(key: &ModelKey) -> Result<Option<Arc<Model>>, String> {
         loop {
             match &*st {
                 PendingState::Building => {
-                    st = p
-                        .cv
-                        .wait(st)
-                        .map_err(|_| "pending model condvar poisoned".to_string())?;
+                    st =
+                        p.cv.wait(st)
+                            .map_err(|_| "pending model condvar poisoned".to_string())?;
                 }
                 PendingState::Done(res) => return res.clone().map(Some),
             }
@@ -224,7 +223,9 @@ where
             let mut guard = cache
                 .lock()
                 .map_err(|_| "model cache mutex poisoned".to_string())?;
-            guard.retain(|(_, entry)| !matches!(entry, CacheEntry::Ready(w) if w.strong_count() == 0));
+            guard.retain(
+                |(_, entry)| !matches!(entry, CacheEntry::Ready(w) if w.strong_count() == 0),
+            );
 
             let mut found_ready = None;
             let mut found_pending = None;
@@ -267,10 +268,9 @@ where
             loop {
                 match &*st {
                     PendingState::Building => {
-                        st = p
-                            .cv
-                            .wait(st)
-                            .map_err(|_| "pending model condvar poisoned".to_string())?;
+                        st =
+                            p.cv.wait(st)
+                                .map_err(|_| "pending model condvar poisoned".to_string())?;
                     }
                     PendingState::Done(res) => return res.clone(),
                 }
@@ -1282,8 +1282,20 @@ mod tests {
             let mut ref1 = vec![0.0f32; n];
             let mut got0 = vec![0.0f32; n];
             let mut got1 = vec![0.0f32; n];
-            puretd_neon_backend_forward(be, x0.as_ptr(), stride as c_int, n as c_int, ref0.as_mut_ptr());
-            puretd_neon_backend_forward(be, x1.as_ptr(), stride as c_int, n as c_int, ref1.as_mut_ptr());
+            puretd_neon_backend_forward(
+                be,
+                x0.as_ptr(),
+                stride as c_int,
+                n as c_int,
+                ref0.as_mut_ptr(),
+            );
+            puretd_neon_backend_forward(
+                be,
+                x1.as_ptr(),
+                stride as c_int,
+                n as c_int,
+                ref1.as_mut_ptr(),
+            );
             let handled = puretd_neon_backend_forward_cubeful2(
                 be,
                 x_base.as_ptr(),
