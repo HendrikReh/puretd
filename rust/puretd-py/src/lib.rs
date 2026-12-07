@@ -728,7 +728,7 @@ impl RustEngine {
         cube_fold = true,
         fold_0ply = true,
         cube_levels_none = false,
-        clamp_cubeful_leaves = false,
+        clamp_cubeful_leaves = None,
         parity_internal_fold = false,
         parity_select1_root = false,
         root_filter = None,
@@ -750,7 +750,7 @@ impl RustEngine {
         cube_fold: bool,
         fold_0ply: bool,
         cube_levels_none: bool,
-        clamp_cubeful_leaves: bool,
+        clamp_cubeful_leaves: Option<bool>,
         parity_internal_fold: bool,
         parity_select1_root: bool,
         root_filter: Option<&Bound<'_, PyAny>>,
@@ -777,13 +777,10 @@ impl RustEngine {
             EngineMode::from_model_kind(model.kind())
         };
 
-        let mut cfg = SearchConfig::default_for_mode(mode);
-        if let Some(p_name) = preset {
-            let p = parse_analysis_preset(p_name)?;
-            cfg.root_filter = p.root_filter();
-            cfg.level1_filter = p.level1_filter();
-            cfg.level2_filter = p.level2_filter();
-        }
+        let mut cfg = match preset {
+            Some(name) => SearchConfig::for_preset(mode, parse_analysis_preset(name)?),
+            None => SearchConfig::default_for_mode(mode),
+        };
         if let Some(rf) = root_filter {
             cfg.root_filter = parse_move_filter(rf)?;
         }
@@ -809,7 +806,9 @@ impl RustEngine {
         };
         cfg.bearoff_hazard = bearoff_hazard;
         cfg.prob5_bearoff = prob5_bearoff;
-        cfg.clamp_cubeful_leaves = clamp_cubeful_leaves;
+        if let Some(clamp) = clamp_cubeful_leaves {
+            cfg.clamp_cubeful_leaves = clamp;
+        }
         cfg.parity_internal_fold = parity_internal_fold;
         cfg.parity_select1_root = parity_select1_root;
         cfg.cache_mb = cache_mb;

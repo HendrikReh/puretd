@@ -511,9 +511,9 @@ pub struct Engine {
     config: SearchConfig,
     cache: Arc<TranspositionCache>,
     pool: Option<Arc<rayon::ThreadPool>>,
-    scratch_pool: Mutex<Vec<WorkerScratch>>,
-    search_scratch_pool: Mutex<Vec<SearchScratch>>,
-    match_scratch_pool: Mutex<Vec<MatchWorkerScratch>>,
+    scratch_pool: Arc<Mutex<Vec<WorkerScratch>>>,
+    search_scratch_pool: Arc<Mutex<Vec<SearchScratch>>>,
+    match_scratch_pool: Arc<Mutex<Vec<MatchWorkerScratch>>>,
 }
 
 fn build_opt_pool(threads: usize) -> Result<Option<Arc<rayon::ThreadPool>>, SearchError> {
@@ -580,9 +580,9 @@ impl Engine {
             config,
             cache,
             pool,
-            scratch_pool: Mutex::new(Vec::new()),
-            search_scratch_pool: Mutex::new(Vec::new()),
-            match_scratch_pool: Mutex::new(Vec::new()),
+            scratch_pool: Arc::default(),
+            search_scratch_pool: Arc::default(),
+            match_scratch_pool: Arc::default(),
         })
     }
 
@@ -591,17 +591,21 @@ impl Engine {
     /// Shares the immutable neural-net weights, bearoff tables, thread pool, and transposition
     /// cache (match cache keys include `met.id_hash()` so distinct tables never collide).
     pub fn with_met(&self, met: Arc<MatchEquityTable>) -> Self {
+        self.shared_handle(met, self.config)
+    }
+
+    fn shared_handle(&self, met: Arc<MatchEquityTable>, config: SearchConfig) -> Self {
         Self {
             model: Arc::clone(&self.model),
             mode: self.mode,
             bearoff: self.bearoff.as_ref().map(Arc::clone),
             met,
-            config: self.config,
+            config,
             cache: Arc::clone(&self.cache),
             pool: self.pool.as_ref().map(Arc::clone),
-            scratch_pool: Mutex::new(Vec::new()),
-            search_scratch_pool: Mutex::new(Vec::new()),
-            match_scratch_pool: Mutex::new(Vec::new()),
+            scratch_pool: Arc::clone(&self.scratch_pool),
+            search_scratch_pool: Arc::clone(&self.search_scratch_pool),
+            match_scratch_pool: Arc::clone(&self.match_scratch_pool),
         }
     }
 
@@ -4143,6 +4147,7 @@ impl Engine {
         scratch: &mut SearchScratch,
     ) -> Result<Vec<(f64, f64)>, SearchError> {
         Self::check_depth(plies)?;
+        let cube = self.require_cube(cube)?;
         if cands.is_empty() {
             return Ok(Vec::new());
         }
@@ -4410,8 +4415,23 @@ impl Engine {
         self.analyze_cube_impl(board, cube, plies, inner, None, scratch)
     }
 
+    // Select the leaf policy for the whole call, including screening and transposition keys.
+    // The shallow handle reuses the weights, cache, workers and scratch held by this engine.
+    fn cube_preset_override(&self, preset: AnalysisPreset) -> Option<Self> {
+        (preset == AnalysisPreset::Analysis3PlyCube
+            && self.mode == EngineMode::Cubeful
+            && !self.config.clamp_cubeful_leaves)
+            .then(|| {
+                self.shared_handle(
+                    Arc::clone(&self.met),
+                    SearchConfig { clamp_cubeful_leaves: true, ..self.config },
+                )
+            })
+    }
+
     /// Full money-game cube analysis under a named [`AnalysisPreset`] (including
-    /// [`AnalysisPreset::Analysis3PlyCube`], which uses `L1 = 1..3/0.06` and `L2 = 1..2/0.04`).
+    /// [`AnalysisPreset::Analysis3PlyCube`], which uses `L1 = 1..3/0.06`, `L2 = 1..2/0.04`,
+    /// and legal payoff bounds for cubeful network leaves).
     pub fn analyze_cube_preset(
         &self,
         board: &BoardState,
@@ -4419,7 +4439,8 @@ impl Engine {
         preset: AnalysisPreset,
         scratch: &mut SearchScratch,
     ) -> Result<CubeEval, SearchError> {
-        self.analyze_cube_impl(
+        let selected = self.cube_preset_override(preset);
+        selected.as_ref().unwrap_or(self).analyze_cube_impl(
             board,
             cube,
             preset.max_depth(),
@@ -4529,7 +4550,9 @@ impl Engine {
                 Ok(ev2)
             }
             AnalysisPreset::Analysis3PlyCube => {
-                let ev1 = self.analyze_cube_impl(
+                let selected = self.cube_preset_override(preset);
+                let engine = selected.as_ref().unwrap_or(self);
+                let ev1 = engine.analyze_cube_impl(
                     board,
                     cube,
                     1,
@@ -4544,7 +4567,7 @@ impl Engine {
                     cube: Some(ev1.decision),
                 });
                 check_cancel(Some(cancel))?;
-                let ev2 = self.analyze_cube_impl(
+                let ev2 = engine.analyze_cube_impl(
                     board,
                     cube,
                     2,
@@ -4559,7 +4582,7 @@ impl Engine {
                     cube: Some(ev2.decision),
                 });
                 check_cancel(Some(cancel))?;
-                let ev3 = self.analyze_cube_impl(
+                let ev3 = engine.analyze_cube_impl(
                     board,
                     cube,
                     3,

@@ -775,17 +775,22 @@ impl SearchConfig {
         }
     }
 
+    /// Mode defaults with the move filters and cubeful leaf policy for a named preset.
+    pub fn for_preset(mode: EngineMode, preset: AnalysisPreset) -> Self {
+        Self {
+            root_filter: preset.root_filter(),
+            level1_filter: preset.level1_filter(),
+            level2_filter: preset.level2_filter(),
+            clamp_cubeful_leaves: preset == AnalysisPreset::Analysis3PlyCube,
+            ..Self::default_for_mode(mode)
+        }
+    }
+
     /// Preset configuration for Phase 6 cube-only 3-ply analysis (`L1 = 1..3 / 0.06`,
     /// `L2 = 1..2 / 0.04`, `clamp_cubeful_leaves = true`).
     #[inline]
     pub fn analysis_3ply_cube(mode: EngineMode) -> Self {
-        Self {
-            root_filter: MoveFilter::analysis_2ply_root(),
-            level1_filter: MoveFilter::analysis_3ply_cube_l1(),
-            level2_filter: Some(MoveFilter::analysis_3ply_cube_l2()),
-            clamp_cubeful_leaves: true,
-            ..Self::default_for_mode(mode)
-        }
+        Self::for_preset(mode, AnalysisPreset::Analysis3PlyCube)
     }
 
     /// Deterministic hash of all evaluator/search settings that affect internal `W`/`V` node values
