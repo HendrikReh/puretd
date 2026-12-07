@@ -1,12 +1,12 @@
 //! Phase 6 optional threshold-gated 3-ply expectimax falsification harness.
 //!
-//! Measures the exact hard kill gate from `experiments/rust_nply/PLAN.md`:
+//! Measures the strength, latency and pruning criteria from `experiments/rust_nply/PLAN.md`:
 //! 1. Latency on 10 P-cores: cubeful threshold-gated 3-ply <= 10 s on contact positions.
-//! 2. Pruning loss vs wide/exact 3-ply on contact positions: <= 0.02 PR.
+//! 2. Pruning loss vs full-width 3-ply on contact positions: <= 0.02 PR.
 //! 3. Strength gain over `analysis-2ply`: >= 0.05 PR (or >= 20% of remaining error)
 //!    on rollout-grade contact+cube benchmarks.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -16,8 +16,8 @@ use std::time::Instant;
 use puretd_nn::Model;
 use puretd_search::leaves::flip_scalar;
 use puretd_search::{
-    BearoffStore, CancelToken, CubeEval, CubeOwner, CubeState, Engine, EngineMode, MoveFilter,
-    RolloutConfig, RolloutPreset, SearchConfig, SearchScratch,
+    AnalysisPreset, BearoffStore, CancelToken, CubeOwner, CubeState, Engine, EngineMode,
+    MoveFilter, RolloutConfig, RolloutPreset, ScoredMove, SearchConfig, SearchScratch,
 };
 use puretd_sys::{BoardState, BLACK, WHITE};
 use serde::Deserialize;
@@ -57,8 +57,6 @@ struct RolloutRecord {
     equity_dp: f64,
     #[serde(default)]
     should_double_ref: bool,
-    #[serde(default)]
-    should_take_ref: bool,
 }
 
 #[derive(Clone)]
@@ -67,8 +65,8 @@ struct CheckerCase {
     board: BoardState,
     dice: (i32, i32),
     cube: CubeState,
-    /// Map from post-move `bgsage` 26-array to (cubeful_eq, cubeless_eq, is_rollout).
-    move_eqs: HashMap<[i32; 26], (f64, f64, bool)>,
+    /// Map from post-move `bgsage` 26-array to (cubeful_eq, cubeless_eq); completed rollouts only.
+    move_eqs: HashMap<[i32; 26], (f64, f64)>,
     best_cf: f64,
     best_cbl: f64,
 }
@@ -81,8 +79,8 @@ struct CubeCase {
     eq_nd: f64,
     eq_dt: f64,
     eq_dp: f64,
-    ref_double: bool,
-    ref_take: bool,
+    grade_double: bool,
+    grade_take: bool,
 }
 
 fn bgsage_to_board_white(b: &[i32; 26]) -> BoardState {
@@ -151,15 +149,22 @@ fn load_jsonl_suite(
     dir: &Path,
     files: &[(&str, usize, usize)], // (filename, max_checker, max_cube)
     stride: usize,
-) -> (Vec<CheckerCase>, Vec<CubeCase>) {
+) -> Result<(Vec<CheckerCase>, Vec<CubeCase>), String> {
+    let mut invalid = 0;
+    let mut missing = 0;
     let mut checkers = Vec::new();
     let mut cubes = Vec::new();
 
     for &(fname, max_chk, max_cb) in files {
         let path = dir.join(fname);
-        let Ok(file) = File::open(&path) else {
-            eprintln!("WARN: missing {}", path.display());
-            continue;
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                missing += 1;
+                eprintln!("Missing {}", path.display());
+                continue;
+            }
+            Err(err) => return Err(format!("{}: {err}", path.display())),
         };
         let reader = BufReader::new(file);
         let mut seen_chk = 0usize;
@@ -167,12 +172,17 @@ fn load_jsonl_suite(
         let mut kept_chk = 0usize;
         let mut kept_cb = 0usize;
 
-        for line in reader.lines().map_while(Result::ok) {
+        for (i, line) in reader.lines().enumerate() {
+            if kept_chk >= max_chk && kept_cb >= max_cb {
+                break;
+            }
+            let line = line.map_err(|err| format!("{}:{}: {err}", path.display(), i + 1))?;
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
             }
             let Ok(rec) = serde_json::from_str::<RolloutRecord>(trimmed) else {
+                invalid += 1;
                 continue;
             };
             if rec.away1 != 0 || rec.away2 != 0 {
@@ -207,15 +217,14 @@ fn load_jsonl_suite(
                 let mut move_eqs = HashMap::with_capacity(rec.moves.len());
                 let mut best_cf = f64::NEG_INFINITY;
                 let mut best_cbl = f64::NEG_INFINITY;
-                for m in &rec.moves {
-                    let is_ro = m.eval_level == "Rollout";
+                for m in rec.moves.iter().filter(|m| m.eval_level == "Rollout") {
                     if m.equity > best_cf {
                         best_cf = m.equity;
                     }
                     if m.cubeless_equity > best_cbl {
                         best_cbl = m.cubeless_equity;
                     }
-                    move_eqs.insert(m.board, (m.equity, m.cubeless_equity, is_ro));
+                    move_eqs.insert(m.board, (m.equity, m.cubeless_equity));
                 }
                 checkers.push(CheckerCase {
                     source: fname.to_string(),
@@ -231,6 +240,15 @@ fn load_jsonl_suite(
                 if rec.is_beaver || rec.eval_level != "Rollout" || cube.owner == CubeOwner::Black {
                     continue;
                 }
+                let (grade_double, grade_take) = cube_eligibility(
+                    rec.equity_nd,
+                    rec.equity_dt,
+                    rec.equity_dp,
+                    rec.should_double_ref,
+                );
+                if !grade_double && !grade_take {
+                    continue;
+                }
                 let idx = seen_cb;
                 seen_cb += 1;
                 if !idx.is_multiple_of(stride) {
@@ -243,15 +261,16 @@ fn load_jsonl_suite(
                     eq_nd: rec.equity_nd,
                     eq_dt: rec.equity_dt,
                     eq_dp: rec.equity_dp,
-                    ref_double: rec.should_double_ref,
-                    ref_take: rec.should_take_ref,
+                    grade_double,
+                    grade_take,
                 });
                 kept_cb += 1;
             }
         }
     }
 
-    (checkers, cubes)
+    eprintln!("Reference input: {missing} missing files, {invalid} malformed records");
+    Ok((checkers, cubes))
 }
 
 #[derive(Default)]
@@ -278,7 +297,12 @@ impl LatencyStats {
 
 fn paired_pr_stats(err_a: &[f64], err_b: &[f64]) -> (f64, f64, f64, f64, usize, usize, usize) {
     // Delta = (err_a - err_b) * 500 -> POSITIVE means B is better than A.
-    let n = err_a.len().min(err_b.len());
+    assert_eq!(
+        err_a.len(),
+        err_b.len(),
+        "paired scores must cover identical decisions"
+    );
+    let n = err_a.len();
     if n == 0 {
         return (0.0, 0.0, 0.0, 0.0, 0, 0, 0);
     }
@@ -310,7 +334,7 @@ fn paired_pr_stats(err_a: &[f64], err_b: &[f64]) -> (f64, f64, f64, f64, usize, 
 
 fn checker_error(case: &CheckerCase, picked: &BoardState, cubeful: bool) -> Option<f64> {
     let key = board_to_bgsage_white(picked);
-    if let Some(&(cf, cbl, _)) = case.move_eqs.get(&key) {
+    if let Some(&(cf, cbl)) = case.move_eqs.get(&key) {
         let best = if cubeful { case.best_cf } else { case.best_cbl };
         let val = if cubeful { cf } else { cbl };
         Some((best - val).max(0.0))
@@ -319,119 +343,111 @@ fn checker_error(case: &CheckerCase, picked: &BoardState, cubeful: bool) -> Opti
     }
 }
 
-fn cube_error(case: &CubeCase, eval: &CubeEval) -> (f64, f64) {
-    // Double error (doubler's decision)
-    let opt = case.eq_nd.max(case.eq_dt.min(case.eq_dp));
-    let chosen_eq = if eval.should_double {
-        case.eq_dt.min(case.eq_dp)
-    } else {
-        case.eq_nd
-    };
-    let double_err = (opt - chosen_eq).max(0.0);
-
-    // Take/pass error (responder's decision, scored when ref doubles or strat doubles)
-    let take_err = if case.ref_double || eval.should_double {
-        if eval.should_take != case.ref_take {
-            (case.eq_dt - case.eq_dp).abs()
-        } else {
-            0.0
-        }
-    } else {
-        0.0
-    };
-    (double_err, take_err)
+// Same eligibility and per-decision normalization as score_backgame_pr.py.
+fn cube_eligibility(nd: f64, dt: f64, dp: f64, ref_double: bool) -> (bool, bool) {
+    const TRIVIAL_SPREAD: f64 = 0.001;
+    let trivial = (nd - dt).abs() < TRIVIAL_SPREAD
+        || nd - dt > 0.200
+        || nd - dp > 0.200
+        || (nd < -0.900 && dt < -0.900);
+    (!trivial, ref_double && (dt - dp).abs() >= TRIVIAL_SPREAD)
 }
 
-/// Progressive 2-ply -> 3-ply checker play analysis:
-/// 1. Run `engine_2ply` at 2-ply to rank legal moves.
-/// 2. Apply `root_3ply_filter` to the 2-ply equities.
-/// 3. If >= 2 non-terminal moves survive (or `always_eval_single`), evaluate survivors
-///    in one flat parallel 3-ply pass using `engine_3ply`.
-#[allow(clippy::too_many_arguments)]
+impl CubeCase {
+    fn errors(&self, double: bool, take: bool) -> [Option<f64>; 2] {
+        let doubled = self.eq_dt.min(self.eq_dp);
+        let offer_loss = self.eq_nd.max(doubled) - if double { doubled } else { self.eq_nd };
+        let response_loss = (if take { self.eq_dt } else { self.eq_dp }) - doubled;
+        [
+            self.grade_double.then_some(offer_loss),
+            self.grade_take.then_some(response_loss),
+        ]
+    }
+}
+
+fn checker_2ply(engine: &Engine, case: &CheckerCase, cube: Option<CubeState>) -> Vec<ScoredMove> {
+    engine
+        .analyze_moves_streaming(
+            &case.board,
+            case.dice,
+            cube,
+            AnalysisPreset::Analysis2Ply,
+            &CancelToken::new(),
+            |_| {},
+        )
+        .expect("2-ply checker analysis failed")
+}
+
+fn screen_3ply_moves(mut moves: Vec<ScoredMove>, filter: MoveFilter) -> Vec<ScoredMove> {
+    moves.retain(|m| m.evaluated || m.play.resulting_state.is_game_over());
+    let scores: Vec<_> = moves.iter().map(|m| m.score).collect();
+    let terminal: Vec<_> = moves
+        .iter()
+        .map(|m| m.play.resulting_state.is_game_over())
+        .collect();
+    let mut keep = vec![false; moves.len()];
+    filter.apply(&scores, &terminal, &mut Vec::new(), &mut keep);
+    moves
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(m, kept)| kept.then_some(m))
+        .collect()
+}
+
+/// Re-evaluate the selected 2-ply moves, preserving exact terminal outcomes.
 fn run_progressive_3ply_checker(
     engine_2ply: &Engine,
     engine_3ply: &Engine,
-    board: &BoardState,
-    dice: (i32, i32),
+    case: &CheckerCase,
     cube: Option<CubeState>,
     root_3ply_filter: MoveFilter,
     skip_if_single: bool,
     scratch: &mut SearchScratch,
 ) -> (BoardState, usize, f64) {
     let t0 = Instant::now();
-    let moves2 = engine_2ply
-        .analyze_moves(board, dice, cube, 2, scratch)
-        .expect("2-ply checker analysis failed");
-    if moves2.len() <= 1 {
-        return (
-            moves2[0].play.resulting_state,
-            moves2.len(),
-            t0.elapsed().as_secs_f64(),
-        );
-    }
-
-    let n = moves2.len();
-    let scores: Vec<f64> = moves2.iter().map(|m| m.score).collect();
-    let is_term: Vec<bool> = moves2
-        .iter()
-        .map(|m| m.play.resulting_state.is_game_over())
-        .collect();
-    let mut order = Vec::with_capacity(n);
-    let mut keep = vec![false; n];
-    root_3ply_filter.apply(&scores, &is_term, &mut order, &mut keep);
-
-    let mut cands: Vec<(usize, BoardState)> = Vec::new();
-    let mut best_term: Option<(usize, f64)> = None;
-    for (i, m) in moves2.iter().enumerate() {
-        if is_term[i] {
-            if best_term.is_none_or(|(_, bv)| m.score > bv) {
-                best_term = Some((i, m.score));
+    let moves = screen_3ply_moves(checker_2ply(engine_2ply, case, cube), root_3ply_filter);
+    let mut candidates = Vec::new();
+    let mut best = moves
+        .first()
+        .expect("checker reference requires legal moves")
+        .play
+        .resulting_state;
+    let mut best_value = f64::NEG_INFINITY;
+    for m in &moves {
+        let board = m.play.resulting_state;
+        if board.is_game_over() {
+            if m.score > best_value {
+                best = board;
+                best_value = m.score;
             }
-        } else if keep[i] {
-            cands.push((i, m.play.resulting_state));
+        } else {
+            candidates.push((m.index, board));
         }
     }
-
-    let n_kept = cands.len();
-    if n_kept == 0 || (skip_if_single && n_kept == 1 && best_term.is_none()) {
-        return (
-            moves2[0].play.resulting_state,
-            n_kept,
-            t0.elapsed().as_secs_f64(),
-        );
-    }
-
-    let res3 = engine_3ply
-        .eval_candidates_at_depth(&cands, cube, 3, scratch)
-        .expect("3-ply checker analysis failed");
-
-    let mode = engine_3ply.mode();
-    let mut best_idx = 0usize;
-    let mut best_val = f64::NEG_INFINITY;
-    if let Some((ti, tv)) = best_term {
-        best_idx = ti;
-        best_val = tv;
-    }
-    for (&(orig_i, _), &(opp_v, _)) in cands.iter().zip(res3.iter()) {
-        let v = flip_scalar(mode, opp_v);
-        if v > best_val {
-            best_val = v;
-            best_idx = orig_i;
+    let kept = candidates.len();
+    if kept > 0 && !(skip_if_single && moves.len() == 1) {
+        let values = engine_3ply
+            .eval_candidates_at_depth(&candidates, cube, 3, scratch)
+            .expect("3-ply checker analysis failed");
+        for ((_, board), (opp_v, _)) in candidates.into_iter().zip(values) {
+            let score = flip_scalar(engine_3ply.mode(), opp_v);
+            if score > best_value {
+                best = board;
+                best_value = score;
+            }
         }
     }
-    (
-        moves2[best_idx].play.resulting_state,
-        n_kept,
-        t0.elapsed().as_secs_f64(),
-    )
+    (best, kept, t0.elapsed().as_secs_f64())
 }
 
-fn main() {
+fn main() -> Result<(), String> {
     let args: Vec<String> = env::args().collect();
     let mut mode_str = "cubeful".to_string();
     let mut n_checker = 60usize;
     let mut n_cube = 60usize;
     let mut exact_check = 0usize;
+    let mut wide_check = 0usize;
+    let mut reference_dir = None;
     let mut stride = 7usize;
     let mut threads = 10usize;
     let mut root_min_keep = 1usize;
@@ -446,6 +462,16 @@ fn main() {
             }
             "--rollout-cube" => {
                 rollout_cube = true;
+            }
+            "--reference-dir" => {
+                i += 1;
+                reference_dir = Some(PathBuf::from(
+                    args.get(i).ok_or("missing --reference-dir path")?,
+                ));
+            }
+            "--wide-check" => {
+                i += 1;
+                wide_check = args[i].parse().unwrap();
             }
             "--mode" => {
                 i += 1;
@@ -486,10 +512,12 @@ fn main() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let puretd_root = manifest.parent().unwrap().parent().unwrap();
     let exports_dir = puretd_root.join("local-exports");
-    let bgsage_bench_dir = puretd_root
-        .parent()
-        .unwrap()
-        .join("bgsage/backgame_ref_positions/benchmark");
+    let bgsage_bench_dir = reference_dir.unwrap_or_else(|| {
+        puretd_root
+            .parent()
+            .unwrap()
+            .join("bgsage/backgame_ref_positions/benchmark")
+    });
 
     let (mode, model_name, is_cubeful_ref) = match mode_str.as_str() {
         "cubeful" => (
@@ -510,14 +538,23 @@ fn main() {
         other => panic!("Unsupported --mode {other} (use cubeful | prob5jan | prob5)"),
     };
 
+    if stride == 0 || !(1..=5).contains(&root_min_keep) {
+        return Err("stride must be positive and root-min-keep must be between 1 and 5".into());
+    }
+    if wide_check > 0 && exact_check > 0 || skip_3ply && (wide_check > 0 || exact_check > 0) {
+        return Err("choose one pruning reference and enable 3-ply to compare it".into());
+    }
+    if !mode.is_cubeful() {
+        n_cube = 0;
+    }
+    if n_cube == 0 && n_checker == 0 {
+        return Err("no positions requested for this mode".into());
+    }
     let model_path = exports_dir.join(model_name);
     let bearoff_path = exports_dir.join("bg_bearoff_c.bin");
     println!("=== Phase 6 3-Ply Falsification Gate ({mode_str}, {threads} threads) ===");
     println!("Model:   {}", model_path.display());
     println!("Bearoff: {}", bearoff_path.display());
-
-    let model = std::sync::Arc::new(Model::load(&model_path).expect("load model"));
-    let bearoff = std::sync::Arc::new(BearoffStore::open(&bearoff_path).expect("open bearoff"));
 
     // Split requested counts across all major contact suites.
     let q_chk = n_checker.div_ceil(4);
@@ -532,14 +569,26 @@ fn main() {
         ("42 backgame rollout.jsonl", bg_each, 8),
         ("53 backgame rollout.jsonl", bg_each, 8),
     ];
-    let (mut checkers, mut cubes) = load_jsonl_suite(&bgsage_bench_dir, &suite_files, stride);
+    let (mut checkers, mut cubes) = load_jsonl_suite(&bgsage_bench_dir, &suite_files, stride)?;
     checkers.truncate(n_checker);
     cubes.truncate(n_cube);
     println!(
-        "Loaded {} contact checker cases + {} contact cube cases (5,184-trial cubeful rollouts)",
+        "Loaded {} contact checker cases + {} contact cube cases",
         checkers.len(),
         cubes.len()
     );
+
+    if n_checker > 0 && checkers.is_empty() || n_cube > 0 && cubes.is_empty() {
+        return Err(format!(
+            "no eligible references for a requested category in {} (checker={}, cube={})",
+            bgsage_bench_dir.display(),
+            checkers.len(),
+            cubes.len()
+        ));
+    }
+
+    let model = std::sync::Arc::new(Model::load(&model_path).expect("load model"));
+    let bearoff = std::sync::Arc::new(BearoffStore::open(&bearoff_path).expect("open bearoff"));
 
     // ── Engines ──────────────────────────────────────────────────────
     let base_cfg = SearchConfig {
@@ -558,21 +607,9 @@ fn main() {
     // Exact PLAN.md Phase 6 spec:
     // L1: min 1, max 3, thresh 0.06; L2: min 1, max 2, thresh 0.04; clamped cubeful outputs.
     let proto_3ply_cfg = SearchConfig {
-        root_filter: MoveFilter::analysis_2ply_root(),
-        level1_filter: MoveFilter {
-            min_keep: 1,
-            max_keep: 3,
-            thresh: 0.06,
-        },
-        level2_filter: Some(MoveFilter {
-            min_keep: 1,
-            max_keep: 2,
-            thresh: 0.04,
-        }),
-        clamp_cubeful_leaves: true,
         threads,
         cache_mb: 32,
-        ..SearchConfig::default_for_mode(mode)
+        ..SearchConfig::analysis_3ply_cube(mode)
     };
     // Wide 3-ply reference for pruning-loss measurement (L1: 1..6 / 0.12, L2: 1..4 / 0.08)
     let wide_3ply_cfg = SearchConfig {
@@ -622,475 +659,462 @@ fn main() {
     let eng_3wide = Engine::from_model(model.clone(), mode)
         .unwrap()
         .with_bearoff(bearoff.clone())
-        .with_config(wide_3ply_cfg)
+        .with_config(if exact_check > 0 {
+            SearchConfig {
+                root_filter: MoveFilter::ALL,
+                level1_filter: MoveFilter::ALL,
+                level2_filter: None,
+                ..clamp_2ply_cfg
+            }
+        } else {
+            wide_3ply_cfg
+        })
         .unwrap();
 
     let mut scratch = SearchScratch::new(&model);
 
-    // ── Checker Benchmark ────────────────────────────────────────────
-    let mut chk_err_0ply = Vec::new();
-    let mut chk_err_1ply = Vec::new();
-    let mut chk_err_2base = Vec::new();
-    let mut chk_err_2clamp = Vec::new();
-    let mut chk_err_3proto = Vec::new();
-    let mut chk_sources: Vec<String> = Vec::new();
-    let mut chk_lat_2base = LatencyStats::default();
-    let mut chk_lat_3proto = LatencyStats::default();
-    let mut chk_lat_3expanded = LatencyStats::default();
-    let mut chk_kept_sum = 0usize;
-    let mut chk_expanded_n = 0usize;
-    let mut chk_unmapped = 0usize;
-
-    let mut prune_chk_proto = Vec::new();
-    let mut prune_chk_wide = Vec::new();
-    let mut prune_chk_lat_wide = LatencyStats::default();
+    let cancel = CancelToken::new();
+    let mut checker_scores = Scores::default();
+    let mut cube_scores = Scores::default();
+    let mut pruning_checker = Scores::default();
+    let mut pruning_cube = Scores::default();
+    let reference_count = exact_check.max(wide_check);
+    let reference_name = if exact_check > 0 {
+        "exact 3-ply"
+    } else {
+        "wide 3-ply"
+    };
+    let mut checker_excluded = 0;
+    let mut pruning_excluded = 0;
+    let mut single_survivors = 0;
+    let mut checker_candidates = 0;
+    let mut expanded_latency = LatencyStats::default();
 
     for (idx, case) in checkers.iter().enumerate() {
-        let cube_opt = if mode.is_cubeful() {
-            Some(case.cube)
-        } else {
-            None
-        };
+        let cube = mode.is_cubeful().then_some(case.cube);
+        let mut picks = Vec::new();
+        for (depth, label) in [(0, "0-ply"), (1, "1-ply")] {
+            let moves = eng_2base
+                .analyze_moves(&case.board, case.dice, cube, depth, &mut scratch)
+                .unwrap();
+            picks.push((label, moves[0].play.resulting_state));
+        }
+        for (engine, label) in [(&eng_2base, BASE), (&eng_2clamp, CLAMP)] {
+            engine.clear_cache();
+            let start = Instant::now();
+            let moves = checker_2ply(engine, case, cube);
+            checker_scores.time(label, start.elapsed().as_secs_f64());
+            picks.push((label, moves[0].play.resulting_state));
+        }
 
-        let m0 = eng_2base
-            .analyze_moves(&case.board, case.dice, cube_opt, 0, &mut scratch)
-            .unwrap();
-        let m1 = eng_2base
-            .analyze_moves(&case.board, case.dice, cube_opt, 1, &mut scratch)
-            .unwrap();
-
-        eng_2base.clear_cache();
-        let t2 = Instant::now();
-        let m2b = eng_2base
-            .analyze_moves(&case.board, case.dice, cube_opt, 2, &mut scratch)
-            .unwrap();
-        chk_lat_2base.push(t2.elapsed().as_secs_f64());
-
-        eng_2clamp.clear_cache();
-        let m2c = eng_2clamp
-            .analyze_moves(&case.board, case.dice, cube_opt, 2, &mut scratch)
-            .unwrap();
-
-        let (p3, n_kept, dt3) = if skip_3ply {
-            (m2c[0].play.resulting_state, 0, 0.0)
-        } else {
+        if !skip_3ply {
             eng_2clamp.clear_cache();
             eng_3proto.clear_cache();
-            run_progressive_3ply_checker(
+            let (picked, kept, latency) = run_progressive_3ply_checker(
                 &eng_2clamp,
                 &eng_3proto,
-                &case.board,
-                case.dice,
-                cube_opt,
+                case,
+                cube,
                 root_3ply_filter,
                 root_min_keep == 1,
                 &mut scratch,
-            )
-        };
-        chk_lat_3proto.push(dt3);
-        chk_kept_sum += n_kept;
-        if n_kept >= 2 || root_min_keep >= 2 {
-            chk_expanded_n += 1;
-            chk_lat_3expanded.push(dt3);
-        }
+            );
+            checker_scores.time(PROTO, latency);
+            checker_candidates += kept;
+            if kept >= 2 {
+                expanded_latency.push(latency);
+            }
+            picks.push((PROTO, picked));
 
-        let e0 = checker_error(case, &m0[0].play.resulting_state, is_cubeful_ref);
-        let e1 = checker_error(case, &m1[0].play.resulting_state, is_cubeful_ref);
-        let e2b = checker_error(case, &m2b[0].play.resulting_state, is_cubeful_ref);
-        let e2c = checker_error(case, &m2c[0].play.resulting_state, is_cubeful_ref);
-        let e3p = checker_error(case, &p3, is_cubeful_ref);
-
-        if let (Some(z0), Some(z1), Some(a), Some(b), Some(c)) = (e0, e1, e2b, e2c, e3p) {
-            chk_err_0ply.push(z0);
-            chk_err_1ply.push(z1);
-            chk_err_2base.push(a);
-            chk_err_2clamp.push(b);
-            chk_err_3proto.push(c);
-            chk_sources.push(case.source.clone());
-
-            if idx < exact_check && n_kept >= 2 {
-                eng_2clamp.clear_cache();
+            if idx < reference_count {
+                single_survivors += usize::from(kept == 1);
                 eng_3wide.clear_cache();
-                let (pw, _, dtw) = run_progressive_3ply_checker(
-                    &eng_2clamp,
-                    &eng_3wide,
-                    &case.board,
-                    case.dice,
-                    cube_opt,
-                    wide_root_filter,
-                    false,
-                    &mut scratch,
-                );
-                prune_chk_lat_wide.push(dtw);
-                if let Some(ew) = checker_error(case, &pw, is_cubeful_ref) {
-                    prune_chk_proto.push(c);
-                    prune_chk_wide.push(ew);
+                let start = Instant::now();
+                let reference = if exact_check > 0 {
+                    eng_3wide
+                        .analyze_moves(&case.board, case.dice, cube, 3, &mut scratch)
+                        .unwrap()[0]
+                        .play
+                        .resulting_state
+                } else {
+                    eng_2clamp.clear_cache();
+                    run_progressive_3ply_checker(
+                        &eng_2clamp,
+                        &eng_3wide,
+                        case,
+                        cube,
+                        wide_root_filter,
+                        false,
+                        &mut scratch,
+                    )
+                    .0
+                };
+                pruning_checker.time(reference_name, start.elapsed().as_secs_f64());
+                if !score_checker_picks(
+                    &mut pruning_checker,
+                    case,
+                    &[(PROTO, picked), (reference_name, reference)],
+                    is_cubeful_ref,
+                ) {
+                    pruning_excluded += 1;
                 }
             }
-        } else {
-            chk_unmapped += 1;
         }
-
-        if (idx + 1) % 20 == 0 || idx + 1 == checkers.len() {
-            let (m3, p50, _, p95, mx) = chk_lat_3proto.summary();
-            eprintln!(
-                "[checker {}/{}] scored={} unmapped={} 3ply_lat: mean={:.2}s p50={:.2}s p95={:.2}s max={:.2}s (expanded={}/{})",
-                idx + 1,
-                checkers.len(),
-                chk_err_3proto.len(),
-                chk_unmapped,
-                m3,
-                p50,
-                p95,
-                mx,
-                chk_expanded_n,
-                idx + 1,
-            );
+        if !score_checker_picks(&mut checker_scores, case, &picks, is_cubeful_ref) {
+            checker_excluded += 1;
+        }
+        if (idx + 1) % 20 == 0 {
+            eprintln!("Checker {}/{}", idx + 1, checkers.len());
         }
     }
 
-    // ── Cube Benchmark ───────────────────────────────────────────────
-    let mut cb_err_0ply = Vec::new();
-    let mut cb_err_1ply = Vec::new();
-    let mut cb_err_2base = Vec::new();
-    let mut cb_err_2clamp = Vec::new();
-    let mut cb_err_3proto = Vec::new();
-    let mut cb_sources: Vec<String> = Vec::new();
-    let mut cb_dbl_2base = Vec::new();
-    let mut cb_dbl_3proto = Vec::new();
-    let mut cb_take_2base = Vec::new();
-    let mut cb_take_3proto = Vec::new();
-    let mut cb_nd_sqerr_2b = 0.0f64;
-    let mut cb_nd_sqerr_3p = 0.0f64;
-    let mut cb_dt_sqerr_2b = 0.0f64;
-    let mut cb_dt_sqerr_3p = 0.0f64;
-    let mut cb_lat_2base = LatencyStats::default();
-    let mut cb_lat_3proto = LatencyStats::default();
-    let mut cb_err_rollout = Vec::new();
-    let mut cb_dbl_rollout = Vec::new();
-    let mut cb_take_rollout = Vec::new();
-    let mut cb_nd_sqerr_ro = 0.0f64;
-    let mut cb_dt_sqerr_ro = 0.0f64;
-    let mut cb_lat_rollout = LatencyStats::default();
     let ro_cfg = RolloutConfig::from_preset(RolloutPreset::Fast);
-    let cancel = CancelToken::new();
-
-    let mut prune_cb_proto = Vec::new();
-    let mut prune_cb_wide = Vec::new();
-    let mut prune_cb_lat_wide = LatencyStats::default();
-
-    if mode.is_cubeful() {
-        for (idx, case) in cubes.iter().enumerate() {
-            let c0 = eng_2base
-                .analyze_cube(&case.board, case.cube, 0, &mut scratch)
+    for (idx, case) in cubes.iter().enumerate() {
+        let mut tiers = vec![
+            ("0-ply", &eng_2base, 0),
+            ("1-ply", &eng_2base, 1),
+            (BASE, &eng_2base, 2),
+            (CLAMP, &eng_2clamp, 2),
+        ];
+        if !skip_3ply {
+            tiers.push((PROTO, &eng_3proto, 3));
+        }
+        for (label, engine, depth) in tiers {
+            engine.clear_cache();
+            let start = Instant::now();
+            let ev = engine
+                .analyze_cube(&case.board, case.cube, depth, &mut scratch)
                 .unwrap();
-            let c1 = eng_2base
-                .analyze_cube(&case.board, case.cube, 1, &mut scratch)
-                .unwrap();
-
-            eng_2base.clear_cache();
-            let t2 = Instant::now();
-            let c2b = eng_2base
-                .analyze_cube(&case.board, case.cube, 2, &mut scratch)
-                .unwrap();
-            cb_lat_2base.push(t2.elapsed().as_secs_f64());
-
-            eng_2clamp.clear_cache();
-            let c2c = eng_2clamp
-                .analyze_cube(&case.board, case.cube, 2, &mut scratch)
-                .unwrap();
-
-            let c3p = if skip_3ply {
-                c2c
-            } else {
-                eng_3proto.clear_cache();
-                let t3 = Instant::now();
-                let res = eng_3proto
-                    .analyze_cube(&case.board, case.cube, 3, &mut scratch)
-                    .unwrap();
-                cb_lat_3proto.push(t3.elapsed().as_secs_f64());
-                res
-            };
-
-            let (d0, tk0) = cube_error(case, &c0);
-            let (d1, tk1) = cube_error(case, &c1);
-            let (d2b, tk2b) = cube_error(case, &c2b);
-            let (d2c, tk2c) = cube_error(case, &c2c);
-            let (d3p, tk3p) = cube_error(case, &c3p);
-
-            cb_err_0ply.push(d0 + tk0);
-            cb_err_1ply.push(d1 + tk1);
-
-            cb_dbl_2base.push(d2b);
-            cb_dbl_3proto.push(d3p);
-            cb_take_2base.push(tk2b);
-            cb_take_3proto.push(tk3p);
-            cb_err_2base.push(d2b + tk2b);
-            cb_err_2clamp.push(d2c + tk2c);
-            cb_err_3proto.push(d3p + tk3p);
-            cb_sources.push(case.source.clone());
-            cb_nd_sqerr_2b += (c2b.v_no_double - case.eq_nd).powi(2);
-            cb_nd_sqerr_3p += (c3p.v_no_double - case.eq_nd).powi(2);
-            cb_dt_sqerr_2b += (c2b.v_double_take - case.eq_dt).powi(2);
-            cb_dt_sqerr_3p += (c3p.v_double_take - case.eq_dt).powi(2);
-
-            if rollout_cube {
-                let tro = Instant::now();
-                let ro = eng_2clamp
-                    .rollout_cube(&case.board, case.cube, &ro_cfg, &cancel, |_| {})
-                    .unwrap();
-                cb_lat_rollout.push(tro.elapsed().as_secs_f64());
-                let opt = case.eq_nd.max(case.eq_dt.min(case.eq_dp));
-                let chosen_eq = if ro.offer_double {
-                    case.eq_dt.min(case.eq_dp)
-                } else {
-                    case.eq_nd
-                };
-                let dro = (opt - chosen_eq).max(0.0);
-                let tkro = if case.ref_double || ro.offer_double {
-                    if ro.take != case.ref_take {
-                        (case.eq_dt - case.eq_dp).abs()
-                    } else {
-                        0.0
-                    }
-                } else {
-                    0.0
-                };
-                cb_dbl_rollout.push(dro);
-                cb_take_rollout.push(tkro);
-                cb_err_rollout.push(dro + tkro);
-                cb_nd_sqerr_ro += (ro.no_double.mean - case.eq_nd).powi(2);
-                cb_dt_sqerr_ro += (ro.double_take.mean - case.eq_dt).powi(2);
-            }
-
-            if idx < exact_check {
+            cube_scores.time(label, start.elapsed().as_secs_f64());
+            cube_scores.record_cube(
+                label,
+                case,
+                ev.should_double,
+                ev.should_take,
+                ev.v_no_double,
+                ev.v_double_take,
+            );
+            if label == PROTO && idx < reference_count {
                 eng_3wide.clear_cache();
-                let tw = Instant::now();
-                let c3w = eng_3wide
+                let start = Instant::now();
+                let reference = eng_3wide
                     .analyze_cube(&case.board, case.cube, 3, &mut scratch)
                     .unwrap();
-                prune_cb_lat_wide.push(tw.elapsed().as_secs_f64());
-                let (dw, tkw) = cube_error(case, &c3w);
-                prune_cb_proto.push(d3p + tk3p);
-                prune_cb_wide.push(dw + tkw);
-            }
-
-            if (idx + 1) % 20 == 0 || idx + 1 == cubes.len() {
-                let (m3, p50, _, p95, mx) = cb_lat_3proto.summary();
-                eprintln!(
-                    "[cube    {}/{}] 3ply_lat: mean={:.2}s p50={:.2}s p95={:.2}s max={:.2}s",
-                    idx + 1,
-                    cubes.len(),
-                    m3,
-                    p50,
-                    p95,
-                    mx,
+                pruning_cube.time(reference_name, start.elapsed().as_secs_f64());
+                pruning_cube.record_cube(
+                    PROTO,
+                    case,
+                    ev.should_double,
+                    ev.should_take,
+                    ev.v_no_double,
+                    ev.v_double_take,
+                );
+                pruning_cube.record_cube(
+                    reference_name,
+                    case,
+                    reference.should_double,
+                    reference.should_take,
+                    reference.v_no_double,
+                    reference.v_double_take,
                 );
             }
         }
+        if rollout_cube {
+            let start = Instant::now();
+            let ro = eng_2clamp
+                .rollout_cube(&case.board, case.cube, &ro_cfg, &cancel, |_| {})
+                .unwrap();
+            cube_scores.time(ROLLOUT, start.elapsed().as_secs_f64());
+            cube_scores.record_cube(
+                ROLLOUT,
+                case,
+                ro.offer_double,
+                ro.take,
+                ro.no_double.mean,
+                ro.double_take.mean,
+            );
+        }
+        if (idx + 1) % 20 == 0 {
+            eprintln!("Cube {}/{}", idx + 1, cubes.len());
+        }
     }
 
-    // ── Report ───────────────────────────────────────────────────────
-    let pr = |v: &[f64]| {
-        if v.is_empty() {
-            0.0
-        } else {
-            v.iter().sum::<f64>() / v.len() as f64 * 500.0
+    if !checkers.is_empty() {
+        println!("Checker: {} positions, {checker_excluded} excluded from the paired comparison (missing rollout for a pick)", checkers.len());
+        if checker_scores.tiers.is_empty() {
+            return Err("no rollout-graded checker comparisons".into());
         }
-    };
+        checker_scores.report(BASE);
+        if !skip_3ply {
+            println!(
+                "Mean 3-ply checker candidates: {:.2}",
+                checker_candidates as f64 / checkers.len() as f64
+            );
+            show_latency("checker with multiple survivors", &expanded_latency);
+        }
+    }
+    if !cubes.is_empty() {
+        println!("Cube: {} positions", cubes.len());
+        cube_scores.report(BASE);
+    }
+    if !skip_3ply && !checkers.is_empty() && !cubes.is_empty() {
+        let combined = |label| [checker_scores.errors(label), cube_scores.errors(label)].concat();
+        print_pair("Combined checker + cube", &combined(BASE), &combined(PROTO));
+    }
+    if reference_count > 0 {
+        if !checkers.is_empty() {
+            println!("Checker pruning sample: {} selected, {single_survivors} single-survivor positions, {pruning_excluded} missing rollout pairs", reference_count.min(checkers.len()));
+            if pruning_checker.tiers.is_empty() {
+                return Err("no rollout-graded checker pruning comparisons".into());
+            }
+            pruning_checker.report(PROTO);
+        }
+        if !cubes.is_empty() {
+            println!(
+                "Cube pruning sample: {} positions",
+                reference_count.min(cubes.len())
+            );
+            pruning_cube.report(PROTO);
+        }
+    }
+    Ok(())
+}
 
-    println!("\n==================== RESULTS ({mode_str}) ====================");
-    println!(
-        "CHECKER (n={}, unmapped={}, avg_kept={:.2}, expanded_3ply={}/{}):",
-        chk_err_3proto.len(),
-        chk_unmapped,
-        chk_kept_sum as f64 / checkers.len().max(1) as f64,
-        chk_expanded_n,
-        checkers.len(),
-    );
-    let pr_chk_0 = pr(&chk_err_0ply);
-    let pr_chk_1 = pr(&chk_err_1ply);
-    let pr_chk_2b = pr(&chk_err_2base);
-    let pr_chk_2c = pr(&chk_err_2clamp);
-    let pr_chk_3p = pr(&chk_err_3proto);
-    println!("  0-ply       PR: {pr_chk_0:.3}");
-    println!("  1-ply       PR: {pr_chk_1:.3}");
-    println!("  2-ply base  PR: {pr_chk_2b:.3}");
-    println!("  2-ply clamp PR: {pr_chk_2c:.3}");
-    println!("  3-ply proto PR: {pr_chk_3p:.3}");
-    let (dm, se, z, ci, w, l, t) = paired_pr_stats(&chk_err_2base, &chk_err_3proto);
-    println!(
-        "  Delta (2base -> 3proto): {dm:+.3} ± {ci:.3} PR (SE={se:.3}, z={z:+.2}, W/L/T={w}/{l}/{t}, rel={:+.1}%)",
-        if pr_chk_2b > 0.0 { dm / pr_chk_2b * 100.0 } else { 0.0 }
-    );
-    let (dmc, sec, zc, cic, wc, lc, tc) = paired_pr_stats(&chk_err_2clamp, &chk_err_3proto);
-    println!(
-        "  Delta (2clamp-> 3proto): {dmc:+.3} ± {cic:.3} PR (SE={sec:.3}, z={zc:+.2}, W/L/T={wc}/{lc}/{tc})"
-    );
-    let (m2, p50_2, _, p95_2, mx_2) = chk_lat_2base.summary();
-    let (m3, p50_3, p90_3, p95_3, mx_3) = chk_lat_3proto.summary();
-    let (m3e, p50_3e, p90_3e, p95_3e, mx_3e) = chk_lat_3expanded.summary();
-    println!(
-        "  Latency 2-ply:            mean={m2:.3}s p50={p50_2:.3}s p95={p95_2:.3}s max={mx_2:.3}s"
-    );
-    println!("  Latency 3-ply (all):      mean={m3:.3}s p50={p50_3:.3}s p90={p90_3:.3}s p95={p95_3:.3}s max={mx_3:.3}s");
-    println!("  Latency 3-ply (expanded): mean={m3e:.3}s p50={p50_3e:.3}s p90={p90_3e:.3}s p95={p95_3e:.3}s max={mx_3e:.3}s");
+const BASE: &str = "2-ply base";
+const CLAMP: &str = "2-ply clamp";
+const PROTO: &str = "3-ply prototype";
+const ROLLOUT: &str = "rollout-fast";
 
-    let mut chk_by_src: Vec<String> = chk_sources.clone();
-    chk_by_src.sort();
-    chk_by_src.dedup();
-    println!("  Checker per-suite:");
-    for src in &chk_by_src {
-        let a: Vec<f64> = chk_err_2base
-            .iter()
-            .zip(chk_sources.iter())
-            .filter(|(_, s)| *s == src)
-            .map(|(&v, _)| v)
-            .collect();
-        let b: Vec<f64> = chk_err_3proto
-            .iter()
-            .zip(chk_sources.iter())
-            .filter(|(_, s)| *s == src)
-            .map(|(&v, _)| v)
-            .collect();
-        let (dm, _, _, ci, w, l, t) = paired_pr_stats(&a, &b);
-        println!(
-            "    {:40} (n={:3}): 2base={:.3} -> 3proto={:.3} | Delta={:+.3} ± {:.3} PR (W/L/T={}/{}/{})",
-            src,
-            a.len(),
-            pr(&a),
-            pr(&b),
-            dm,
-            ci,
-            w,
-            l,
-            t
-        );
+#[derive(Default)]
+struct TierScores {
+    errors: Vec<f64>,
+    by_suite: BTreeMap<String, Vec<f64>>,
+    offer: Vec<f64>,
+    take: Vec<f64>,
+    squared_error: [f64; 2],
+    cube_positions: usize,
+}
+
+#[derive(Default)]
+struct Scores {
+    tiers: BTreeMap<&'static str, TierScores>,
+    latency: BTreeMap<&'static str, LatencyStats>,
+}
+
+impl Scores {
+    fn time(&mut self, label: &'static str, secs: f64) {
+        self.latency.entry(label).or_default().push(secs);
     }
 
-    if !cb_err_3proto.is_empty() {
-        let nc = cb_err_3proto.len() as f64;
-        println!("\nCUBE (n={}):", cb_err_3proto.len());
-        let pr_cb_0 = pr(&cb_err_0ply);
-        let pr_cb_1 = pr(&cb_err_1ply);
-        let pr_cb_2b = pr(&cb_err_2base);
-        let pr_cb_2c = pr(&cb_err_2clamp);
-        let pr_cb_3p = pr(&cb_err_3proto);
-        println!("  0-ply       PR: {pr_cb_0:.3}");
-        println!("  1-ply       PR: {pr_cb_1:.3}");
-        println!(
-            "  2-ply base  PR: {pr_cb_2b:.3} (double={:.3}, take={:.3}) | RMSE ND={:.4} DT={:.4}",
-            pr(&cb_dbl_2base),
-            pr(&cb_take_2base),
-            (cb_nd_sqerr_2b / nc).sqrt(),
-            (cb_dt_sqerr_2b / nc).sqrt(),
-        );
-        println!("  2-ply clamp PR: {pr_cb_2c:.3}");
-        println!(
-            "  3-ply proto PR: {pr_cb_3p:.3} (double={:.3}, take={:.3}) | RMSE ND={:.4} DT={:.4}",
-            pr(&cb_dbl_3proto),
-            pr(&cb_take_3proto),
-            (cb_nd_sqerr_3p / nc).sqrt(),
-            (cb_dt_sqerr_3p / nc).sqrt(),
-        );
-        let (dm, se, z, ci, w, l, t) = paired_pr_stats(&cb_err_2base, &cb_err_3proto);
-        println!(
-            "  Delta (2base -> 3proto): {dm:+.3} ± {ci:.3} PR (SE={se:.3}, z={z:+.2}, W/L/T={w}/{l}/{t}, rel={:+.1}%)",
-            if pr_cb_2b > 0.0 { dm / pr_cb_2b * 100.0 } else { 0.0 }
-        );
-        let (dmc, sec, zc, cic, wc, lc, tc) = paired_pr_stats(&cb_err_2clamp, &cb_err_3proto);
-        println!(
-            "  Delta (2clamp-> 3proto): {dmc:+.3} ± {cic:.3} PR (SE={sec:.3}, z={zc:+.2}, W/L/T={wc}/{lc}/{tc})"
-        );
-        let (m2, p50_2, _, p95_2, mx_2) = cb_lat_2base.summary();
-        let (m3, p50_3, p90_3, p95_3, mx_3) = cb_lat_3proto.summary();
-        println!("  Latency 2-ply: mean={m2:.3}s p50={p50_2:.3}s p95={p95_2:.3}s max={mx_2:.3}s");
-        println!("  Latency 3-ply: mean={m3:.3}s p50={p50_3:.3}s p90={p90_3:.3}s p95={p95_3:.3}s max={mx_3:.3}s");
-        if !cb_err_rollout.is_empty() {
-            let pr_ro = pr(&cb_err_rollout);
-            let (dm, se, z, ci, w, l, t) = paired_pr_stats(&cb_err_2base, &cb_err_rollout);
-            let (mro, p50ro, p90ro, p95ro, mxro) = cb_lat_rollout.summary();
-            println!(
-                "  rollout-fast PR: {pr_ro:.3} (double={:.3}, take={:.3}) | RMSE ND={:.4} DT={:.4}",
-                pr(&cb_dbl_rollout),
-                pr(&cb_take_rollout),
-                (cb_nd_sqerr_ro / nc).sqrt(),
-                (cb_dt_sqerr_ro / nc).sqrt(),
-            );
-            println!(
-                "  Delta (2base -> rollout-fast): {dm:+.3} ± {ci:.3} PR (SE={se:.3}, z={z:+.2}, W/L/T={w}/{l}/{t}, rel={:+.1}%)",
-                if pr_cb_2b > 0.0 { dm / pr_cb_2b * 100.0 } else { 0.0 }
-            );
-            println!("  Latency rollout-fast: mean={mro:.3}s p50={p50ro:.3}s p90={p90ro:.3}s p95={p95ro:.3}s max={mxro:.3}s");
-        }
-
-        let mut cb_by_src: Vec<String> = cb_sources.clone();
-        cb_by_src.sort();
-        cb_by_src.dedup();
-        println!("  Cube per-suite:");
-        for src in &cb_by_src {
-            let a: Vec<f64> = cb_err_2base
-                .iter()
-                .zip(cb_sources.iter())
-                .filter(|(_, s)| *s == src)
-                .map(|(&v, _)| v)
-                .collect();
-            let b: Vec<f64> = cb_err_3proto
-                .iter()
-                .zip(cb_sources.iter())
-                .filter(|(_, s)| *s == src)
-                .map(|(&v, _)| v)
-                .collect();
-            let (dm, _, _, ci, w, l, t) = paired_pr_stats(&a, &b);
-            println!(
-                "    {:40} (n={:3}): 2base={:.3} -> 3proto={:.3} | Delta={:+.3} ± {:.3} PR (W/L/T={}/{}/{})",
-                src,
-                a.len(),
-                pr(&a),
-                pr(&b),
-                dm,
-                ci,
-                w,
-                l,
-                t
-            );
-        }
-
-        let mut all_2b = chk_err_2base.clone();
-        all_2b.extend_from_slice(&cb_err_2base);
-        let mut all_3p = chk_err_3proto.clone();
-        all_3p.extend_from_slice(&cb_err_3proto);
-        let pr_all_2b = pr(&all_2b);
-        let pr_all_3p = pr(&all_3p);
-        let (dm, se, z, ci, w, l, t) = paired_pr_stats(&all_2b, &all_3p);
-        println!(
-            "\nCOMBINED CONTACT+CUBE (n={}): 2base={pr_all_2b:.3} -> 3proto={pr_all_3p:.3} | Delta={dm:+.3} ± {ci:.3} PR (SE={se:.3}, z={z:+.2}, W/L/T={w}/{l}/{t}, rel={:+.1}%)",
-            all_3p.len(),
-            if pr_all_2b > 0.0 { dm / pr_all_2b * 100.0 } else { 0.0 }
-        );
+    fn record(&mut self, label: &'static str, source: &str, err: f64) {
+        let tier = self.tiers.entry(label).or_default();
+        tier.errors.push(err);
+        tier.by_suite
+            .entry(source.to_owned())
+            .or_default()
+            .push(err);
     }
 
-    if !prune_chk_wide.is_empty() || !prune_cb_wide.is_empty() {
-        println!("\nPRUNING LOSS (proto-3ply vs wide-3ply L1=1..6/0.12 L2=1..4/0.08):");
-        if !prune_chk_wide.is_empty() {
-            let (dm, se, z, ci, w, l, t) = paired_pr_stats(&prune_chk_proto, &prune_chk_wide);
-            let (mw, p50w, _, p95w, mxw) = prune_chk_lat_wide.summary();
-            println!(
-                "  Checker (n={}): proto={:.3} wide={:.3} pruning_loss={dm:+.3} ± {ci:.3} PR (SE={se:.3}, z={z:+.2}, W/L/T={w}/{l}/{t}) | wide lat mean={mw:.2}s p50={p50w:.2}s p95={p95w:.2}s max={mxw:.2}s",
-                prune_chk_wide.len(),
-                pr(&prune_chk_proto),
-                pr(&prune_chk_wide),
-            );
+    fn record_cube(
+        &mut self,
+        label: &'static str,
+        case: &CubeCase,
+        double: bool,
+        take: bool,
+        nd: f64,
+        dt: f64,
+    ) {
+        let errors = case.errors(double, take);
+        for err in errors.into_iter().flatten() {
+            self.record(label, &case.source, err);
         }
-        if !prune_cb_wide.is_empty() {
-            let (dm, se, z, ci, w, l, t) = paired_pr_stats(&prune_cb_proto, &prune_cb_wide);
-            let (mw, p50w, _, p95w, mxw) = prune_cb_lat_wide.summary();
+        let tier = self
+            .tiers
+            .get_mut(label)
+            .expect("loader requires an eligible cube subdecision");
+        tier.offer.extend(errors[0]);
+        tier.take.extend(errors[1]);
+        tier.squared_error[0] += (nd - case.eq_nd).powi(2);
+        tier.squared_error[1] += (dt - case.eq_dt).powi(2);
+        tier.cube_positions += 1;
+    }
+
+    fn errors(&self, label: &str) -> &[f64] {
+        &self.tiers[label].errors
+    }
+
+    fn report(&self, base: &str) {
+        for (label, tier) in &self.tiers {
             println!(
-                "  Cube    (n={}): proto={:.3} wide={:.3} pruning_loss={dm:+.3} ± {ci:.3} PR (SE={se:.3}, z={z:+.2}, W/L/T={w}/{l}/{t}) | wide lat mean={mw:.2}s p50={p50w:.2}s p95={p95w:.2}s max={mxw:.2}s",
-                prune_cb_wide.len(),
-                pr(&prune_cb_proto),
-                pr(&prune_cb_wide),
+                "  {label}: {:.3} PR ({} decisions)",
+                pr(&tier.errors),
+                tier.errors.len()
             );
+            if tier.cube_positions > 0 {
+                for (kind, errors) in [("double", &tier.offer), ("take", &tier.take)] {
+                    if !errors.is_empty() {
+                        println!("    {kind}: {:.3} PR (n={})", pr(errors), errors.len());
+                    }
+                }
+                let [nd, dt] = tier
+                    .squared_error
+                    .map(|sum| (sum / tier.cube_positions as f64).sqrt());
+                println!("    RMSE ND={nd:.4} DT={dt:.4}");
+            }
+            if let Some(lat) = self.latency.get(label) {
+                show_latency(label, lat);
+            }
+            if *label != base {
+                print_pair(
+                    &format!("{base} to {label}"),
+                    self.errors(base),
+                    &tier.errors,
+                );
+            }
+            if *label == PROTO && self.tiers.contains_key(CLAMP) {
+                print_pair("2-ply clamp to 3-ply", self.errors(CLAMP), &tier.errors);
+            }
+            if *label != base && (*label == PROTO || base == PROTO) {
+                for (suite, errors) in &tier.by_suite {
+                    print_pair(suite, &self.tiers[base].by_suite[suite], errors);
+                }
+            }
         }
+    }
+}
+
+fn score_checker_picks(
+    scores: &mut Scores,
+    case: &CheckerCase,
+    picks: &[(&'static str, BoardState)],
+    cubeful: bool,
+) -> bool {
+    let errors: Option<Vec<_>> = picks
+        .iter()
+        .map(|(_, board)| checker_error(case, board, cubeful))
+        .collect();
+    let Some(errors) = errors else { return false };
+    for ((label, _), err) in picks.iter().zip(errors) {
+        scores.record(label, &case.source, err);
+    }
+    true
+}
+
+fn pr(errors: &[f64]) -> f64 {
+    assert!(!errors.is_empty());
+    errors.iter().sum::<f64>() * 500.0 / errors.len() as f64
+}
+
+fn print_pair(label: &str, a: &[f64], b: &[f64]) {
+    if a.len() == 1 {
+        println!(
+            "    {label} (n=1): {:.3} -> {:.3} PR, gain {:+.3}",
+            pr(a),
+            pr(b),
+            pr(a) - pr(b)
+        );
+        return;
+    }
+    let (mean, se, z, ci, wins, losses, ties) = paired_pr_stats(a, b);
+    println!("    {label} (n={}): {:.3} -> {:.3} PR, gain {mean:+.3} ± {ci:.3} (SE={se:.3}, z={z:+.2}, W/L/T={wins}/{losses}/{ties})", a.len(), pr(a), pr(b));
+}
+
+fn show_latency(label: &str, latency: &LatencyStats) {
+    if !latency.secs.is_empty() {
+        let (mean, p50, p90, p95, max) = latency.summary();
+        println!("    {label} latency (n={}): mean={mean:.3}s p50={p50:.3}s p90={p90:.3}s p95={p95:.3}s max={max:.3}s", latency.secs.len());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn rollout_only_checker_pairing_excludes_ungraded_picks_for_every_tier() {
+        let dir = env::temp_dir();
+        let name = format!("puretd-phase6-reference-{}.jsonl", std::process::id());
+        let mut board = [0; 26];
+        board[24] = 15;
+        board[1] = -15;
+        let mut next = board;
+        next[24] -= 1;
+        next[23] = 1;
+        let mut shallow = board;
+        shallow[24] -= 1;
+        shallow[22] = 1;
+        let record = json!({
+            "kind":"checker", "board":board, "dice":[1,2], "cube_value":1, "cube_owner":"centered",
+            "moves":[
+                {"board":board,"equity":0.1,"cubeless_equity":0.1,"eval_level":"Rollout"},
+                {"board":next,"equity":0.2,"cubeless_equity":0.2,"eval_level":"Rollout"},
+                {"board":shallow,"equity":0.9,"cubeless_equity":0.9,"eval_level":"2-ply"}
+            ]
+        });
+        let path = dir.join(&name);
+        std::fs::write(&path, format!("{record}\n")).unwrap();
+        let (cases, _) = load_jsonl_suite(&dir, &[(&name, 1, 0)], 1).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let case = &cases[0];
+        let best = bgsage_to_board_white(&next);
+        assert_eq!(checker_error(case, &best, true), Some(0.0));
+        let mut scores = Scores::default();
+        assert!(!score_checker_picks(
+            &mut scores,
+            case,
+            &[(BASE, best), (PROTO, bgsage_to_board_white(&shallow))],
+            true
+        ));
+        assert!(scores.tiers.is_empty());
+    }
+
+    #[test]
+    fn shallow_high_score_cannot_displace_a_completed_move() {
+        let scored = |index, score, evaluated| ScoredMove {
+            index,
+            score,
+            secondary: 0.0,
+            evaluated,
+            play: puretd_sys::Play::default(),
+        };
+        let mut terminal = scored(31, -1.0, false);
+        terminal.play.resulting_state.off[0] = 15;
+        let moves = vec![
+            scored(25, 0.9, false),
+            scored(17, 0.8, true),
+            scored(9, 0.7, true),
+            terminal,
+        ];
+        let kept = screen_3ply_moves(moves, MoveFilter::top_k(1));
+        assert_eq!(kept.iter().map(|m| m.index).collect::<Vec<_>>(), [17, 31]);
+    }
+
+    #[test]
+    fn cube_comparisons_pair_reference_subdecisions() {
+        assert_eq!(cube_eligibility(0.7, 0.7, 1.0, false), (false, false));
+        assert_eq!(cube_eligibility(0.8, 0.7, 1.0, false), (true, false));
+        let (grade_double, grade_take) = cube_eligibility(0.25, 0.5, 1.0, true);
+        let case = CubeCase {
+            source: "fixture".into(),
+            board: bgsage_to_board_white(&[0; 26]),
+            cube: parse_cube(1, "centered", true).unwrap(),
+            eq_nd: 0.25,
+            eq_dt: 0.5,
+            eq_dp: 1.0,
+            grade_double,
+            grade_take,
+        };
+        let mut scores = Scores::default();
+        scores.record_cube(BASE, &case, false, false, 0.25, 0.5);
+        scores.record_cube(PROTO, &case, true, true, 0.25, 0.5);
+        assert_eq!(scores.errors(BASE), &[0.25, 0.5]);
+        assert_eq!(scores.errors(PROTO), &[0.0, 0.0]);
+        assert_eq!(pr(scores.errors(BASE)), 187.5);
+        let no_take = CubeCase {
+            grade_take: false,
+            ..case
+        };
+        assert_eq!(no_take.errors(true, false)[1], None);
     }
 }
