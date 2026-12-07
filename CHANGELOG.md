@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+- **NEON link with spaces in the Cargo target path (`c_api/build.sh`, `c_api/backend_neon.build.sh`):** `bash c_api/build.sh neon` links `libbgt_neon.so` and `libpuretd_neon.so` when `CARGO_TARGET_DIR` is an absolute path containing a space. Backend build files pass path arguments in the new `BACKEND_LINK_ARGS` array (one linker argument per element); `BACKEND_LDFLAGS` stays a whitespace-split flag string.
+
 ## [2026-12-06] — Apple Silicon Performance Wave 2 (`1741e14`..`7e79aa2`)
 
 ### Added
