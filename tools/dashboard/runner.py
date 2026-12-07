@@ -31,6 +31,7 @@ from .registry import (
 )
 
 GRACEFUL_STOP_TIMEOUT_S = 20.0
+ONEPLY_GRACEFUL_STOP_TIMEOUT_S = 60.0
 AUTO_EVAL_CONCURRENT_MAX_WORKERS = 4
 DEFAULT_CORUN_MLX_CACHE_LIMIT_MB = 4096
 
@@ -422,7 +423,7 @@ def estimate_job(
                 argv.append("--jacoby")
 
         if resume_state_path:
-            argv.extend(["--resume-state", resume_state_path])
+            argv.extend(["--hidden", ",".join(str(h) for h in hidden_sizes), "--resume-state", resume_state_path])
             if strict_inputs and not (repo_root / resume_state_path).is_file():
                 errors.append({"code": "missing_input", "message": f"Resume state not found: {resume_state_path}"})
         elif base_ckpt:
@@ -882,9 +883,9 @@ def _is_terminal_failure(info: dict[str, Any] | None) -> bool:
     if not info:
         return False
     status = str(info.get("status") or "")
-    if status in ("failed", "stopped", "interrupted", "killed", "cancelled"):
+    if status in ("failed", "stopped", "killed", "cancelled"):
         return True
-    if not info.get("active") and status not in ("queued", "starting", "running", "stopping", "completed"):
+    if not info.get("active") and status not in ("queued", "starting", "running", "stopping", "completed", "interrupted"):
         return True
     if not info.get("active") and status == "completed" and info.get("exit_code") not in (0, None):
         return True
@@ -1665,12 +1666,20 @@ class JobManager:
         run_id: str,
         *,
         force: bool = False,
-        timeout_s: float = GRACEFUL_STOP_TIMEOUT_S,
+        timeout_s: float | None = None,
     ) -> tuple[int, dict[str, Any]]:
-        """Graceful Save & Pause (`SIGTERM` with 20s flush watchdog), `SIGKILL` (`force=True`), or cancel queued job."""
+        """Graceful Save & Pause (`SIGTERM` with flush watchdog), `SIGKILL` (`force=True`), or cancel queued job."""
         with self._lock:
             proc = self._procs.get(run_id)
             info = self._jobs.get(run_id)
+            if timeout_s is None:
+                effective_timeout_s = (
+                    ONEPLY_GRACEFUL_STOP_TIMEOUT_S
+                    if (info and info.get("oneply"))
+                    else GRACEFUL_STOP_TIMEOUT_S
+                )
+            else:
+                effective_timeout_s = float(timeout_s)
             if info and info.get("status") == "queued":
                 now_iso = datetime.now(timezone.utc).isoformat()
                 info["status"] = "cancelled"
@@ -1714,7 +1723,7 @@ class JobManager:
             info["force_killed"] = bool(force)
             info["status"] = "killed" if force else "stopping"
             if not force:
-                info["graceful_stop_timeout_s"] = timeout_s
+                info["graceful_stop_timeout_s"] = effective_timeout_s
 
         try:
             pgid = os.getpgid(proc.pid)
@@ -1725,9 +1734,9 @@ class JobManager:
             proc.kill() if force else proc.terminate()
 
         if not force:
-            # Non-blocking watchdog: give the trainer up to timeout_s to flush its interrupt checkpoint
+            # Non-blocking watchdog: give the trainer up to effective_timeout_s to flush its interrupt checkpoint
             def _escalation_watchdog() -> None:
-                deadline = time.monotonic() + max(0.5, float(timeout_s))
+                deadline = time.monotonic() + max(0.5, float(effective_timeout_s))
                 while time.monotonic() < deadline:
                     if proc.poll() is not None:
                         return
@@ -1754,7 +1763,7 @@ class JobManager:
             "stage_id": info.get("stage_id"),
             "resumed_from": info.get("resumed_from"),
             "graceful": not force,
-            "timeout_s": 0 if force else timeout_s,
+            "timeout_s": 0 if force else effective_timeout_s,
             "ts": datetime.now(timezone.utc).isoformat(),
         })
         return 200, {
@@ -1762,7 +1771,7 @@ class JobManager:
             "run_id": run_id,
             "status": "killed" if force else "stopping",
             "forced": force,
-            "timeout_s": 0 if force else timeout_s,
+            "timeout_s": 0 if force else effective_timeout_s,
         }
 
     def resume_job(self, old_run_id: str, overrides: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
@@ -1830,10 +1839,49 @@ class JobManager:
                     payload[k] = overrides[k]
 
         status, res = self.start_job(payload)
-        if status == 201:
+        if status in (201, 202):
+            new_run_id = res.get("run_id")
+            rebound_children: list[str] = []
+            rebound_events: list[dict[str, Any]] = []
+            if new_run_id:
+                now_iso = datetime.now(timezone.utc).isoformat()
+                with self._lock:
+                    for child_id, child_info in self._jobs.items():
+                        if child_info.get("status") != "queued":
+                            continue
+                        deps = list(child_info.get("depends_on") or [])
+                        if old_run_id not in deps:
+                            continue
+                        new_deps: list[str] = []
+                        for d in deps:
+                            nd = new_run_id if d == old_run_id else d
+                            if nd not in new_deps:
+                                new_deps.append(nd)
+                        child_info["depends_on"] = new_deps
+                        if isinstance(child_info.get("original_payload"), dict):
+                            child_info["original_payload"]["depends_on"] = list(new_deps)
+                        self._write_job_meta(child_id, child_info)
+                        rebound_children.append(child_id)
+                        rebound_events.append({
+                            "run_id": child_id,
+                            "status": "queued",
+                            "pid": None,
+                            "exit_code": None,
+                            "tool": child_info.get("tool"),
+                            "stage_id": child_info.get("stage_id"),
+                            "depends_on": list(new_deps),
+                            "resources": list(child_info.get("resources") or []),
+                            "graceful": False,
+                            "ts": now_iso,
+                        })
+                for ev in rebound_events:
+                    self.broadcaster.publish("job_status", ev)
+                if rebound_children:
+                    self._process_queue()
             res["resumed_from"] = old_run_id
             res["resume_kind"] = resume_kind
             res["resume_state_path"] = resume_state
+            res["rebound_children"] = rebound_children
         return status, res
 
     def _watch_process(self, run_id: str, proc: subprocess.Popen[str], log_abs: Path) -> None:

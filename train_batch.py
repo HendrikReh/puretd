@@ -468,11 +468,14 @@ def main():
     if args.torch_seed is not None:
         torch.manual_seed(args.torch_seed)
 
-    if args.resume_state and not any((
+    _hidden_explicit = any(
+        tok == "--hidden" or tok.startswith("--hidden=")
+        for tok in sys.argv[1:]
+    )
+    if args.resume_state and not _hidden_explicit and not any((
         getattr(args, "resume", None),
         getattr(args, "expand", None),
         getattr(args, "expand_depth", None),
-        getattr(args, "hidden", None),
     )):
         _pre_rs = load_resume_state(args.resume_state)
         net = build_network_from_meta(_pre_rs["model_meta"])

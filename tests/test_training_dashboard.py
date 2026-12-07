@@ -1422,5 +1422,247 @@ def test_http_jobs_chain_and_jobs_listing(tmp_path: Path):
         t.join(timeout=3)
 
 
+def test_variance_command_includes_out_pair_start_and_seed(tmp_path: Path):
+    """Regression: Control Room `variance` jobs must pass `--out` (plus optional `--pair-start`/`--seed`)."""
+    (tmp_path / "best_models").mkdir()
+    (tmp_path / "best_models" / "a.pt").write_bytes(b"a")
+    (tmp_path / "best_models" / "b.pt").write_bytes(b"b")
+
+    est_default = estimate_job(
+        tmp_path,
+        {
+            "tool": "variance",
+            "game_mode": "cubeful-money",
+            "backend": "neon",
+            "side1": "best_models/a.pt",
+            "side2": "best_models/b.pt",
+            "reference": "best_models/b.pt",
+            "pairs": 5000,
+            "caffeinate": False,
+        },
+        metrics_log_path="runs/vr_test_1/metrics.jsonl",
+        strict_inputs=True,
+    )
+    assert est_default["ok"] is True
+    assert "--out" in est_default["argv"]
+    out_idx = est_default["argv"].index("--out")
+    assert est_default["argv"][out_idx + 1] == "runs/vr_test_1/variance_results.npz"
+
+    est_custom = estimate_job(
+        tmp_path,
+        {
+            "tool": "variance",
+            "game_mode": "cubeful-money",
+            "backend": "neon",
+            "side1": "best_models/a.pt",
+            "side2": "best_models/b.pt",
+            "reference": "best_models/b.pt",
+            "pairs": 25000,
+            "pair_start": 5000,
+            "seed": 20261207,
+            "save_path": "logs/vr_custom.npz",
+            "caffeinate": False,
+        },
+        strict_inputs=True,
+    )
+    assert est_custom["ok"] is True
+    argv = est_custom["argv"]
+    assert argv[argv.index("--out") + 1] == "logs/vr_custom.npz"
+    assert argv[argv.index("--pair-start") + 1] == "5000"
+    assert argv[argv.index("--seed") + 1] == "20261207"
+
+
+def test_pause_resume_preserves_and_rebinds_queued_dag_children_with_hidden(tmp_path: Path):
+    """Regression:
+    1) Pausing a 1-ply parent uses the 60s graceful stop timeout and leaves queued DAG children intact.
+    2) Resuming passes `--hidden` alongside `--resume-state` and rebinds queued children to the new run_id.
+    3) Rebound children execute automatically once the resumed parent finishes.
+    """
+    (tmp_path / "working_models").mkdir()
+    (tmp_path / "best_models").mkdir()
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "local-exports").mkdir()
+    (tmp_path / "best_models" / "seed.pt").write_bytes(b"seed")
+
+    (tmp_path / "train_batch.py").write_text(
+        """
+import json, os, pathlib, signal, sys, time
+argv = sys.argv[1:]
+m_path = pathlib.Path(argv[argv.index("--metrics-log") + 1])
+save_path = pathlib.Path(argv[argv.index("--save") + 1])
+sidecar = pathlib.Path(str(save_path) + ".resume.pt")
+m_path.parent.mkdir(parents=True, exist_ok=True)
+save_path.parent.mkdir(parents=True, exist_ok=True)
+
+def emit(ev):
+    with m_path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(ev) + "\\n")
+
+if "--resume-state" in argv:
+    assert "--hidden" in argv, f"missing --hidden on resume: {argv}"
+    assert argv[argv.index("--hidden") + 1] == "512,512,256,256", argv
+    emit({"event": "run_start", "tool": "train_batch", "total_episodes": 1000, "resumed_episodes": 400, "save_path": str(save_path)})
+    save_path.write_bytes(b"final-weights")
+    if sidecar.exists():
+        sidecar.unlink()
+    emit({"event": "run_end", "tool": "train_batch", "status": "ok", "episodes_done": 1000})
+    print("RESUMED DONE", flush=True)
+    sys.exit(0)
+
+stop = False
+def _h(_s, _f):
+    global stop
+    stop = True
+signal.signal(signal.SIGTERM, _h)
+emit({"event": "run_start", "tool": "train_batch", "total_episodes": 1000, "save_path": str(save_path)})
+print("READY", flush=True)
+t0 = time.time()
+while not stop and time.time() - t0 < 10.0:
+    time.sleep(0.05)
+sidecar.write_bytes(b"resume-sidecar")
+emit({"event": "run_end", "tool": "train_batch", "status": "interrupted", "episodes_done": 400, "resume_state_path": str(sidecar)})
+print("INTERRUPTED CLEAN", flush=True)
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "tools" / "export_bgnv_stdlib.py").write_text(
+        """
+import pathlib, sys
+in_p, out_p = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+assert in_p.is_file(), f"missing parent output: {in_p}"
+out_p.parent.mkdir(parents=True, exist_ok=True)
+out_p.write_bytes(b"exported-bin")
+print("CHILD EXPORT DONE", flush=True)
+""",
+        encoding="utf-8",
+    )
+
+    jm = JobManager(tmp_path, EventBroadcaster())
+    try:
+        st1, r1 = jm.start_job({
+            "run_id": "p_oneply",
+            "tool": "train_batch",
+            "game_mode": "cubeful-money",
+            "base_ckpt": "best_models/seed.pt",
+            "hidden": [512, 512, 256, 256],
+            "oneply": True,
+            "episodes": 1000,
+            "save_path": "working_models/p_oneply.pt",
+            "caffeinate": False,
+        })
+        assert st1 == 201 and r1["status"] == "running"
+
+        st2, r2 = jm.start_job({
+            "run_id": "c_export",
+            "tool": "export_bgnv",
+            "base_ckpt": "working_models/p_oneply.pt",
+            "save_path": "local-exports/p_oneply.bin",
+            "depends_on": ["p_oneply"],
+            "caffeinate": False,
+        })
+        assert st2 == 202 and r2["status"] == "queued"
+
+        # Wait until parent prints READY
+        from tools.dashboard.registry import read_run_log
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            lg = read_run_log(tmp_path, "p_oneply", tail=20)
+            if lg and any("READY" in ln for ln in lg.get("lines", [])):
+                break
+            time.sleep(0.05)
+
+        # Save & Pause parent -> 1-ply gets 60s timeout; child stays queued (NOT cancelled!)
+        st_stop, stop_res = jm.stop_job("p_oneply")
+        assert st_stop == 200 and stop_res["timeout_s"] == 60.0
+
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            if jm.snapshot()["p_oneply"]["status"] == "interrupted":
+                break
+            time.sleep(0.05)
+
+        snap = jm.snapshot()
+        assert snap["p_oneply"]["status"] == "interrupted"
+        assert snap["c_export"]["status"] == "queued"
+
+        # Resume parent -> child rebinds to new run_id and completes automatically
+        st_res, res_out = jm.resume_job("p_oneply", overrides={"caffeinate": False})
+        assert st_res == 201 and res_out["ok"] is True
+        assert "--hidden" in res_out["argv"]
+        assert "512,512,256,256" in res_out["argv"]
+        assert res_out["rebound_children"] == ["c_export"]
+        new_pid = res_out["run_id"]
+
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            snap = jm.snapshot()
+            if snap["c_export"]["status"] in ("completed", "failed", "cancelled"):
+                break
+            time.sleep(0.05)
+
+        snap = jm.snapshot()
+        assert snap[new_pid]["status"] == "completed"
+        assert snap["c_export"]["depends_on"] == [new_pid]
+        assert snap["c_export"]["status"] == "completed"
+        assert (tmp_path / "local-exports" / "p_oneply.bin").is_file()
+    finally:
+        jm.shutdown()
+
+
+def test_train_batch_resume_state_infers_hidden_without_cli_hidden(tmp_path: Path):
+    """Regression: `train_batch.py --resume-state <sidecar>` without `--hidden` must infer
+    the saved architecture from `model_meta` instead of falling back to default `hidden=[40]`."""
+    import subprocess
+    import sys
+    import torch
+    from model import TDNetwork
+    from tools.metrics_log import build_resume_payload, extract_torch_optimizer_state, save_resume_state
+
+    net = TDNetwork(
+        input_size=200,
+        hidden_sizes=[32, 16],
+        output_mode="equity",
+        encoder_name="cubeful_perspective196",
+        activation="relu",
+    )
+    opt = torch.optim.Adam(net.parameters(), lr=1e-4)
+    out_pt = tmp_path / "m.pt"
+    sidecar = tmp_path / "m.pt.resume.pt"
+    payload = build_resume_payload(
+        tool="train_batch",
+        net=net,
+        optimizer_state=extract_torch_optimizer_state(opt, net),
+        schedule={"episodes_done": 2, "round_idx": 1, "total_episodes": 4, "lr": 1e-4, "end_lr": 1e-5, "elapsed_s": 1.0},
+        paths={"save_path": str(out_pt)},
+    )
+    save_resume_state(str(sidecar), payload)
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "train_batch.py"),
+            "--game-mode", "cubeful-money",
+            "--jacoby",
+            "--resume-state", str(sidecar),
+            "--num-episodes", "4",
+            "--episodes-per-round", "2",
+            "--batch-size", "8",
+            "--lr", "1e-4",
+            "--workers", "1",
+            "--device", "cpu",
+            "--no-c-collect",
+            "--save", str(out_pt),
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    assert "hidden=[32, 16]" in proc.stdout
+    assert out_pt.is_file()
+
+
+
 
 
