@@ -137,6 +137,27 @@ def test_fake_gnubg_starts_with_spaced_interpreter_path(tmp_path, monkeypatch):
                    check=True, timeout=10)
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS GNUbg supervisor")
+def test_supervisor_reports_engine_exit_with_worker_alive():
+    import time
+    from third_party_opponents.gnubg.macos_server import MacGnubgProcess
+
+    # Closing the writer after startup releases cat, independently of its supervisor.
+    reader, writer = os.pipe()
+    with os.fdopen(reader) as script, os.fdopen(writer, "w"):
+        proc = MacGnubgProcess(["/bin/cat"], script, os.environ.copy())
+    try:
+        deadline = time.monotonic() + 10
+        while proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert proc.poll() is not None
+        with pytest.raises(ProcessLookupError):
+            os.kill(proc.pid, 0)
+    finally:
+        proc.kill()
+        proc.wait()
+
+
 def test_request_timeout(tmp_path, monkeypatch):
     from third_party_opponents.gnubg.gnubg_external import _ExtServer
     for k, v in (("FAKE_GNUBG_REPLY", "__hang__"),

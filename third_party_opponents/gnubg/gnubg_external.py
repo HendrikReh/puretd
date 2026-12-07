@@ -52,7 +52,8 @@ from agents import Agent, CubeOffer
 from backgammon_engine import BoardState, get_legal_plays, WHITE, BLACK
 from modes import CubeOwner, cube_perspective, CubePerspective
 
-GNUBG_CMD = os.environ.get("GNUBG_CMD", "/usr/games/gnubg")
+from third_party_opponents.gnubg.gnubg_eval import GNUBG_CMD, assert_gnubg_bearoff
+
 GNUBG_EXT_TIMEOUT = float(os.environ.get("GNUBG_EXT_TIMEOUT", "300"))
 
 # PR_SET_PDEATHSIG: the kernel kills gnubg when its owning worker dies.
@@ -65,7 +66,7 @@ if sys.platform.startswith("linux"):
 
     def _kill_with_parent():
         _LIBC.prctl(_PR_SET_PDEATHSIG, signal.SIGKILL)
-else:  # non-Linux: no pdeathsig; atexit remains the only cleanup
+else:  # macOS uses a supervisor; other platforms have normal close/atexit.
     _kill_with_parent = None
 
 
@@ -206,7 +207,6 @@ class _ExtServer:
                     extra += f"set evaluation movefilter {ply} 0 0 {n} {tol}\n"
         # gnubg's output is discarded below, so check the bearoff
         # databases before spawning (and outside the retry loop).
-        from third_party_opponents.gnubg.gnubg_eval import assert_gnubg_bearoff
         assert_gnubg_bearoff(gnubg_cmd)
         last_err = None
         for _attempt in range(5):
@@ -223,16 +223,19 @@ class _ExtServer:
                 + "set beavers 0\n"
                 f"external localhost:{port}\n"
             )
-            fd, script = tempfile.mkstemp(suffix=".gnubg", text=True)
-            with os.fdopen(fd, "w") as f:
-                f.write(cmds)
-            self.proc = subprocess.Popen(
-                [gnubg_cmd, "-t", "-q"], stdin=open(script),
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                env=dict(os.environ, LC_ALL="C", OMP_NUM_THREADS="1"),
-                preexec_fn=_kill_with_parent,
-            )
-            os.unlink(script)
+            argv = [gnubg_cmd, "-t", "-q"]
+            env = dict(os.environ, LC_ALL="C", OMP_NUM_THREADS="1")
+            with tempfile.TemporaryFile(mode="w+") as script:
+                script.write(cmds)
+                script.seek(0)
+                if sys.platform == "darwin":
+                    from third_party_opponents.gnubg.macos_server import MacGnubgProcess
+                    self.proc = MacGnubgProcess(argv, script, env)
+                else:
+                    self.proc = subprocess.Popen(
+                        argv, stdin=script, stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL, env=env, preexec_fn=_kill_with_parent,
+                    )
             try:
                 self.sock = self._connect(port)
                 self.sock.settimeout(self.timeout)

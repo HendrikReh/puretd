@@ -131,7 +131,7 @@ See the **[Grandmaster Control Room Guide](dashboard.md)** for a full walkthroug
 | `falling back to the Python collector` | `libpuretd_neon.so` missing, or used `--boltzmann-temp` / `--oneply-acting` | Rebuild via `bash c_api/build.sh neon`; avoid `--boltzmann-temp` and `--oneply-acting` in TD runs. |
 | `--device mlx` Metal error | Running inside a headless SSH session or restricted sandbox | Run from a normal macOS Terminal session, or fall back to `--device cpu`. |
 | Slow 5L 1-ply tail latency | M4 Pro E-cores stuck on large chunks at round end | Set `BG_COLLECT_CHUNK_EPS=4` (applied automatically by the Dashboard Composer). |
-| `gnubg-ext` binary not found | GNUbg is installed under `~/.local/bin/gnubg` rather than `/usr/games/gnubg` | Export `GNUBG_CMD=/Users/hendrik/.local/bin/gnubg` before running `variance.py` or `play_models.py`. |
+| `gnubg-ext` binary not found | GNUbg is missing from the executable search path or `GNUBG_CMD` points to a missing executable | Check `command -v gnubg`. Add the installation’s bin directory to `PATH` or set `GNUBG_CMD` to the executable’s absolute path. |
 | `ERROR: --resume and --hidden` | `--resume` inherits the saved checkpoint's shape | Omit `--hidden` when resuming; use `--expand` or `--expand-depth` to grow the network. |
 
 ---

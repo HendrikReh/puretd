@@ -27,6 +27,8 @@ import time
 from typing import Any
 import zipfile
 
+from third_party_opponents.gnubg.binary import resolve_gnubg_command
+
 # ---------------------------------------------------------------------------
 # Hardware & Architecture Math (Apple Silicon M4 Pro: 10P+4E, 16 MB shared L2)
 # ---------------------------------------------------------------------------
@@ -1900,14 +1902,7 @@ def inspect_system(repo_root: Path, force: bool = False) -> dict[str, Any]:
     bearoff_ok = bearoff_bin.is_file()
     bearoff_mb = round(bearoff_bin.stat().st_size / (1024 * 1024), 1) if bearoff_ok else 0.0
 
-    gnubg_candidates = [
-        os.environ.get("GNUBG_CMD"),
-        "/Users/hendrik/.local/bin/gnubg",
-        shutil.which("gnubg"),
-        "/opt/homebrew/bin/gnubg",
-        "/usr/games/gnubg",
-    ]
-    gnubg_path = next((p for p in gnubg_candidates if p and Path(p).is_file()), None)
+    gnubg_path = shutil.which(resolve_gnubg_command())
     gnubg_ok = gnubg_path is not None
 
     label_bank_bin = repo_root / "rust" / "target" / "release" / "examples" / "label_bank"

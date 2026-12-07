@@ -25,8 +25,7 @@ markdown-it-py==4.2.0
 # Package-manager gnubg versions vary: recent Debian/Ubuntu ship 1.08.003
 # (Ubuntu 26.04 does), older releases ship 1.06/1.07, whose nets differ.
 # The runtime preflight verifies version + weights md5 and refuses anything
-# but 1.08.003. Set GNUBG_CMD if the /usr/games/gnubg default holds a
-# different build. The behavioural tests skip when no gnubg is installed.
+# but 1.08.003. Set GNUBG_CMD to override the binary found on PATH. The behavioural tests skip when no gnubg is installed.
 # They fail when the installed one is not 1.08.003 with those weights, and
 # the message names what was found. GNUBG_ALLOW_VERSION_MISMATCH=1 turns
 # that failure into a skip.

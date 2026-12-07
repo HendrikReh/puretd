@@ -21,6 +21,23 @@ def _fake_gnubg(root, version, wd=None):
     return str(exe)
 
 
+@pytest.mark.parametrize("override", [None, "custom-gnubg.exe", "missing-gnubg"])
+def test_command_discovery(tmp_path, monkeypatch, override):
+    from third_party_opponents.gnubg.binary import resolve_gnubg_command
+
+    name = "gnubg-cli.exe" if os.name == "nt" else "gnubg"
+    for filename in (name, "custom-gnubg.exe"):
+        binary = tmp_path / filename
+        binary.touch()
+        binary.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.delenv("GNUBG_CMD", raising=False)
+    if override is not None:
+        monkeypatch.setenv("GNUBG_CMD", override)
+    expected = override if override == "missing-gnubg" else str(tmp_path / (override or name))
+    assert resolve_gnubg_command() == expected
+
+
 @pytest.fixture(params=["missing"] + [pytest.param(k, marks=pytest.mark.slow)
                                      for k in ("version", "no-wd", "wd-md5")])
 def bad_gnubg(request, tmp_path):

@@ -20,6 +20,7 @@ import pytest
 import bearoff
 from backgammon_engine import BoardState, WHITE, BLACK, get_legal_plays
 from encoding import CubePerspective
+from third_party_opponents.gnubg.binary import resolve_gnubg_command
 
 pytestmark = pytest.mark.skipif(
     not (os.path.exists(bearoff.DEFAULT_TABLE)
@@ -33,7 +34,7 @@ try:
 except Exception:
     HAVE_GNUBG_NN = False
 
-GNUBG_CLI = shutil.which("gnubg")
+GNUBG_CLI = shutil.which(resolve_gnubg_command())
 
 CENT = CubePerspective.CENTERED
 MINE = CubePerspective.MINE
