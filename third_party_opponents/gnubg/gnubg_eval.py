@@ -9,7 +9,6 @@ bearoff database. Override the gnubg binary with GNUBG_CMD.
 """
 
 import os
-import platform
 import random
 import subprocess
 import hashlib
@@ -22,27 +21,9 @@ from backgammon_engine import (
     Play, Move, get_legal_plays, switch_turn, opening_roll,
 )
 
-# ── Platform configuration ───────────────────────────────────────────────────
+from third_party_opponents.gnubg.binary import resolve_gnubg_command
 
-# Default gnubg path per platform.
-if platform.system() == "Windows":
-    # Common install locations, tried in order.
-    _WINDOWS_PATHS = [
-        r"C:\Program Files (x86)\gnubg\gnubg-cli.exe",
-        r"C:\Program Files\gnubg\gnubg-cli.exe",
-        r"C:\Program Files (x86)\GNU Backgammon\gnubg-cli.exe",
-        r"C:\Program Files\GNU Backgammon\gnubg-cli.exe",
-    ]
-    GNUBG_CMD = "gnubg-cli.exe"  # fallback: assume on PATH
-    for _p in _WINDOWS_PATHS:
-        if os.path.isfile(_p):
-            GNUBG_CMD = _p
-            break
-else:
-    GNUBG_CMD = "/usr/games/gnubg"
-
-# The GNUBG_CMD env var overrides the platform default.
-GNUBG_CMD = os.environ.get("GNUBG_CMD", GNUBG_CMD)
+GNUBG_CMD = resolve_gnubg_command()
 
 
 # ── gnubg preflight: pinned version/weights + bearoff database ───────────────

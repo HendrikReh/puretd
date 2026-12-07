@@ -3,8 +3,7 @@
 Two tiers:
 * pure-Python tests of the board encoding and move-string handling.
   They always run.
-* behavioral tests against a live gnubg binary (GNUBG_CMD, default
-  /usr/games/gnubg). The pinned judge is gnubg 1.08.003 with gnubg.wd
+* behavioral tests against a live gnubg binary (GNUBG_CMD override or PATH discovery). The pinned judge is gnubg 1.08.003 with gnubg.wd
   md5 14184acc9c60ef67be0fad88548fd51a.
 
 What the behavioral tests do:
@@ -658,8 +657,8 @@ def _orphan_probe_child(q):
 
 @needs_gnubg
 def test_gnubg_dies_with_killed_worker():
-    """The pdeathsig set in _ExtServer must make the kernel reap gnubg
-    when its worker is SIGKILLed (no userspace cleanup can run)."""
+    """GNUbg must exit when its worker is SIGKILLed, even though the
+    worker cannot run its normal cleanup."""
     import multiprocessing as mp
     import signal as sg
     import time as _t

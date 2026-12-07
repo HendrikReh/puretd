@@ -773,10 +773,6 @@ def estimate_job(
             argv.extend(["--metrics-log", metrics_log_path])
         if eval_workers > 1:
             env.setdefault("VECLIB_MAXIMUM_THREADS", "1")
-        if side2 in ("gnubg-ext", "gnubg-ext-full"):
-            gnubg_bin = os.environ.get("GNUBG_CMD") or "/Users/hendrik/.local/bin/gnubg"
-            if Path(gnubg_bin).is_file():
-                env.setdefault("GNUBG_CMD", gnubg_bin)
         if strict_inputs:
             for sp in (side1, side2, ref_p):
                 if sp and sp not in ("gnubg-ext", "gnubg-ext-full", "gnubg-nn") and not (repo_root / sp).is_file():

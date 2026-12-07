@@ -16,8 +16,8 @@ within the reported CI, it does not replay the games.
   `stage11`. `opensage-native` also needs the native library:
   `bash third_party_opponents/opensage/opensage_mobile_build.sh`.
 - gnubg 1.08.003 for the `gnubg-ext*` sides: `apt install gnubg` on a release
-  that ships 1.08.003 (Ubuntu 26.04), or a build from GNU source. `GNUBG_CMD`
-  names the binary when it is not `/usr/games/gnubg`. 1.06 and 1.07 carry
+  that ships 1.08.003 (Ubuntu 26.04), or a build from GNU source. PureTD searches `PATH` for GNUbg.
+  Set `GNUBG_CMD` to override that selection. 1.06 and 1.07 carry
   different nets: `md5sum /usr/share/gnubg/gnubg.wd` must be
   `14184acc9c60ef67be0fad88548fd51a`.
 - PureTD:

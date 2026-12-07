@@ -14,7 +14,8 @@ below.
 Pinned: gnubg 1.08.003.
 
 - `gnubg_external.py`: the gnubg binary over its external-player socket
-  (gnubg's own checker play and money cube, Jacoby).
+  (gnubg's own checker play and money cube, Jacoby). On macOS a small supervisor watches the worker with
+  kqueue and reaps its GNUbg process if the worker dies.
 - `gnubg_nn_agent.py`: `gnubg-nn` (`pip install gnubg-nn`), a cube-blind
   approximation for sanity checks only.
 - `gnubg_eval.py`: game recording, `.mat` export, binary preflight
@@ -25,7 +26,7 @@ Pinned: gnubg 1.08.003.
   `build.sh`: a threads-disabled gnubg with the `gnubg.benchpool` timing loop.
 
 Install: `apt install gnubg` on a release that ships 1.08.003, or a build from
-GNU source; `GNUBG_CMD` names the binary when it is not `/usr/games/gnubg`.
+GNU source; PureTD finds GNUbg on `PATH`. Set `GNUBG_CMD` to select a specific installation.
 Benchmark build: `bash third_party_opponents/gnubg/gnubg_bench/build.sh
 $HOME/gnubg-bench` (needs flex, bison, glib, python3 headers).
 

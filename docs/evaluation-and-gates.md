@@ -17,7 +17,7 @@
 Before running external benchmarks against GNU Backgammon `1.08.003` or Rust multi-ply H2H, verify your local setup once:
 
 ```bash
-export GNUBG_CMD=/Users/hendrik/.local/bin/gnubg
+# If needed, override PATH discovery: export GNUBG_CMD=/path/to/gnubg
 
 # 1. Verify GNUbg 1.08 weights & bearoff tables
 .venv/bin/python -c "import third_party_opponents.gnubg.gnubg_eval as g; g.assert_gnubg_bearoff(); print('gnubg OK')"
@@ -69,7 +69,7 @@ On every VR run, check two health invariants:
 ## 4. Ready-to-Run Apple Silicon Commands
 
 ```bash
-export GNUBG_CMD=/Users/hendrik/.local/bin/gnubg
+# If needed, override PATH discovery: export GNUBG_CMD=/path/to/gnubg
 PY_CAPI=".venv/bin/python"
 PY_RUST="rust/puretd-py/.venv/bin/python"
 
