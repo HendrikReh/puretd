@@ -14,7 +14,7 @@
 //!
 //! Source: GNU Backgammon `met/Kazaross-XG2.xml,v 1.3 2011/08/25`.
 
-use crate::types::CubeOwner;
+use crate::expectimax::types::CubeOwner;
 
 /// Maximum match length supported by the built-in Kazaross-XG2 table.
 pub const KAZAROSS_MAX_AWAY: usize = 25;

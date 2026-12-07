@@ -37,16 +37,16 @@ import torch
 from agents import Agent
 from backgammon_engine import BoardState, opening_roll, switch_turn
 from c_api.puretd_py import PLAY_BACKEND as DEFAULT_C_COLLECT_BACKEND
-from cuda_graph_step import (ENV as GRAPH_ENV, GraphedTrainStep, mode_from_env,
+from puretd.training.cuda_graph_step import (ENV as GRAPH_ENV, GraphedTrainStep, mode_from_env,
                              env_explicit as graph_env_explicit,
                              env_label as graph_env_label,
                              resolve_mode as resolve_graph_mode)
 from encoding import CubePerspective
 from modes import GameMode, cube_perspective
-from pool_guard import (PoolWatch, WorkerDied, announce_restart,
+from puretd.training.pool_guard import (PoolWatch, WorkerDied, announce_restart,
                         max_pool_restarts, shutdown_pool, GuardedPool)
-import row_transport
-import threaded_collect
+from puretd.training import row_transport
+from puretd.training import threaded_collect
 
 
 # Safety bound on self-play episode length, in plies (turns).
@@ -54,7 +54,7 @@ DEFAULT_MAX_EPISODE_PLIES = 1500
 
 # VRAM preflight for the per-context GPU collector (gpu_context.py),
 # re-exported for callers and tests.
-from gpu_context import (  # noqa: E402
+from puretd.training.gpu_context import (  # noqa: E402
     VEC_FALLBACK_PER_WORKER_BYTES as VEC_PER_WORKER_BYTES,
     VEC_RESERVE_BYTES,
     vectorized_vram_cap,
@@ -1241,7 +1241,7 @@ class Trainer:
             import export_weights
             from c_api.puretd_py import Engine
             if will_use_inmem_threads:
-                from mlx_trainer import get_weights_memory
+                from puretd.training.mlx_trainer import get_weights_memory
                 mw_probe = get_weights_memory(self.agent.network)
                 eng = threaded_collect._open_engine_from_memory(
                     mw_probe, c_collect_backend,
@@ -1312,7 +1312,7 @@ class Trainer:
         eval_server = None
         _new_server = None
         if vec_active:
-            import gpu_context as _gc
+            from puretd.training import gpu_context as _gc
             if vectorized_shared_context is None:
                 vectorized_shared_context = _gc.VEC_SHARED_CONTEXT_DEFAULT
             # Allocator config for the spawn children. Before the probe,
@@ -1435,8 +1435,8 @@ class Trainer:
             # Eval-server process(es) own the net on the GPU. Each worker
             # claims its shared-memory slot in the pool initializer, so
             # the pool must not recycle processes.
-            from gpu_eval_server import EvalServerGroup
-            from vectorized_collect import (
+            from puretd.training.gpu_eval_server import EvalServerGroup
+            from puretd.training.vectorized_collect import (
                 remote_worker_init, remote_max_rows,
             )
             if maxtasks is not None:
@@ -1751,7 +1751,7 @@ class Trainer:
         mlx_trainer = None
         if self.train_device == "mlx":
             if self._mlx_trainer is None:
-                from mlx_trainer import MlxTDTrainer
+                from puretd.training.mlx_trainer import MlxTDTrainer
                 self._mlx_trainer = MlxTDTrainer(
                     self.agent.network,
                     lr=start_lr,
@@ -1808,7 +1808,7 @@ class Trainer:
                         already_evaled=True,
                     )
                 else:
-                    from mlx_trainer import get_weights_memory
+                    from puretd.training.mlx_trainer import get_weights_memory
                     mw = get_weights_memory(net)
                 cached_mem_weights = (mw, weight_gen)
                 return mw
@@ -1928,7 +1928,7 @@ class Trainer:
             elif vec_active:
                 # Same (enc, tgt, n_discarded) result as
                 # _collect_worker.
-                from vectorized_collect import vectorized_collect_worker
+                from puretd.training.vectorized_collect import vectorized_collect_worker
                 if eval_server is not None:
                     # Safe between rounds: no request is in flight.
                     watch.push_weights(net.state_dict())

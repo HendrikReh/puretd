@@ -12,8 +12,8 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import gpu_context as GC
-from gpu_eval_server import EvalServerGroup, GroupHandles, claim_slot
+from puretd.training import gpu_context as GC
+from puretd.training.gpu_eval_server import EvalServerGroup, GroupHandles, claim_slot
 from model import TDNetwork
 
 

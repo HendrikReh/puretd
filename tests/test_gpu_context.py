@@ -12,7 +12,7 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import gpu_context as GC
+from puretd.training import gpu_context as GC
 from model import TDNetwork
 
 MB = 1 << 20

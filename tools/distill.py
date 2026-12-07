@@ -299,7 +299,7 @@ def teacher_labels(teacher, X, device):
 
     if str(device).lower() == "mlx":
         try:
-            from mlx_trainer import mlx_teacher_labels
+            from puretd.training.mlx_trainer import mlx_teacher_labels
             x_np = (
                 X.detach().cpu().numpy()
                 if isinstance(X, torch.Tensor)
@@ -493,7 +493,7 @@ def main(argv=None, *, _interrupt_guard=None):
     X_tr_mx = Y_tr_mx = W_tr_mx = None
     X_val_mx = Y_val_mx = W_val_mx = None
     if use_mlx:
-        from mlx_trainer import (
+        from puretd.training.mlx_trainer import (
             MlxDistillTrainer, _from_numpy_zero_copy, _import_mlx,
             mlx_teacher_labels,
         )

@@ -49,7 +49,7 @@ cargo build --release --manifest-path rust/Cargo.toml -p puretd-search --example
 
 When the tests pass, your Mac has:
 - **`neon` C-API collector** (`41×–74×` faster self-play collection than scalar C, auto-selected on `arm64`),
-- **In-process 14-core dynamic-chunked threading** (`threaded_collect.py`, sharing one `Arc<Model>` in M4 Pro's 16 MB L2 cache),
+- **In-process 14-core dynamic-chunked threading** (`puretd/training/threaded_collect.py`, sharing one `Arc<Model>` in M4 Pro's 16 MB L2 cache),
 - **Compiled MLX Metal GPU training** (`--device mlx`), and
 - **Native Rust 2-ply / 3-ply-cube / 14-core VR rollout engine** (`rust/puretd-search`).
 

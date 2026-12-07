@@ -20,7 +20,7 @@ from model import TDNetwork
 from modes import CubelessMoneyMode, DMPMode
 from td_agent import TDAgent
 import trainer as T
-import vectorized_collect as V
+from puretd.training import vectorized_collect as V
 
 
 def _net(output_mode):

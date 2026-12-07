@@ -29,7 +29,7 @@ import torch
 import train_prob5 as P5
 from model import ProbNetwork
 from backgammon_engine import BoardState, opening_roll, switch_turn
-from gpu_eval_server import EvalServer, RemoteEvaluator
+from puretd.training.gpu_eval_server import EvalServer, RemoteEvaluator
 
 MODEL = os.path.join(_REPO, "best_models", "cubeless_prob5_512_512_256_256.pt")
 TOL = 1e-5
@@ -308,7 +308,7 @@ def t3_server_death_raises(net):
     """A dead server must RAISE, not hang forever."""
     os.environ["GPU_EVAL_WAIT_TIMEOUT"] = "8"
     import importlib
-    import gpu_eval_server as G
+    from puretd.training import gpu_eval_server as G
     importlib.reload(G)
     srv = G.EvalServer(mp.get_context("spawn"), num_slots=1,
                        n_feat=net.input_size, out_dim=P5.NUM_OUTPUTS,

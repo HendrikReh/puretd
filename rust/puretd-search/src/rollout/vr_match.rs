@@ -19,10 +19,10 @@ use std::time::Instant;
 use puretd_sys::{BoardState, BLACK, WHITE};
 use rayon::prelude::*;
 
-use crate::engine::{Engine, SearchScratch, MAX_DEPTH};
-use crate::expand::{dice_index, DICE_WEIGHTS};
+use crate::expectimax::engine::{Engine, SearchScratch, MAX_DEPTH};
+use crate::expectimax::expand::{dice_index, DICE_WEIGHTS};
 use crate::parallel::{build_all_core_pool, default_all_core_threads, CancelToken};
-use crate::types::{CubeOwner, CubeState, SearchError};
+use crate::expectimax::types::{CubeOwner, CubeState, SearchError};
 
 /// Maximum pre-double cube value allowed before doubling (`new_value <= 2^30`, matching
 /// `variance_external.py:58` and `c_api/puretd.c:1573`).
@@ -672,7 +672,7 @@ pub fn play_batch_vr(
             }
         }
     } else if let Some(ref_eng) = reference {
-        if ref_eng.mode().is_cubeful() || ref_eng.mode() == crate::types::EngineMode::Prob {
+        if ref_eng.mode().is_cubeful() || ref_eng.mode() == crate::expectimax::types::EngineMode::Prob {
             return Err(SearchError::IncompatibleModel(
                 "cubeless play_batch_vr requires an equity or prob5 reference engine".to_string(),
             ));
@@ -763,7 +763,7 @@ pub fn play_batch_vr(
 mod tests {
     use super::*;
     use puretd_nn::{Activation, Model, OutputMode};
-    use crate::types::{EngineMode, SearchConfig};
+    use crate::expectimax::types::{EngineMode, SearchConfig};
 
     fn make_synthetic_model(
         encoder: &str,

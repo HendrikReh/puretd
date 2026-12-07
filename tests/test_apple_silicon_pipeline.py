@@ -17,7 +17,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 
 import export_weights
-import threaded_collect
+from puretd.training import threaded_collect
 import train_prob5 as TP
 from c_api import puretd_py as P
 from model import ProbNetwork, TDNetwork
@@ -167,7 +167,7 @@ def test_trainer_and_prob5_threaded_pipelined_end_to_end(monkeypatch, tmp_path):
 def test_mlx_td_trainer_matches_pytorch(output_mode, opt_kind):
     """MlxTDTrainer matches PyTorch Trainer weights and batch losses within
     fp32 tolerance (including partial tail batch, grad_clip, and LR change)."""
-    from mlx_trainer import MlxTDTrainer
+    from puretd.training.mlx_trainer import MlxTDTrainer
 
     torch.manual_seed(42)
     in_size = 200 if output_mode == "equity" else 196
@@ -246,7 +246,7 @@ def test_mlx_td_trainer_matches_pytorch(output_mode, opt_kind):
 def test_mlx_prob5_trainer_matches_pytorch(raw_logits, use_mse):
     """MlxProb5Trainer matches PyTorch train_prob5 weights, losses, and
     per-output losses across BCE, BCEWithLogits, and MSE."""
-    from mlx_trainer import MlxProb5Trainer
+    from puretd.training.mlx_trainer import MlxProb5Trainer
 
     torch.manual_seed(99)
     net_pt = ProbNetwork(hidden_sizes=[64, 32], raw_logits=raw_logits)

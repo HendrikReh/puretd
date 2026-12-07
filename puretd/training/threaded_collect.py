@@ -1300,7 +1300,7 @@ class ThreadedCollector:
         cleanup_path: Optional[str] = None
         if _is_memory_weights(weights_or_path) and not use_mem:
             # Graceful fallback when running against an older c_api without from_weights.
-            from mlx_trainer import write_memory_weights_bgnn
+            from .mlx_trainer import write_memory_weights_bgnn
             if self._fallback_tmpdir is None:
                 self._fallback_tmpdir = tempfile.mkdtemp(prefix="bg_tc_fallback_")
             self._fallback_seq += 1

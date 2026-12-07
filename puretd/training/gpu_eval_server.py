@@ -184,7 +184,7 @@ def _server_init(handles: ClientHandles, build_spec, init_state_dict,
     Separate from `_server_loop` so any startup failure is reported to
     the parent, which is waiting on an ack."""
     torch.set_grad_enabled(False)
-    from gpu_context import build_net_from_spec
+    from .gpu_context import build_net_from_spec
     net = build_net_from_spec(build_spec)
     net.load_state_dict(init_state_dict)
     _place(net, device)

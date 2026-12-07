@@ -16,17 +16,17 @@ use puretd_nn::{flip_prob5_f64, EvalScratch, Model, BASE_FEATURES_196};
 use puretd_sys::{BoardState, Play};
 use rayon::prelude::*;
 
-use crate::bearoff_api::BearoffLookup;
-use crate::cache::{CacheKey, CacheValue};
-use crate::engine::{Engine, MAX_DEPTH};
-use crate::expand::{expand21_dedup, expand_roll_root, pack_board, ExpandScratch, DICE_WEIGHTS};
-use crate::leaves::{eval_prob5_net_single, prob5_postprocess_board};
-use crate::met::{
+use crate::bearoff::lookup::BearoffLookup;
+use crate::expectimax::cache::{CacheKey, CacheValue};
+use crate::expectimax::engine::{Engine, MAX_DEPTH};
+use crate::expectimax::expand::{expand21_dedup, expand_roll_root, pack_board, ExpandScratch, DICE_WEIGHTS};
+use crate::expectimax::leaves::{eval_prob5_net_single, prob5_postprocess_board};
+use crate::match_play::met::{
     fold_match_cube, match_cube_decision, match_janowski_mwc, match_janowski_mwc_folded,
     mwc_to_emg_unit, MatchContext,
 };
 use crate::parallel::CancelToken;
-use crate::types::{filter_hash, AnalysisPreset, CubeLevels, EngineMode, MoveFilter, SearchError};
+use crate::expectimax::types::{filter_hash, AnalysisPreset, CubeLevels, EngineMode, MoveFilter, SearchError};
 
 /// Maximum simultaneous match contexts evaluated in a single `V`/`W` node.
 ///

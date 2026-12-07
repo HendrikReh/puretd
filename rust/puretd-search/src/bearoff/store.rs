@@ -15,7 +15,7 @@ use std::slice;
 use puretd_nn::CubePerspective;
 use puretd_sys::{get_legal_plays, BoardState, Play, BLACK, MAX_PLAYS, WHITE};
 
-use crate::bearoff_api::{
+use crate::bearoff::lookup::{
     is_bearoff_candidate, BearoffJanEval, BearoffLookup, BearoffPlayoutEval, BearoffScratch,
     BearoffTier, BO_R_MAX, HAZ_CACHE_SLOTS,
 };

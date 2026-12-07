@@ -22,7 +22,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 
 import export_weights
-import threaded_collect
+from puretd.training import threaded_collect
 from backgammon_engine import BoardState, WHITE, BLACK, get_legal_plays as py_get_legal_plays
 from bg_cstructs import MAX_PLAYS, _CBoardState, _CPlay, _c_to_python, _python_to_c
 from c_api import puretd_py as P

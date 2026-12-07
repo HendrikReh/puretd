@@ -30,7 +30,7 @@ import torch
 
 from test_c_api import _build, PROD_CUBEFUL, REPO  # noqa: E402
 
-import row_transport  # noqa: E402
+from puretd.training import row_transport  # noqa: E402
 from model import TDNetwork  # noqa: E402
 from modes import CubefulMoneyMode, DMPMode  # noqa: E402
 from td_agent import TDAgent  # noqa: E402

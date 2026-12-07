@@ -30,7 +30,7 @@ import torch
 
 from c_api.puretd_py import BACKENDS as CAPI_BACKENDS, PLAY_BACKEND as DEFAULT_C_COLLECT_BACKEND
 from td_agent import TDAgent
-from train_cli import (
+from puretd.training.train_cli import (
     add_common_args, apply_cubeful_money_upgrades,
     build_mode, build_network, eval_vs_random, resolve_save_path,
 )
@@ -490,7 +490,7 @@ def main():
             args, c_collect_default_fallbacks(args, net, mode)):
         print(note, flush=True)
     if args.workers == 0:
-        import threaded_collect
+        from puretd.training import threaded_collect
         args.workers = threaded_collect.recommended_workers(
             net=net,
             backend=args.c_collect_backend,

@@ -23,9 +23,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 pytestmark = [pytest.mark.slow, pytest.mark.cuda]
 
-import vectorized_collect as V
+from puretd.training import vectorized_collect as V
 import train_prob5 as P5
-from gpu_eval_server import EvalServer, RemoteEvaluator
+from puretd.training.gpu_eval_server import EvalServer, RemoteEvaluator
 from model import TDNetwork, ProbNetwork
 from modes import CubefulMoneyMode, CubelessMoneyMode
 

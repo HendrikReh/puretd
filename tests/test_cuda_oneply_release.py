@@ -29,7 +29,7 @@ import torch
 import trainer as T
 import train_batch as TB
 import train_prob5 as P5
-import vectorized_collect as V
+from puretd.training import vectorized_collect as V
 from model import ProbNetwork, TDNetwork
 from modes import CubelessMoneyMode
 
@@ -483,7 +483,7 @@ class TestProb5CollectDeviceFallbacks:
         # The per-worker preflight PROBES one worker's VRAM in a spawned
         # child. Stub it (500 MiB -> ~640 MiB budget, so 2 GB free fits
         # one worker: below the auto floor).
-        import gpu_context as GC
+        from puretd.training import gpu_context as GC
         monkeypatch.setattr(GC, "probe_worker_vram", lambda *a, **kw: 500 << 20)
 
         # This is the PER-WORKER-context preflight (the only one with a
@@ -520,7 +520,7 @@ class TestProb5CollectDeviceFallbacks:
         # 1 GiB reserve + 2 x 640 MiB budgets -> fits 2, not 8.
         monkeypatch.setattr(torch.cuda, "mem_get_info",
                             lambda *a: ((1 << 30) + (1300 << 20), 8 << 30))
-        import gpu_context as GC
+        from puretd.training import gpu_context as GC
         monkeypatch.setattr(GC, "probe_worker_vram", lambda *a, **kw: 500 << 20)
 
         P5.train(_p5_net(), **_p5_train_kwargs(
@@ -546,7 +546,7 @@ class TestProb5CollectDeviceFallbacks:
         monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
         monkeypatch.setattr(torch.cuda, "mem_get_info",
                             lambda *a: (64 << 30, 96 << 30))
-        import gpu_context as GC
+        from puretd.training import gpu_context as GC
         monkeypatch.setattr(GC, "probe_worker_vram", lambda *a, **kw: 500 << 20)
 
         P5.train(_p5_net(), **_p5_train_kwargs(
@@ -573,7 +573,7 @@ class TestProb5CollectDeviceFallbacks:
         # 1 GiB reserve + 6 x 640 MiB budgets.
         monkeypatch.setattr(torch.cuda, "mem_get_info",
                             lambda *a: ((1 << 30) + (6 * 640 << 20) + (10 << 20), 8 << 30))
-        import gpu_context as GC
+        from puretd.training import gpu_context as GC
         monkeypatch.setattr(GC, "probe_worker_vram", lambda *a, **kw: 500 << 20)
         monkeypatch.setattr(GC, "physical_cores", lambda: 64)
 

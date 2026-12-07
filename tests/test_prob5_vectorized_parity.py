@@ -196,8 +196,8 @@ class TestSharedContextTopologyParity:
     @staticmethod
     def _remote_run(net, seed, n, B):
         import multiprocessing as mp
-        from gpu_eval_server import EvalServer, claim_slot
-        from vectorized_collect import remote_max_rows
+        from puretd.training.gpu_eval_server import EvalServer, claim_slot
+        from puretd.training.vectorized_collect import remote_max_rows
         spec = {"net_type": "prob5", "hidden_sizes": net.hidden_sizes,
                 "input_size": net.input_size, "activation": net.activation,
                 "encoder_name": net.encoder_name, "raw_logits": net.raw_logits,
