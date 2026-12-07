@@ -92,6 +92,15 @@ class TestEquityAndPostprocess:
         assert float(prob5_to_equity(torch.tensor([[1.0, 0, 0, 0, 0]]))) == pytest.approx(1.0)
         assert float(prob5_to_equity(torch.tensor([[0.0, 0, 0, 0, 0]]))) == pytest.approx(-1.0)
 
+    def test_equity_keeps_first_move_on_a_float32_tie(self):
+        probs = torch.tensor([[0.32, 0.23, 0.20, 0.47, 0.34]] * 2,
+                             dtype=torch.float32)
+        # One float32 step in P(lose gammon) rounds away in engine order.
+        probs[1, 3] = probs[1, 3].nextafter(probs.new_tensor(0.0))
+        equity = prob5_to_equity(probs)
+        assert torch.equal(equity, probs.new_full((2,), -0.74))
+        assert equity.argmax().item() == 0
+
     def test_equity_gammon_terms(self):
         # certain win + certain win-gammon => 2*1 + 1 - 1 = 2
         eq = prob5_to_equity(torch.tensor([[1.0, 1.0, 0.0, 0.0, 0.0]]))

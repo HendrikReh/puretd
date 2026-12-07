@@ -263,6 +263,11 @@ _PROB5_EQUITY_WEIGHTS = torch.tensor([2.0, 1.0, 1.0, -1.0, -1.0])
 
 def prob5_to_equity(probs: torch.Tensor) -> torch.Tensor:
     """Money equity from a ``(..., 5)`` tensor of P(win, wg, wbg, lg, lbg)."""
+    if probs.dtype == torch.float32:
+        # Match the NumPy collector and native equity5 at every rounding step.
+        # torch.sum may reassociate these terms and break first-move ties.
+        win, win_gammon, win_backgammon, lose_gammon, lose_backgammon = probs.unbind(-1)
+        return 2 * win - lose_backgammon + win_gammon + win_backgammon - lose_gammon - 1
     w = _PROB5_EQUITY_WEIGHTS.to(device=probs.device, dtype=probs.dtype)
     return (probs * w).sum(dim=-1) - 1.0
 

@@ -7,9 +7,9 @@ the reference BIT FOR BIT. A 1-ulp equity difference can flip a per-dice
 argmax and change a whole target, so every parity assertion is
 `np.array_equal`, never a tolerance.
 
-  * **The equity reduction.** `_prob5_equity_np` must add in torch's
-    fp32 order, `(((p0+p4)+p1)+p2)+p3`. Plain left-to-right, `np.sum`,
-    `@` and `einsum` all differ from it by 1 ulp (`TestEquityMirror`).
+  * **The equity reduction.** The fast NumPy path and the PyTorch path
+    use the same explicit float32 operation order as the native engine
+    (`TestEquityMirror`).
 
   * **Row order into the forward.** A CPU forward is not bit-invariant
     under a row permutation, so the fast path gathers forced-pass rows
@@ -205,10 +205,8 @@ class TestEquityMirror:
             bad += int(np.count_nonzero(got != ref))
             total += n
         assert bad == 0, (
-            f"{bad}/{total} rows differ from prob5_to_equity. The fp32 "
-            f"reduction order in torch's sum() has changed; re-derive "
-            f"_prob5_equity_np (see its docstring) -- do NOT relax this "
-            f"to a tolerance, a 1-ulp equity change can flip an argmax.")
+            f"{bad}/{total} rows differ from prob5_to_equity. "
+            "Check the float32 operation order in both paths.")
 
     def test_matches_the_scalar_form_used_by_the_reference(self):
         """Same call shape the per-dice path uses: a stacked (k,5) block
