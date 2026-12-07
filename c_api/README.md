@@ -9,9 +9,13 @@ optimizer step and GPU are out of scope.
 ## Build
 
     bash c_api/build.sh               # every backend whose dependencies are found
-    bash c_api/build.sh ref simd      # named backends only; exits 1 if one is skipped
+    bash c_api/build.sh ref neon      # Apple Silicon / AArch64
+    bash c_api/build.sh ref simd      # x86-64
     OUT=/some/dir bash c_api/build.sh # outputs elsewhere (PURETD_LIBDIR=/some/dir to load them)
 
+Named builds exit with status 1 if any requested backend is skipped.
+`neon` requires a Rust toolchain with `cargo` on PATH. The build links
+`puretd-capi-neon` and its `puretd-nn` dependency into the C library.
 `torch` links the libtorch of `PURETD_TORCH_PYTHON`, else `VENV`, else the
 repo's `.venv`, else `python3`; it is skipped when that interpreter has no
 torch.
@@ -27,7 +31,7 @@ both on any public struct or signature change. `ensure_lib` rebuilds a
 library whose `puretd-abi:<v>` tag differs (`--c-api` refuses it instead,
 naming the rebuild); `load_lib` refuses one whose `bgc_abi_version()` or
 `bgc_struct_sizes()` differ from the ctypes declarations.
-`PORTABLE=1` drops `-march=native`. Never add `-ffast-math`.
+`PORTABLE=1` omits native CPU tuning. Never add `-ffast-math`.
 `CFLAGS_EXTRA=-DBGC_BF16` (simd, CPUs with `avx512_bf16`; off by default)
 runs the 1-ply target rows through a bf16 forward (~1e-3 target error, a
 systematic shift of a few 1e-4: outside the parity bounds, for A/B runs
@@ -48,9 +52,10 @@ generation, selection, cube logic and the game loop are shared (`puretd.c`).
 
 | backend | forward | dependencies |
 |---|---|---|
-| `torch` | ATen `addmm`, one thread (default) | the venv's torch wheel (`libtorch_cpu`) |
+| `neon` | Row-exact AArch64 NEON kernels in `puretd-nn`, the play default on arm64 | Rust and Cargo |
+| `torch` | ATen `addmm`, one thread | the venv's torch wheel (`libtorch_cpu`) |
 | `simd` | AVX2/FMA and AVX-512 kernels, runtime dispatch (AVX-512 where the CPU has it, e.g. Zen 5; AVX2 on Zen 3), scalar fallback; skips exact zero inputs and activations (the result is unchanged); successor batches (0-ply candidates, 1-ply expansions) get layer 0 as the parent position's pre-activation plus the few changed inputs (`bgc_backend_forward_delta`, NNUE-style; within ~1e-6 of the plain forward; `BGC_SIMD_DELTA0=0` turns it off) | none |
-| `cblas` | `cblas_sgemm`/`sgemv`, one thread | OpenBLAS (`OPENBLAS_DIR`, pkg-config or system) |
+| `cblas` | `cblas_sgemm`/`sgemv`, one thread | Apple Accelerate on macOS, or OpenBLAS (`OPENBLAS_DIR`, pkg-config or system) |
 | `ref` | scalar reference | none |
 
 ## API (`puretd.h`)
@@ -241,29 +246,35 @@ Decisions are the Python agents' (`td_agent.TDAgent`,
 Sums over the 21 rolls are in double in Python's order; prob5 equity uses
 torch's fp32 summation order.
 
-`pytest tests/test_c_api.py tests/test_c_collect.py` checks the simd backend
-at reduced sizes; `--slow` adds every built backend and the 1-ply prod-net
-games; `CAPI_FULL=1 CCOLLECT_FULL=1 pytest --slow ...` runs the full pools.
+`pytest tests/test_c_api.py tests/test_c_collect.py` checks `neon` on arm64
+and `simd` on x86-64 at reduced sizes. With `--slow`, the C API suite
+tries every backend and runs the 1-ply production-net games. The collector
+suite also checks `ref`. Use `CAPI_FULL=1 CCOLLECT_FULL=1 pytest --slow ...`
+for the full pools.
 
 ## Python
 
     from backgammon_engine import BoardState
     from modes import MatchState
-    from c_api.puretd_py import Engine, CAgent, available_backends
+    from c_api.puretd_py import Engine, CAgent
     state, match_state = BoardState.initial(), MatchState()
-    eng = Engine("best_models/cubeful_money_512_512_256_256.pt", backend="simd")
+    eng = Engine("best_models/cubeful_money_512_512_256_256.pt")
     idx, next_state, value = eng.best_move(state, (6, 5), match_state, plies=1)
     agent = CAgent("best_models/cubeless_prob5_512_512_256_256.pt", plies=1)
     enc, tgt, n_discarded = eng.collect({"oneply": True, "jacoby": True}, seed=7, n_episodes=80)
 
-Backend: argument, else `PURETD_BACKEND`, else simd (if not built, the
-first built of torch, cblas, ref); the play paths use `play_backend()`
-(argument, else `PURETD_BACKEND`, else simd). `CAgent` is an `agents.Agent` for the
-Python game loops. Open one `Engine` per thread or process.
+An explicit backend overrides `PURETD_BACKEND` (for example,
+`PURETD_BACKEND=ref`). With neither set, `Engine` and `CAgent` prefer
+`neon` on arm64 and `simd` on x86-64. If that library is missing, they
+use the first built backend in the order `torch`, `simd`, `neon`, `cblas`,
+`ref`. `CAgent` implements `agents.Agent` for the Python game loops.
+Open one `Engine` per thread or process.
 
 Play path (`play_models.py`, `experiments/head_to_head/run.py`): checkpoint
-and `janowski:` sides are `CAgent`s on simd by default, and model-vs-model
-games without a record run in `bgc_play_game`. A run the C API cannot
+and `janowski:` sides use `play_backend()`, which selects the explicit
+backend, then `PURETD_BACKEND`, then the architecture default. The runners
+build that library on demand. Model-vs-model games without a record run
+in `bgc_play_game`. A run the C API cannot
 serve (2-ply sides, `--bf16` prob5 sides, `PROB5_BOARD_SANITY=1`, the
 Janowski ablations, an encoder it lacks, a library that does not build)
 plays on the Python path after one NOTE naming the reason. `--c-api`
@@ -278,11 +289,14 @@ runs never pool.
 
 ## Example
 
+On Apple Silicon, build `neon` and run the commands below. On x86-64,
+build `simd` and use `c_api/puretd_selfplay_simd` for both games.
+
     python export_weights.py best_models/cubeful_money_512_512_256_256.pt /path/cubeful.bin
-    c_api/puretd_selfplay_simd -n 100 -s 1 -p 0 /path/cubeful.bin
+    c_api/puretd_selfplay_neon -n 100 -s 1 -p 0 /path/cubeful.bin
     python export_weights.py best_models/cubeless_prob5_512_512_256_256.pt /path/prob5.bin
     python export_weights.py best_models/cubeless_money_512_512_256_256.pt /path/cubeless.bin
-    c_api/puretd_selfplay_simd -n 100 --cubeless /path/prob5.bin /path/cubeless.bin
+    c_api/puretd_selfplay_neon -n 100 --cubeless /path/prob5.bin /path/cubeless.bin
 
 Prints the result tally, points per game, decisions/s and games/s
 (`example_selfplay.c`).

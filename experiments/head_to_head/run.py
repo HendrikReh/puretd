@@ -49,6 +49,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
+from c_api.puretd_py import BACKENDS
 from play_models import run_head_to_head, combine_head_to_head
 
 
@@ -114,11 +115,11 @@ def main():
                          "Python path for anything it cannot serve (2-ply, "
                          "--bf16 prob5). The path is recorded in the npz; "
                          "runs on different paths refuse to pool.")
-    ap.add_argument("--c-api-backend", choices=["simd", "cblas", "torch", "ref"],
+    ap.add_argument("--c-api-backend", choices=BACKENDS,
                     default=None,
                     help="forward backend of the C API path (default: "
-                         "PURETD_BACKEND, else simd). Recorded in the npz "
-                         "with the host's ISA; backends refuse to pool.")
+                         "PURETD_BACKEND, else neon on arm64 / simd on x86-64). "
+                         "Recorded in the npz with the host's ISA; backends refuse to pool.")
     a = ap.parse_args()
     if a.c_api and a.python_api:
         ap.error("--c-api and --python-api are mutually exclusive")
