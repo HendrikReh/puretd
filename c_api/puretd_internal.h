@@ -123,6 +123,16 @@ BGC_HIDDEN int bgc_i_value1_play(bgc_engine *e, const BoardState *s, const bgc_c
                                  int d1, int d2, double *v1, float *vec5,
                                  BoardState *out_state, float *out_value);
 
+/* Fused cubeful 1-ply cube phase + 1-ply checker target + 0-ply checker play
+ * from a single 21-dice expansion and Layer-0 shared cubeful2 forward.
+ * Sets *ce (plies=1, v_no_double, v_double_take, take), *out_dbl (0/1), and
+ * unless dropped (dbl && !take), sets *out_v1_checker (post-cube 1-ply checker
+ * value) and *out_state (chosen successor if return >= 0).
+ * Returns play index (>= 0), -1 on drop or forced pass, -2 on error. */
+BGC_HIDDEN int bgc_i_cube1_and_play(bgc_engine *e, const BoardState *s, const bgc_cube *cube,
+                                    int d1, int d2, bgc_cube_eval *ce, int *out_dbl,
+                                    double *out_v1_checker, BoardState *out_state);
+
 /* PROB5: bgc_best_move(s, d1, d2, NULL, plies 0) and the chosen
    candidate's 5 clamped probabilities (opponent's view: the successor's
    player on roll) from select0's forward. Returns as bgc_best_move (-2

@@ -31,7 +31,7 @@ typedef struct bgc_engine bgc_engine;      /* model + backend + scratch; thread-
    refuses a library whose version or struct sizes differ. The library
    also carries the string "puretd-abi:<version>" (puretd_py checks it
    without loading the library). */
-#define BGC_ABI_VERSION 6
+#define BGC_ABI_VERSION 7
 int bgc_abi_version(void);
 /* sizeof the public structs, in this order: BoardState, Play, bgc_cube,
    bgc_cube_eval, bgc_search, bgc_encoder_info, bgc_jan_opts, bgc_rng,
@@ -393,6 +393,10 @@ typedef struct {
                            0 = default (enable dedup + play_from_replies unless
                            BGC_ALLOW_NONEXACT_REUSE=0), >0 = force on,
                            <0 = force off (strict). */
+    int cube_plies;     /* cubeful 1-ply only: 0 = 0-ply cube targets (default),
+                           1 = fused 1-ply cube targets & decisions from the
+                           shared 21-dice expansion. Ignored when oneply == 0
+                           or non-cubeful. */
 } bgc_collect_opts;
 /* Plays `n_episodes` self-play episodes on one RNG seeded like
    random.Random(seed) and appends one (row, target) per sample. enc:

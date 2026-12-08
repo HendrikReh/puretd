@@ -70,6 +70,7 @@ def collect_episode(
     rng: random.Random,
     oneply: bool = False,
     max_episode_plies: int = DEFAULT_MAX_EPISODE_PLIES,
+    cube_plies: int = 0,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Play one self-play episode and return (encodings, targets).
 
@@ -96,7 +97,7 @@ def collect_episode(
     if initial_match_state is not None:
         return _collect_episode_cubeful_money(
             agent, mode, rng, initial_match_state, oneply=oneply,
-            max_episode_plies=max_episode_plies,
+            max_episode_plies=max_episode_plies, cube_plies=cube_plies,
         )
 
     state, dice = opening_roll(rng)
@@ -250,6 +251,7 @@ def _collect_episode_cubeful_money(
     match_state,
     oneply: bool = False,
     max_episode_plies: int = DEFAULT_MAX_EPISODE_PLIES,
+    cube_plies: int = 0,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Cubeful money-game episode collector.
 
@@ -284,8 +286,28 @@ def _collect_episode_cubeful_money(
         player = state.turn
 
         # ── Cube decision phase (if eligible) ───────────────────────
+        precomputed_checker_target: Optional[float] = None
         if not is_opening and match_state.can_offer(player):
-            if oneply:
+            if oneply and cube_plies > 0:
+                pre_persp = cube_perspective(match_state.cube_owner, player)
+                v_nd = float(agent.value_oneply_checker_cubeful(
+                    state, match_state,
+                ))
+                v_dt_unit = float(agent.value_oneply_checker_cubeful(
+                    state, match_state.after_take(player),
+                ))
+                v_dt = 2.0 * v_dt_unit
+                do_double = agent._money_cube_decision(
+                    v_nd, v_dt, pre_persp, match_state.jacoby,
+                )
+                takes = (v_dt <= 1.0) if do_double else False
+                dec = _resolve_cube_decision(
+                    agent, state, match_state, pre_persp,
+                    do_double, takes, v_nd, v_dt,
+                )
+                if not dec.dropped:
+                    precomputed_checker_target = v_dt_unit if do_double else v_nd
+            elif oneply:
                 # Shared with the vectorized collector, driven locally.
                 dec = _drive_cube_phase_local(agent, _cube_phase_oneply_gen(
                     agent, state, match_state,
@@ -316,8 +338,10 @@ def _collect_episode_cubeful_money(
         ))
 
         if oneply:
-            checker_target = agent.value_oneply_checker_cubeful(
-                state, match_state,
+            checker_target = (
+                precomputed_checker_target
+                if precomputed_checker_target is not None
+                else agent.value_oneply_checker_cubeful(state, match_state)
             )
             targets.append(checker_target)
             result = agent.choose_checker_action_cubeful(
@@ -511,7 +535,7 @@ def c_collect_library(backend: str) -> Optional[str]:
 
 
 def _c_collect(weights: _CWeights, mode, num_episodes, seed, oneply,
-               max_episode_plies, batch_games: int = 0):
+               max_episode_plies, batch_games: int = 0, cube_plies: int = 0):
     """The _collect_worker episode loop in C: `num_episodes` episodes on
     one random.Random(seed) stream through bgc_collect. Same
     (enc, tgt, n_discarded) result; an empty one has shape
@@ -529,6 +553,8 @@ def _c_collect(weights: _CWeights, mode, num_episodes, seed, oneply,
                 f"not play {type(mode).__name__}")
         kw = dict(oneply=oneply, jacoby=getattr(mode, "jacoby", True),
                   max_plies=max_episode_plies)
+        if int(cube_plies or 0) > 0:
+            kw["cube_plies"] = int(cube_plies)
         if weights.slab is not None:
             return row_transport.collect_into_slab(
                 eng, weights.slab, seed, num_episodes, **kw)
@@ -553,13 +579,20 @@ def _collect_worker(args):
     torch.set_num_threads(1)
     set_macos_qos_user_initiated()
 
-    (state_dict, hidden_sizes, input_size, output_mode, encoder_name,
-     activation, mode, num_episodes, seed, oneply, oneply_acting,
-     boltzmann_temp, bf16_inference, c_engine, max_episode_plies) = args
+    if len(args) == 16:
+        (state_dict, hidden_sizes, input_size, output_mode, encoder_name,
+         activation, mode, num_episodes, seed, oneply, oneply_acting,
+         boltzmann_temp, bf16_inference, c_engine, max_episode_plies,
+         cube_plies) = args
+    else:
+        (state_dict, hidden_sizes, input_size, output_mode, encoder_name,
+         activation, mode, num_episodes, seed, oneply, oneply_acting,
+         boltzmann_temp, bf16_inference, c_engine, max_episode_plies) = args
+        cube_plies = 0
 
     if isinstance(state_dict, _CWeights):
         return _c_collect(state_dict, mode, num_episodes, seed, oneply,
-                          max_episode_plies)
+                          max_episode_plies, cube_plies=cube_plies)
 
     from model import TDNetwork
     from td_agent import TDAgent
@@ -599,6 +632,7 @@ def _collect_worker(args):
         encs, tgts = collect_episode(
             agent, mode, rng, oneply=oneply,
             max_episode_plies=max_episode_plies,
+            cube_plies=cube_plies,
         )
         if len(encs) > 0:
             enc_chunks.append(encs)
@@ -1071,6 +1105,7 @@ class Trainer:
         resume_argv: Optional[Sequence[str]] = None,
         max_loss_history: Optional[int] = None,
         collect_batch_games: int = 0,
+        cube_plies: int = 0,
     ) -> List[float]:
         """Round-based batch TD(0). A round collects
         `episodes_per_round` episodes, then trains `epochs_per_round`
@@ -1659,7 +1694,8 @@ class Trainer:
                  encoder_name, activation,
                  mode, n_eps, seed,
                  oneply, oneply_acting, boltzmann_temp,
-                 bf16_collect, c_engine, max_episode_plies)
+                 bf16_collect, c_engine, max_episode_plies,
+                 int(cube_plies or 0))
                 for w, n_eps, seed in zip(per_worker, splits, seeds)
             ]
 
@@ -1824,6 +1860,7 @@ class Trainer:
                 use_arena=True,
                 slot_idx=r_idx % thread_collector.arena_slots,
                 collect_batch_games=collect_batch_games,
+                cube_plies=int(cube_plies or 0),
             )
             round_seeds[r_idx] = h.seeds
             return h
@@ -1945,6 +1982,7 @@ class Trainer:
                     weights, mode, round_size, round_seeds[round_idx][0],
                     oneply, max_episode_plies,
                     batch_games=collect_batch_games,
+                    cube_plies=int(cube_plies or 0),
                 )])
             elif pool is None:
                 # Single-process: the master agent collects, so re-sync
@@ -1966,6 +2004,7 @@ class Trainer:
                     encs, tgts = collect_episode(
                         self.agent, mode, rng, oneply=oneply,
                         max_episode_plies=max_episode_plies,
+                        cube_plies=int(cube_plies or 0),
                     )
                     if len(encs) > 0:
                         enc_chunks.append(encs)

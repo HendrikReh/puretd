@@ -281,6 +281,11 @@ def main():
                          help="Use 1-ply move selection during episode "
                               "collection (the agent picks moves via 1-ply "
                               "lookahead). Implies --oneply for targets.")
+    g_batch.add_argument("--cube-plies", type=int, choices=[0, 1], default=0,
+                         help="Cube-phase target & decision lookahead during "
+                              "cubeful-money --oneply training (0 = 0-ply cube "
+                              "default; 1 = fused 1-ply cube Bellman targets "
+                              "from the shared 21-dice expansion).")
     g_batch.add_argument("--boltzmann-temp", type=float, default=0.0,
                          help="Boltzmann temperature for checker play "
                               "exploration. 0.0 (default) = greedy. "
@@ -457,6 +462,9 @@ def main():
         raise SystemExit(
             "ERROR: --vectorized-shared-context and "
             "--vectorized-per-worker-context are mutually exclusive")
+    if args.cube_plies and (not args.oneply or args.game_mode != "cubeful-money"):
+        raise SystemExit(
+            "ERROR: --cube-plies 1 requires --oneply and --game-mode cubeful-money")
     shared_ctx = (True if args.vectorized_shared_context
                   else False if args.vectorized_per_worker_context
                   else None)   # None -> gpu_context.VEC_SHARED_CONTEXT_DEFAULT
@@ -597,6 +605,7 @@ def main():
         "episodes_per_round": args.episodes_per_round,
         "seed": args.seed,
         "oneply": args.oneply,
+        "cube_plies": args.cube_plies,
         "jacoby": args.jacoby,
         "device": args.device,
         "c_collect": bool(args.c_collect),
@@ -617,6 +626,7 @@ def main():
         device=args.device,
         workers=args.workers,
         oneply=args.oneply,
+        cube_plies=args.cube_plies,
         total_episodes=args.num_episodes,
         episodes_per_round=args.episodes_per_round,
         batch_size=args.batch_size,
@@ -672,6 +682,7 @@ def main():
                 resume_argv=sys.argv,
                 max_loss_history=0,
                 collect_batch_games=args.collect_batch_games,
+                cube_plies=args.cube_plies,
             )
     except CCollectUnavailable as e:
         mlog.run_end(status="error", elapsed_s=round(time.perf_counter() - t0, 3), error=str(e))

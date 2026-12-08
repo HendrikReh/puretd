@@ -744,3 +744,58 @@ def test_collect_encoders_are_the_tables(backend):
             assert kind == want, (n, out, kind)
             net.input_size += 1
             assert trainer._c_net_kind(net) is None
+
+
+@pytest.mark.parametrize("jacoby", [True, False])
+def test_collect_cubeful_cube_plies_1_parity(backend, jacoby):
+    """Fused C-API `cube_plies=1` (1-ply cube + 1-ply checker from a single
+    21-dice expansion) must match Python `trainer.collect_episode(...,
+    oneply=True, cube_plies=1)` across encodings, episode counts, and targets."""
+    import random
+    from modes import CubefulMoneyMode
+    from model import load_model
+    from td_agent import TDAgent
+
+    ckpt = PROD_CUBEFUL
+    net = load_model(ckpt)
+    agent = TDAgent(net)
+    mode = CubefulMoneyMode(jacoby=jacoby)
+    eng = engine(backend, ckpt)
+
+    seed = 20261208 + (1 if jacoby else 0)
+    n_eps = 4
+    c_enc, c_tgt, c_disc = eng.collect(
+        P.collect_opts(oneply=True, jacoby=jacoby, cube_plies=1),
+        seed, n_eps,
+    )
+
+    rng = random.Random(seed)
+    py_encs, py_tgts, py_disc = [], [], 0
+    for _ in range(n_eps):
+        e_ep, t_ep = trainer.collect_episode(
+            agent, mode, rng, oneply=True, cube_plies=1,
+        )
+        if len(e_ep) > 0:
+            py_encs.append(e_ep)
+            py_tgts.append(t_ep)
+        else:
+            py_disc += 1
+    py_enc = np.concatenate(py_encs, axis=0)
+    py_tgt = np.concatenate(py_tgts, axis=0)
+
+    assert c_disc == py_disc
+    assert c_enc.shape == py_enc.shape, (c_enc.shape, py_enc.shape)
+    assert np.array_equal(c_enc, py_enc), "board/cube encodings diverged under cube_plies=1"
+    max_diff = float(np.max(np.abs(c_tgt - py_tgt)))
+    assert max_diff < 5e-5, f"cube_plies=1 target max_diff={max_diff} ({backend})"
+
+    # Sanity: cube_plies=1 must actually differ from cube_plies=0 on cube-action rows.
+    c0_enc, c0_tgt, _ = eng.collect(
+        P.collect_opts(oneply=True, jacoby=jacoby, cube_plies=0),
+        seed, n_eps,
+    )
+    cube_mask = c_enc[:, 199] > 0.5
+    assert cube_mask.sum() > 0
+    if c_enc.shape == c0_enc.shape and np.array_equal(c_enc, c0_enc):
+        assert float(np.max(np.abs(c_tgt[cube_mask] - c0_tgt[cube_mask]))) > 1e-4
+

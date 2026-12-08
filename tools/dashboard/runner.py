@@ -439,6 +439,9 @@ def estimate_job(
 
         if oneply:
             argv.append("--oneply")
+        cube_plies = int(payload.get("cube_plies") or 0)
+        if tool == "train_batch" and oneply and game_mode == "cubeful-money" and cube_plies >= 1:
+            argv.extend(["--cube-plies", "1"])
         if tool == "train_batch" and oneply_acting:
             argv.append("--oneply-acting")
             warnings.append({

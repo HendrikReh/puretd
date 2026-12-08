@@ -58,7 +58,7 @@ PLAY_BACKEND = (
 )       # fastest at play batch sizes
 
 # puretd.h BGC_ABI_VERSION; bump both on any public struct or signature change.
-ABI_VERSION = 6
+ABI_VERSION = 7
 _ABI_TAG = f"puretd-abi:{ABI_VERSION}\0".encode()
 
 ACTIVATION_CODES = {
@@ -143,7 +143,8 @@ class CGameOpts(ctypes.Structure):
 class CCollectOpts(ctypes.Structure):
     """bgc_collect_opts (puretd.h)."""
     _fields_ = [("oneply", ctypes.c_int), ("jacoby", ctypes.c_int),
-                ("max_plies", ctypes.c_int), ("nonexact_reuse", ctypes.c_int)]
+                ("max_plies", ctypes.c_int), ("nonexact_reuse", ctypes.c_int),
+                ("cube_plies", ctypes.c_int)]
 
 
 class CModelDesc(ctypes.Structure):
@@ -547,14 +548,17 @@ def _normalize_nonexact_reuse(val):
 
 
 def collect_opts(oneply=False, jacoby=True, max_plies=DEFAULT_MAX_PLIES,
-                 nonexact_reuse=None):
+                 nonexact_reuse=None, cube_plies=0):
     """bgc_collect_opts; max_plies <= 0 = unbounded (trainer semantics).
     nonexact_reuse: None/0 = default (allow dedup + play_from_replies on
     non-row-exact backends unless BGC_ALLOW_NONEXACT_REUSE=0), True/1 = force
-    on, False/-1 = force off."""
+    on, False/-1 = force off.
+    cube_plies: 0 = 0-ply cube targets (default), 1 = fused 1-ply cube targets
+    & decisions during cubeful 1-ply collection."""
     return CCollectOpts(
         int(bool(oneply)), int(bool(jacoby)), int(max_plies),
         _normalize_nonexact_reuse(nonexact_reuse),
+        int(cube_plies or 0),
     )
 
 
@@ -1173,7 +1177,8 @@ class Engine:
             raise ValueError("bgc_collect: a cubeful engine with bearoff tables "
                              "attached does not collect (set_bearoff(False) first)")
         if isinstance(opts, CCollectOpts):
-            o = CCollectOpts(opts.oneply, opts.jacoby, opts.max_plies, opts.nonexact_reuse)
+            o = CCollectOpts(opts.oneply, opts.jacoby, opts.max_plies,
+                             opts.nonexact_reuse, opts.cube_plies)
             for k, v in kwargs.items():
                 setattr(o, k, _normalize_nonexact_reuse(v) if k == "nonexact_reuse" else int(v))
         else:
@@ -1284,7 +1289,8 @@ class Engine:
             raise ValueError("bgc_collect_shared_counter: a cubeful engine with bearoff "
                              "tables attached does not collect (set_bearoff(False) first)")
         if isinstance(opts, CCollectOpts):
-            o = CCollectOpts(opts.oneply, opts.jacoby, opts.max_plies, opts.nonexact_reuse)
+            o = CCollectOpts(opts.oneply, opts.jacoby, opts.max_plies,
+                             opts.nonexact_reuse, opts.cube_plies)
             for k, v in kwargs.items():
                 setattr(o, k, _normalize_nonexact_reuse(v) if k == "nonexact_reuse" else int(v))
         else:

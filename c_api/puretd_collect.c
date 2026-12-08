@@ -247,6 +247,37 @@ static int episode_cubeful(bgc_engine *e, const bgc_collect_opts *o, bgc_rng *rn
            take iff v_double_take <= 1), so one bgc_offer_double(plies 0)
            serves both. */
         const float *base_row = NULL;
+        if (!opening && can_offer(cube.owner, player) && o->oneply && o->cube_plies > 0) {
+            /* Fused 1-ply cube + 1-ply checker target + 0-ply checker play
+               from a single 21-dice expansion and cubeful2 Layer-0 share. */
+            int pre = cube_persp(cube.owner, player);
+            long r_cube = put_row(k, &s, pre, 1);
+            if (r_cube < 0) return EP_FULL;
+            bgc_cube_eval ce;
+            int dbl = 0;
+            double v1_chk = 0.0;
+            int idx = bgc_i_cube1_and_play(e, &s, &cube, d1, d2, &ce, &dbl,
+                                           &v1_chk, &next);
+            if (idx == -2) return EP_ERROR;
+            int take = dbl ? ce.take : 0;
+            k->tgt[r_cube] = !dbl ? ce.v_no_double : take ? ce.v_double_take : 1.0f;
+            if (dbl && !take) return EP_KEPT;
+            if (dbl) cube.owner = (1 - player) + 1;
+
+            long r_chk = put_row_base(k, k->enc + (size_t)r_cube * k->in_size,
+                                      cube_persp(cube.owner, player), 0);
+            if (r_chk < 0) return EP_FULL;
+            k->tgt[r_chk] = (float)v1_chk;
+            if (idx >= 0) {
+                if (board_is_game_over(&next)) return EP_KEPT;
+                s = next;
+            } else {
+                board_switch_turn(&s);
+            }
+            roll(rng, &d1, &d2);
+            opening = 0;
+            continue;
+        }
         if (!opening && can_offer(cube.owner, player)) {
             int pre = cube_persp(cube.owner, player);
             bgc_cube_eval ce;

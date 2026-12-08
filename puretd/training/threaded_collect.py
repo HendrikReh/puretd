@@ -429,9 +429,11 @@ def collect_with_engine(
     max_plies: int,
     out: Optional[Tuple[np.ndarray, np.ndarray]] = None,
     batch_games: int = 0,
+    cube_plies: int = 0,
 ):
     """Call `eng.collect(...)` (or `collect_batched` when `batch_games > 1`
     and `not oneply` and supported by the loaded `Engine`)."""
+    extra = {"cube_plies": int(cube_plies)} if int(cube_plies or 0) > 0 else {}
     use_batch = int(batch_games or 0) > 1 and not oneply
     if use_batch and supports_batched_collect(eng):
         if _collect_accepts_batch_games(eng):
@@ -444,6 +446,7 @@ def collect_with_engine(
                 jacoby=jacoby,
                 max_plies=max_plies,
                 batch_games=int(batch_games),
+                **extra,
             )
         if hasattr(eng, "collect_batched"):
             return eng.collect_batched(
@@ -455,6 +458,7 @@ def collect_with_engine(
                 oneply=oneply,
                 jacoby=jacoby,
                 max_plies=max_plies,
+                **extra,
             )
     return eng.collect(
         None,
@@ -464,6 +468,7 @@ def collect_with_engine(
         oneply=oneply,
         jacoby=jacoby,
         max_plies=max_plies,
+        **extra,
     )
 
 
@@ -1217,6 +1222,7 @@ class ThreadedCollector:
         max_plies: int,
         out_views: Optional[Tuple[np.ndarray, np.ndarray]],
         batch_games: int,
+        cube_plies: int = 0,
     ):
         if use_mem:
             eng = self._get_thread_engine_memory(weights_or_path)
@@ -1231,6 +1237,7 @@ class ThreadedCollector:
             max_plies=max_plies,
             out=out_views,
             batch_games=batch_games,
+            cube_plies=cube_plies,
         )
 
     def _run_shared_counter(
@@ -1246,11 +1253,13 @@ class ThreadedCollector:
         oneply: bool,
         jacoby: bool,
         max_plies: int,
+        cube_plies: int = 0,
     ):
         if use_mem:
             eng = self._get_thread_engine_memory(weights_or_path)
         else:
             eng = self._get_thread_engine_path(weights_or_path)
+        extra = {"cube_plies": int(cube_plies)} if int(cube_plies or 0) > 0 else {}
         return eng.collect_shared_counter(
             None,
             base_seed,
@@ -1262,6 +1271,7 @@ class ThreadedCollector:
             oneply=oneply,
             jacoby=jacoby,
             max_plies=max_plies,
+            **extra,
         )
 
     def submit_round(
@@ -1278,6 +1288,7 @@ class ThreadedCollector:
         slot_idx: Optional[int] = None,
         collect_batch_games: int = 0,
         shared_counter: Optional[bool] = None,
+        cube_plies: int = 0,
     ) -> ThreadedRoundHandle:
         batch_games = int(collect_batch_games or 0)
         if shared_counter is None:
@@ -1345,6 +1356,7 @@ class ThreadedCollector:
                     oneply,
                     jacoby,
                     max_plies,
+                    int(cube_plies or 0),
                 )
                 for _ in range(n_workers)
             ]
@@ -1396,6 +1408,7 @@ class ThreadedCollector:
                 max_plies,
                 views,
                 batch_games,
+                int(cube_plies or 0),
             )
             for n_eps, seed, views in zip(chunks, seeds, chunk_views)
         ]

@@ -1489,15 +1489,17 @@ static int choose(bgc_engine *e, const BoardState *s, int d1, int d2,
 }
 
 /* select0's scoring of the n candidates in e->plays, their values taken
- * directly from value1k's batch: candidate i is reply r0 + i of slot 0. */
-static int score_from_replies(bgc_engine *e, int r0, int n, const bgc_cube *cube) {
+ * directly from value1k/value1_pair's batch at offset v_off: candidate i
+ * is reply r0 + i of slot 0. */
+static int score_from_replies_off(bgc_engine *e, int r0, int n,
+                                  const bgc_cube *cube, int v_off) {
     int best = 0;
     float best_v = 0.0f;
     for (int i = 0; i < n; i++) {
         const int r = r0 + i;
         float v;
         if (e->rep_row[r] >= 0) {
-            v = e->v[e->rep_row[r]];
+            v = e->v[v_off + e->rep_row[r]];
         } else {                     /* terminal: select0's mask */
             if (e->kind == BGC_KIND_PROB) v = 0.0f;
             else if (e->kind == BGC_KIND_CUBEFUL && cube && !gammons_count(cube)) v = -1.0f;
@@ -1514,14 +1516,19 @@ static int score_from_replies(bgc_engine *e, int r0, int n, const bgc_cube *cube
  * so e->plays[0..n-1] and replies [r0 .. r0 + n) already align 1-to-1 with
  * get_legal_plays(X, d1, d2) (no redundant movegen or board matching when
  * d1 > d2). Returns choose()'s index, or -1 on a forced pass. */
-static int play_from_replies(bgc_engine *e, int d1, int d2, const bgc_cube *cube) {
+static int play_from_replies_off(bgc_engine *e, int d1, int d2,
+                                 const bgc_cube *cube, int v_off) {
     const int k = dice_index(d1, d2);
     if (e->cpass[k]) return -1;
     const int r0 = e->cdoff[k], n = e->cdoff[k + 1] - r0;
     PROF_T0(t1);
-    int best = score_from_replies(e, r0, n, cube);
+    int best = score_from_replies_off(e, r0, n, cube, v_off);
     PROF_ADD(t1, BGC_PT_REDUCE, n);
     return best;
+}
+
+static int play_from_replies(bgc_engine *e, int d1, int d2, const bgc_cube *cube) {
+    return play_from_replies_off(e, d1, d2, cube, 0);
 }
 
 /* value1 of X and the 0-ply play for (d1, d2): bgc_value_1ply and
@@ -1571,6 +1578,126 @@ int bgc_i_value1_play(bgc_engine *e, const BoardState *s, const bgc_cube *cube,
     if (idx >= 0) {
         if (out_state) *out_state = e->plays[idx].resulting_state;
         if (out_value) *out_value = (float)e->cscore[idx];
+    }
+    return idx;
+}
+
+int bgc_i_cube1_and_play(bgc_engine *e, const BoardState *s, const bgc_cube *cube,
+                         int d1, int d2, bgc_cube_eval *ce, int *out_dbl,
+                         double *out_v1_checker, BoardState *out_state) {
+    if (!e || !s || !cube || !ce || !out_dbl || !out_v1_checker
+        || e->kind != BGC_KIND_CUBEFUL || board_is_game_over(s)
+        || d1 < 1 || d1 > 6 || d2 < 1 || d2 > 6) {
+        return -2;
+    }
+    bgc_cube theirs = *cube;
+    theirs.owner = (1 - s->turn) + 1;
+
+    const int fast = (e->row_exact || e->allow_nonexact_reuse)
+#ifdef BGC_BF16
+                     && !e->bf16
+#endif
+                     && !e->bo;
+
+    int nrow = 0, nrep = 0;
+    double v_nd = 0.0, v_dt_unit = 0.0;
+    int v_off_a = 0, v_off_b = 0;
+
+    {
+        PROF_ENTER(BGC_PC_V1);
+        if (expand21_ex(e, s, 0, fast ? dice_index(d1, d2) : -1, fast && d1 > d2,
+                        &nrow, &nrep)) {
+            PROF_LEAVE(1);
+            return -2;
+        }
+        const int route = e->bo && bgc_i_bo_may_reach(s, 1);
+        if (route && route_rows(e, 0, nrow, 1)) {
+            PROF_LEAVE(1);
+            return -2;
+        }
+        const int q = 1 - s->turn;
+        const int p0 = cube_persp(cube->owner, q), i0 = can_offer(cube->owner, q);
+        const int p1 = cube_persp(theirs.owner, q), i1 = can_offer(theirs.owner, q);
+
+        if (!e->uses_delta
+#ifdef BGC_BF16
+            && !e->bf16
+#endif
+            && ensure_rows(e, 2 * nrow) == 0
+            && bgc_i_forward_cubeful2(e, 0, nrow, p0, i0, p1, i1, e->v, e->v + nrow)) {
+            PROF_T0(t0);
+            double mins[21];
+            dice_mins(e, 0, 0, 0, gammons_count(cube), route ? p0 : -1, mins);
+            v_nd = dice_sum(mins, e->cpass, 0, FLIP_NEG);
+            dice_mins(e, 0, nrow, 0, gammons_count(&theirs), route ? p1 : -1, mins);
+            v_dt_unit = dice_sum(mins, e->cpass, 0, FLIP_NEG);
+            PROF_ADD(t0, BGC_PT_REDUCE, 2 * nrow);
+            v_off_a = 0;
+            v_off_b = nrow;
+        } else {
+            if (fast && ensure_rows(e, 2 * nrow)) {
+                PROF_LEAVE(1);
+                return -2;
+            }
+            set_cube_cols(e, 0, nrow, p0, i0);
+            forward_v1(e, 0, nrow, s, p0, i0);
+            {
+                PROF_T0(t0);
+                double mins[21];
+                dice_mins(e, 0, 0, 0, gammons_count(cube), route ? p0 : -1, mins);
+                v_nd = dice_sum(mins, e->cpass, 0, FLIP_NEG);
+                PROF_ADD(t0, BGC_PT_REDUCE, nrow);
+            }
+            if (fast && nrow > 0) {
+                memcpy(e->v + nrow, e->v, (size_t)nrow * sizeof(float));
+            }
+            set_cube_cols(e, 0, nrow, p1, i1);
+            forward_v1(e, 0, nrow, s, p1, i1);
+            {
+                PROF_T0(t0);
+                double mins[21];
+                dice_mins(e, 0, 0, 0, gammons_count(&theirs), route ? p1 : -1, mins);
+                v_dt_unit = dice_sum(mins, e->cpass, 0, FLIP_NEG);
+                PROF_ADD(t0, BGC_PT_REDUCE, nrow);
+            }
+            v_off_a = nrow;
+            v_off_b = 0;
+        }
+        PROF_LEAVE(1);
+    }
+
+    const double v_dt = 2.0 * v_dt_unit;
+    const int persp_nd = cube_persp(cube->owner, s->turn);
+    const int dbl = money_decision(v_nd, v_dt, persp_nd, cube->jacoby);
+    const int take = v_dt <= 1.0;
+
+    ce->plies = 1;
+    ce->v_no_double = (float)v_nd;
+    ce->v_double_take = (float)v_dt;
+    ce->take = take;
+    *out_dbl = dbl;
+
+    if (dbl && !take) {
+        *out_v1_checker = 0.0;
+        return -1;
+    }
+
+    const bgc_cube *post_cube = dbl ? &theirs : cube;
+    *out_v1_checker = dbl ? v_dt_unit : v_nd;
+
+    int idx;
+    if (fast) {
+        PROF_ENTER(BGC_PC_SEL);
+        idx = play_from_replies_off(e, d1, d2, post_cube, dbl ? v_off_b : v_off_a);
+        PROF_LEAVE(1);
+    } else {
+        int n;
+        PROF_ENTER(BGC_PC_SEL);
+        idx = choose(e, s, d1, d2, post_cube, 0, &n);
+        PROF_LEAVE(1);
+    }
+    if (idx >= 0 && out_state) {
+        *out_state = e->plays[idx].resulting_state;
     }
     return idx;
 }
