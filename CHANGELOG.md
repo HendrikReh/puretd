@@ -7,7 +7,29 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Fixed
-- **NEON link with spaces in the Cargo target path (`c_api/build.sh`, `c_api/backend_neon.build.sh`):** `bash c_api/build.sh neon` links `libbgt_neon.so` and `libpuretd_neon.so` when `CARGO_TARGET_DIR` is an absolute path containing a space. Backend build files pass path arguments in the new `BACKEND_LINK_ARGS` array (one linker argument per element); `BACKEND_LDFLAGS` stays a whitespace-split flag string.
+- **Exact-state resume restores the saved architecture (`train_batch.py`):** Without an explicit `--hidden`, `--resume-state` rebuilds the network from the `.resume.pt` sidecar's `model_meta` instead of the default hidden sizes, so wide models (for example `[768,768,512,256,256]`) resume after a pause or crash. `--hidden` abbreviations are now recognized as explicit (`7a20144`, #47).
+- **Control Room queue across pause and resume (`tools/dashboard/runner.py`):** An interrupted parent with recovery state keeps its queued dependents waiting for the resume; one without recovery state cancels them and their dependents. Dependents follow a resumed run's replacement ID, including jobs submitted during or after the resume. **Resume Run** passes the saved `--hidden` sizes, and **Save & Pause** waits up to 60 s for 1-ply trainers (20 s otherwise) (`7a20144`, #47).
+- **Test portability off macOS (`tests/test_perf_eval_fixes.py`, `tests/test_c_api_root_filter.py`):** The mocked-Darwin core-count test pins CPU affinity, and the Janowski environment test skips when the Python bearoff table is not built, so the default tier passes on Linux.
+
+### Changed
+- `docs/dashboard.md` describes the 1-ply stop grace period and how queued dependents behave across pause and resume.
+
+## [0.1.0] — 2026-12-07 (`0d71554`..`dee37a3`)
+
+First tagged release ([GitHub release](https://github.com/HendrikReh/puretd/releases/tag/v0.1.0)).
+
+### Changed
+- **Source layout (#39, #40):** Shared Python training helpers moved to `puretd/training/`; `rust/puretd-search/src/` split into `bearoff/`, `expectimax/`, `match_play/`, and `rollout/` with re-exports preserving existing Rust imports.
+- **3-ply cube preset (#35):** `Analysis3PlyCube` applies the benchmarked leaf policy, and fixed-depth candidate evaluation validates the cube before searching (closes #19, #24, #30).
+
+### Fixed
+- **NEON link with spaces in the Cargo target path (`c_api/build.sh`, `c_api/backend_neon.build.sh`, #32):** `bash c_api/build.sh neon` links `libbgt_neon.so` and `libpuretd_neon.so` when `CARGO_TARGET_DIR` is an absolute path containing a space. Backend build files pass path arguments in the new `BACKEND_LINK_ARGS` array (one linker argument per element); `BACKEND_LDFLAGS` stays a whitespace-split flag string.
+- **CPU Adam & arm64 workflows (#34):** Fixed the CPU Adam fallback exhausting the parameter iterator, let the head-to-head CLI accept `neon`, rebuilt stale NEON libraries before parity tests, and corrected the arm64 C-API guide and bfloat16 reproducibility notes (closes #15, #16, #17, #25, #31).
+- **Phase 6 benchmark scoring (#36):** Checker, cube, and pruning comparisons use the named 2-ply preset, rollout-graded references, and a predetermined sample; the harness fails on missing references and reports only the tiers it ran (closes #20–#23, #26–#29).
+- **Prob5 equity rounding (#37):** PyTorch float32 `prob5` equity matches the native engine's rounding order, so move ordering agrees.
+- **GNUbg integration (#38, #41, #45):** GNUbg is discovered on `PATH`, its process is reaped when a macOS worker dies, the fake server launches with space-safe Python paths, and the stored 148-candidate fixture equity is corrected.
+- **Dashboard variance jobs (`77831c6`):** `variance.py` jobs receive `--out`, `--pair-start`, and `--seed`.
+- **Tests (#33, #42, #44):** Fixed `_play_matches_worker` arguments, the vectorized-collector subprocess import, and macOS crash dialogs in the worker fault test.
 
 ## [2026-12-06] — Apple Silicon Performance Wave 2 (`1741e14`..`7e79aa2`)
 
