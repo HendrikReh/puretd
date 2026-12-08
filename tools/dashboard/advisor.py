@@ -642,7 +642,8 @@ def build_advisor(
             })
 
     # 8. cube_plies=0 Blindspot & Rust 14-Core ExIt Readiness
-    cf_cube_plies = ((cf_5l or cf_4l or {}).get("train_params") or {}).get("collect_engine", {}).get("cube_plies")
+    cf_tp = (cf_5l or cf_4l or {}).get("train_params") or {}
+    cf_cube_plies = cf_tp.get("cube_plies", (cf_tp.get("collect_engine") or {}).get("cube_plies"))
     label_ready = bool(((system_info or {}).get("checks") or {}).get("label_bank_bin", {}).get("ok"))
     items.append({
         "id": "cube_plies_blindspot",

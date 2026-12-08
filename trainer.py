@@ -1189,6 +1189,14 @@ class Trainer:
                 "(the vectorized collector does 1-ply TARGETS with 0-ply "
                 "move selection). Drop one of the two flags."
             )
+        if vectorized_collect and int(cube_plies or 0) > 0:
+            # The vectorized collector computes 0-ply cube targets only.
+            # Ignoring the flag would silently train on 0-ply cube targets.
+            raise ValueError(
+                "--vectorized-collect does not support --cube-plies 1 "
+                "(the vectorized collector computes 0-ply cube targets). "
+                "Use the C or CPU collector, or drop --cube-plies."
+            )
         if c_collect and vectorized_collect:
             raise ValueError(
                 "--c-collect and --vectorized-collect are mutually exclusive "
