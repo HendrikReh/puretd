@@ -26,6 +26,7 @@ from .registry import (
     compute_l2_footprint,
     compute_params,
     inspect_checkpoint,
+    parse_metrics_jsonl,
     read_run_detail,
     recommended_collect_workers,
 )
@@ -423,7 +424,7 @@ def estimate_job(
                 argv.append("--jacoby")
 
         if resume_state_path:
-            argv.extend(["--hidden", ",".join(str(h) for h in hidden_sizes), "--resume-state", resume_state_path])
+            argv.extend(["--resume-state", resume_state_path])
             if strict_inputs and not (repo_root / resume_state_path).is_file():
                 errors.append({"code": "missing_input", "message": f"Resume state not found: {resume_state_path}"})
         elif base_ckpt:
@@ -976,6 +977,7 @@ class JobManager:
         self._procs: dict[str, subprocess.Popen[str]] = {}
         self._queue_order: list[str] = []
         self._verified_completed_deps: dict[str, set[str]] = {}
+        self._resuming: set[str] = set()
         self._shutting_down = False
 
     def snapshot(self) -> dict[str, dict[str, Any]]:
@@ -1046,29 +1048,52 @@ class JobManager:
         except OSError:
             pass
 
-    def _inspect_dep_status_locked(self, dep_id: str) -> tuple[str, dict[str, Any] | None]:
-        """Classify a dependency `run_id` as 'completed', 'pending', 'failed', or 'missing'."""
-        dep = self._jobs.get(dep_id)
-        if dep is not None:
-            if _is_terminal_success(dep):
-                return "completed", dep
-            if _is_terminal_failure(dep):
-                return "failed", dep
-            return "pending", dep
+    def _read_job_meta(self, run_id: str) -> dict[str, Any]:
+        if not run_id or "/" in run_id or "\\" in run_id or ".." in run_id:
+            return {}
+        try:
+            meta = json.loads((self.repo_root / "runs" / run_id / "job_meta.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return meta if isinstance(meta, dict) else {}
 
-        # Fallback: check historical run directory on disk
-        run_dir = self.repo_root / "runs" / dep_id
-        if run_dir.is_dir():
-            detail = read_run_detail(self.repo_root, dep_id, {})
-            if detail and detail.get("run"):
-                run = detail["run"]
-                st = str(run.get("status") or "")
-                if st == "completed":
-                    return "completed", run
-                if st in ("failed", "stopped", "interrupted", "killed", "cancelled"):
-                    return "failed", run
-                return "pending", run
-        return "missing", None
+    def _replacement_run_id_locked(self, run_id: str) -> str:
+        """Follow the resume chain for a dependency on an earlier run."""
+        seen = set()
+        while run_id not in seen:
+            seen.add(run_id)
+            meta = self._jobs.get(run_id)
+            if meta is None:
+                meta = self._read_job_meta(run_id)
+            replacement = meta.get("resumed_as")
+            if not isinstance(replacement, str) or not replacement:
+                break
+            run_id = replacement
+        return run_id
+
+    def _inspect_dep_status_locked(self, dep_id: str) -> tuple[str, dict[str, Any] | None]:
+        """Classify a dependency run as completed, pending, failed, or missing."""
+        dep = self._jobs.get(dep_id)
+        if dep_id in self._resuming:
+            return "pending", dep
+        if dep is None:
+            detail = read_run_detail(self.repo_root, dep_id)
+            if detail is None:
+                return "missing", None
+            dep = detail["run"]
+            if dep.get("status") == "interrupted":
+                return ("pending" if dep.get("resumable") else "failed"), dep
+        elif dep.get("status") == "interrupted":
+            run = parse_metrics_jsonl(
+                self.repo_root / "runs" / dep_id / "metrics.jsonl",
+                dep_id, active_info=dep, repo_root=self.repo_root,
+            )["run"]
+            return ("pending" if run.get("resumable") else "failed"), dep
+        if _is_terminal_success(dep):
+            return "completed", dep
+        if _is_terminal_failure(dep):
+            return "failed", dep
+        return "pending", dep
 
     def start_job(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         tool = str(payload.get("tool") or "").strip()
@@ -1093,6 +1118,7 @@ class JobManager:
         verified_done: set[str] = set()
         has_pending_deps = False
         with self._lock:
+            dep_ids = list(dict.fromkeys(self._replacement_run_id_locked(dep) for dep in dep_ids))
             for dep_id in dep_ids:
                 dep_state, dep_info = self._inspect_dep_status_locked(dep_id)
                 if dep_state == "missing":
@@ -1114,6 +1140,9 @@ class JobManager:
             raw_rid = str(payload.get("run_id") or "").strip()
             safe_rid = self._allocate_run_id_locked(tool, raw_rid)
             metrics_rel = f"runs/{safe_rid}/metrics.jsonl"
+
+        if dep_ids:
+            payload = {**payload, "depends_on": dep_ids}
 
         # Soft validation first (catches path traversal / invalid params & builds argv for resource class)
         est_soft = estimate_job(
@@ -1174,8 +1203,12 @@ class JobManager:
                 "resumed_from": payload.get("resumed_from"),
                 "original_payload": dict(payload),
             }
-            self._write_job_meta(safe_rid, meta)
             with self._lock:
+                # A resume can replace a parent while command estimation is in progress.
+                dep_ids = list(dict.fromkeys(self._replacement_run_id_locked(dep) for dep in dep_ids))
+                meta["depends_on"] = dep_ids
+                meta["original_payload"]["depends_on"] = dep_ids
+                self._write_job_meta(safe_rid, meta)
                 self._jobs[safe_rid] = meta
                 self._queue_order.append(safe_rid)
                 if verified_done:
@@ -1210,7 +1243,7 @@ class JobManager:
                 "metrics_path": metrics_rel,
                 "log_path": f"runs/{safe_rid}/stdout.log",
                 "status": cur.get("status"),
-                "depends_on": list(dep_ids),
+                "depends_on": list(cur["depends_on"]),
                 "resources": sorted(req_resources),
             }
 
@@ -1605,8 +1638,8 @@ class JobManager:
                     for dep_id in info.get("depends_on") or []:
                         if dep_id in verified_done:
                             continue
-                        dep = self._jobs.get(dep_id)
-                        if _is_terminal_failure(dep):
+                        dep_status, dep = self._inspect_dep_status_locked(dep_id)
+                        if dep_status == "failed":
                             bad_dep = dep
                             break
                     if bad_dep is not None:
@@ -1615,6 +1648,8 @@ class JobManager:
                             f"Parent job `{bad_dep['run_id']}` ended with status "
                             f"`{bad_dep.get('status')}` (exit_code={bad_dep.get('exit_code')})"
                         )
+                        if bad_dep.get("status") == "interrupted":
+                            reason += " without a recovery checkpoint"
                         info["status"] = "cancelled"
                         info["active"] = False
                         info["ended_at"] = now_iso
@@ -1782,21 +1817,17 @@ class JobManager:
 
         run = detail["run"]
         if not run.get("resumable"):
+            if run.get("status") == "interrupted":
+                self._process_queue()
             return 400, {
                 "ok": False,
                 "error": f"Run {old_run_id!r} is not resumable (status={run.get('status')!r}, no resume state or checkpoint found).",
             }
 
-        # Recover saved original_payload from job_meta.json if available
-        meta_path = self.repo_root / "runs" / old_run_id / "job_meta.json"
-        orig_payload: dict[str, Any] = {}
-        if meta_path.is_file():
-            try:
-                meta_obj = json.loads(meta_path.read_text(encoding="utf-8"))
-                if isinstance(meta_obj.get("original_payload"), dict):
-                    orig_payload = dict(meta_obj["original_payload"])
-            except Exception:
-                pass
+        old_meta = self._read_job_meta(old_run_id)
+        orig_payload = old_meta.get("original_payload")
+        if not isinstance(orig_payload, dict):
+            orig_payload = {}
 
         tool = run.get("tool") or orig_payload.get("tool")
         resume_kind = run.get("resume_kind")
@@ -1838,51 +1869,57 @@ class JobManager:
                 if k in overrides:
                     payload[k] = overrides[k]
 
-        status, res = self.start_job(payload)
-        if status in (201, 202):
-            new_run_id = res.get("run_id")
+        with self._lock:
+            if old_run_id in self._resuming or self._replacement_run_id_locked(old_run_id) != old_run_id:
+                return 409, {"ok": False, "error": f"Run {old_run_id!r} is already resuming or has been resumed."}
+            self._resuming.add(old_run_id)
+
+        try:
+            status, res = self.start_job(payload)
+            if status not in (201, 202):
+                return status, res
+
+            new_run_id = res["run_id"]
+            now_iso = datetime.now(timezone.utc).isoformat()
             rebound_children: list[str] = []
             rebound_events: list[dict[str, Any]] = []
-            if new_run_id:
-                now_iso = datetime.now(timezone.utc).isoformat()
-                with self._lock:
-                    for child_id, child_info in self._jobs.items():
-                        if child_info.get("status") != "queued":
-                            continue
-                        deps = list(child_info.get("depends_on") or [])
-                        if old_run_id not in deps:
-                            continue
-                        new_deps: list[str] = []
-                        for d in deps:
-                            nd = new_run_id if d == old_run_id else d
-                            if nd not in new_deps:
-                                new_deps.append(nd)
-                        child_info["depends_on"] = new_deps
-                        if isinstance(child_info.get("original_payload"), dict):
-                            child_info["original_payload"]["depends_on"] = list(new_deps)
-                        self._write_job_meta(child_id, child_info)
-                        rebound_children.append(child_id)
-                        rebound_events.append({
-                            "run_id": child_id,
-                            "status": "queued",
-                            "pid": None,
-                            "exit_code": None,
-                            "tool": child_info.get("tool"),
-                            "stage_id": child_info.get("stage_id"),
-                            "depends_on": list(new_deps),
-                            "resources": list(child_info.get("resources") or []),
-                            "graceful": False,
-                            "ts": now_iso,
-                        })
-                for ev in rebound_events:
-                    self.broadcaster.publish("job_status", ev)
-                if rebound_children:
-                    self._process_queue()
+            with self._lock:
+                predecessor = self._jobs.get(old_run_id, old_meta)
+                predecessor["resumed_as"] = new_run_id
+                self._write_job_meta(old_run_id, predecessor)
+                for child_id, child_info in self._jobs.items():
+                    deps = child_info.get("depends_on") or []
+                    if child_info.get("status") != "queued" or old_run_id not in deps:
+                        continue
+                    new_deps = list(dict.fromkeys(new_run_id if dep == old_run_id else dep for dep in deps))
+                    child_info["depends_on"] = new_deps
+                    if isinstance(child_info.get("original_payload"), dict):
+                        child_info["original_payload"]["depends_on"] = list(new_deps)
+                    self._write_job_meta(child_id, child_info)
+                    rebound_children.append(child_id)
+                    rebound_events.append({
+                        "run_id": child_id,
+                        "status": "queued",
+                        "pid": None,
+                        "exit_code": None,
+                        "tool": child_info.get("tool"),
+                        "stage_id": child_info.get("stage_id"),
+                        "depends_on": list(new_deps),
+                        "resources": list(child_info.get("resources") or []),
+                        "graceful": False,
+                        "ts": now_iso,
+                    })
+            for ev in rebound_events:
+                self.broadcaster.publish("job_status", ev)
             res["resumed_from"] = old_run_id
             res["resume_kind"] = resume_kind
             res["resume_state_path"] = resume_state
             res["rebound_children"] = rebound_children
-        return status, res
+            return status, res
+        finally:
+            with self._lock:
+                self._resuming.remove(old_run_id)
+            self._process_queue()
 
     def _watch_process(self, run_id: str, proc: subprocess.Popen[str], log_abs: Path) -> None:
         try:

@@ -1472,12 +1472,13 @@ def test_variance_command_includes_out_pair_start_and_seed(tmp_path: Path):
     assert argv[argv.index("--seed") + 1] == "20261207"
 
 
-def test_pause_resume_preserves_and_rebinds_queued_dag_children_with_hidden(tmp_path: Path):
-    """Regression:
-    1) Pausing a 1-ply parent uses the 60s graceful stop timeout and leaves queued DAG children intact.
-    2) Resuming passes `--hidden` alongside `--resume-state` and rebinds queued children to the new run_id.
-    3) Rebound children execute automatically once the resumed parent finishes.
-    """
+@pytest.mark.parametrize("scenario", ["paused", "no-checkpoint", "late-child", "concurrent-child"])
+def test_pause_resume_dag_dependencies(tmp_path: Path, monkeypatch, scenario):
+    """Only resumable parents hold children, and children follow a replacement run."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    if scenario != "no-checkpoint":
+        (tmp_path / "write_resume_state").touch()
     (tmp_path / "working_models").mkdir()
     (tmp_path / "best_models").mkdir()
     (tmp_path / "tools").mkdir()
@@ -1499,8 +1500,6 @@ def emit(ev):
         f.write(json.dumps(ev) + "\\n")
 
 if "--resume-state" in argv:
-    assert "--hidden" in argv, f"missing --hidden on resume: {argv}"
-    assert argv[argv.index("--hidden") + 1] == "512,512,256,256", argv
     emit({"event": "run_start", "tool": "train_batch", "total_episodes": 1000, "resumed_episodes": 400, "save_path": str(save_path)})
     save_path.write_bytes(b"final-weights")
     if sidecar.exists():
@@ -1519,7 +1518,8 @@ print("READY", flush=True)
 t0 = time.time()
 while not stop and time.time() - t0 < 10.0:
     time.sleep(0.05)
-sidecar.write_bytes(b"resume-sidecar")
+if pathlib.Path("write_resume_state").is_file():
+    sidecar.write_bytes(b"resume-sidecar")
 emit({"event": "run_end", "tool": "train_batch", "status": "interrupted", "episodes_done": 400, "resume_state_path": str(sidecar)})
 print("INTERRUPTED CLEAN", flush=True)
 """,
@@ -1583,66 +1583,160 @@ print("CHILD EXPORT DONE", flush=True)
 
         snap = jm.snapshot()
         assert snap["p_oneply"]["status"] == "interrupted"
+        if scenario == "no-checkpoint":
+            assert jm.resume_job("p_oneply")[0] == 400
+            deadline = time.monotonic() + 2.0
+            while jm.snapshot()["c_export"]["status"] == "queued" and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert jm.snapshot()["c_export"]["status"] == "cancelled"
+            assert "p_oneply" in jm.snapshot()["c_export"]["cancel_reason"]
+            return
+
         assert snap["c_export"]["status"] == "queued"
+        late_child = {
+            "run_id": "c_late",
+            "tool": "export_bgnv",
+            "base_ckpt": "working_models/p_oneply.pt",
+            "save_path": "local-exports/late.bin",
+            "depends_on": ["p_oneply"],
+            "caffeinate": False,
+        }
+        if scenario == "concurrent-child":
+            # Block the child between dependency validation and queue registration.
+            estimating = threading.Event()
+            register = threading.Event()
 
-        # Resume parent -> child rebinds to new run_id and completes automatically
-        st_res, res_out = jm.resume_job("p_oneply", overrides={"caffeinate": False})
+            def estimate_between_resume(*args, **kwargs):
+                if kwargs.get("metrics_log_path") == "runs/c_late/metrics.jsonl" and not kwargs.get("strict_inputs"):
+                    estimating.set()
+                    assert register.wait(timeout=5.0)
+                return estimate_job(*args, **kwargs)
+
+            monkeypatch.setattr("tools.dashboard.runner.estimate_job", estimate_between_resume)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pending_child = pool.submit(jm.start_job, late_child)
+                try:
+                    assert estimating.wait(timeout=5.0)
+                    st_res, res_out = jm.resume_job("p_oneply", overrides={"caffeinate": False})
+                finally:
+                    register.set()
+                st_late, r_late = pending_child.result(timeout=5.0)
+        else:
+            st_res, res_out = jm.resume_job("p_oneply", overrides={"caffeinate": False})
+            if scenario == "late-child":
+                st_late, r_late = jm.start_job(late_child)
+
         assert st_res == 201 and res_out["ok"] is True
-        assert "--hidden" in res_out["argv"]
-        assert "512,512,256,256" in res_out["argv"]
         assert res_out["rebound_children"] == ["c_export"]
-        new_pid = res_out["run_id"]
+        new_run_id = res_out["run_id"]
+        children = ["c_export"]
+        if scenario in ("late-child", "concurrent-child"):
+            assert st_late in (201, 202)
+            assert r_late["depends_on"] == [new_run_id]
+            children.append("c_late")
 
-        deadline = time.time() + 10.0
-        while time.time() < deadline:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
             snap = jm.snapshot()
-            if snap["c_export"]["status"] in ("completed", "failed", "cancelled"):
+            if all(snap[run_id]["status"] in ("completed", "failed", "cancelled") for run_id in children):
                 break
             time.sleep(0.05)
 
         snap = jm.snapshot()
-        assert snap[new_pid]["status"] == "completed"
-        assert snap["c_export"]["depends_on"] == [new_pid]
-        assert snap["c_export"]["status"] == "completed"
+        assert snap[new_run_id]["status"] == "completed"
+        for run_id in children:
+            assert snap[run_id]["depends_on"] == [new_run_id]
+            assert snap[run_id]["status"] == "completed"
         assert (tmp_path / "local-exports" / "p_oneply.bin").is_file()
+
+        if scenario == "late-child":
+            # A fresh manager must also resolve submissions using a historical run ID.
+            restarted = JobManager(tmp_path, EventBroadcaster())
+            try:
+                status, result = restarted.start_job({
+                    **late_child, "run_id": "c_after_restart",
+                    "save_path": "local-exports/after-restart.bin",
+                })
+                assert status == 201
+                assert result["depends_on"] == [new_run_id]
+                deadline = time.monotonic() + 5.0
+                while restarted.active_jobs() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                assert restarted.snapshot()["c_after_restart"]["status"] == "completed"
+            finally:
+                restarted.shutdown()
     finally:
         jm.shutdown()
 
 
-def test_train_batch_resume_state_infers_hidden_without_cli_hidden(tmp_path: Path):
-    """Regression: `train_batch.py --resume-state <sidecar>` without `--hidden` must infer
-    the saved architecture from `model_meta` instead of falling back to default `hidden=[40]`."""
+def _write_resume_state(tmp_path, tool):
+    import torch
+    from model import ProbNetwork, TDNetwork
+    from tools.metrics_log import build_resume_payload, extract_torch_optimizer_state, save_resume_state
+
+    if tool == "train_batch":
+        net = TDNetwork(
+            hidden_sizes=[32, 16], input_size=200,
+            output_mode="equity", encoder_name="cubeful_perspective196",
+        )
+    else:
+        net = ProbNetwork(hidden_sizes=[32, 16], raw_logits=True)
+    optimizer = torch.optim.Adam(net.parameters(), lr=1e-4)
+    sidecar = tmp_path / "working_models" / "m.pt.resume.pt"
+    sidecar.parent.mkdir()
+    payload = build_resume_payload(
+        tool=tool,
+        net=net,
+        optimizer_state=extract_torch_optimizer_state(optimizer, net),
+        schedule={"episodes_done": 2, "round_idx": 1, "total_episodes": 4,
+                  "lr": 1e-4, "end_lr": 1e-5, "elapsed_s": 1.0},
+        paths={"save_path": "working_models/m.pt"},
+    )
+    save_resume_state(sidecar, payload)
+    return sidecar
+
+
+@pytest.mark.parametrize("tool", ["train_batch", "train_prob5"])
+def test_dashboard_exact_resume_uses_saved_architecture(tmp_path, tool):
     import subprocess
     import sys
     import torch
-    from model import TDNetwork
-    from tools.metrics_log import build_resume_payload, extract_torch_optimizer_state, save_resume_state
 
-    net = TDNetwork(
-        input_size=200,
-        hidden_sizes=[32, 16],
-        output_mode="equity",
-        encoder_name="cubeful_perspective196",
-        activation="relu",
-    )
-    opt = torch.optim.Adam(net.parameters(), lr=1e-4)
-    out_pt = tmp_path / "m.pt"
-    sidecar = tmp_path / "m.pt.resume.pt"
-    payload = build_resume_payload(
-        tool="train_batch",
-        net=net,
-        optimizer_state=extract_torch_optimizer_state(opt, net),
-        schedule={"episodes_done": 2, "round_idx": 1, "total_episodes": 4, "lr": 1e-4, "end_lr": 1e-5, "elapsed_s": 1.0},
-        paths={"save_path": str(out_pt)},
-    )
-    save_resume_state(str(sidecar), payload)
+    sidecar = _write_resume_state(tmp_path, tool)
+    estimate = estimate_job(tmp_path, {
+        "tool": tool,
+        "resume_state_path": str(sidecar.relative_to(tmp_path)),
+        "save_path": "working_models/m.pt",
+        "episodes": 4,
+        "device": "cpu",
+        "workers": 1,
+        "pipeline_collect": False,
+        "caffeinate": False,
+    }, strict_inputs=True)
+    assert estimate["ok"], estimate["errors"]
 
     proc = subprocess.run(
+        [sys.executable, str(REPO_ROOT / f"{tool}.py"), *estimate["argv"][2:], "--no-c-collect"],
+        cwd=tmp_path, capture_output=True, text=True, timeout=60,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    checkpoint = torch.load(tmp_path / "working_models" / "m.pt", weights_only=True)
+    assert checkpoint["hidden_sizes"] == [32, 16]
+    if tool == "train_prob5":
+        assert checkpoint["raw_logits"] is True
+
+
+@pytest.mark.parametrize("hidden_option", [None, "--hidden", "--hid"])
+def test_train_batch_resume_state_validates_explicit_hidden(tmp_path, hidden_option):
+    import subprocess
+    import sys
+
+    sidecar = _write_resume_state(tmp_path, "train_batch")
+    hidden_args = [hidden_option, "64"] if hidden_option else []
+    proc = subprocess.run(
         [
-            sys.executable,
-            str(REPO_ROOT / "train_batch.py"),
+            sys.executable, str(REPO_ROOT / "train_batch.py"),
             "--game-mode", "cubeful-money",
-            "--jacoby",
             "--resume-state", str(sidecar),
             "--num-episodes", "4",
             "--episodes-per-round", "2",
@@ -1651,18 +1745,15 @@ def test_train_batch_resume_state_infers_hidden_without_cli_hidden(tmp_path: Pat
             "--workers", "1",
             "--device", "cpu",
             "--no-c-collect",
-            "--save", str(out_pt),
+            "--save", "working_models/m.pt",
+            *hidden_args,
         ],
-        cwd=str(REPO_ROOT),
-        capture_output=True,
-        text=True,
-        timeout=60,
+        cwd=tmp_path, capture_output=True, text=True, timeout=60,
     )
-    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
-    assert "hidden=[32, 16]" in proc.stdout
-    assert out_pt.is_file()
-
-
-
-
-
+    if hidden_option:
+        assert proc.returncode != 0
+        assert "mismatches model hidden_sizes" in proc.stderr
+    else:
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "hidden=[32, 16]" in proc.stdout
+        assert (tmp_path / "working_models" / "m.pt").is_file()
