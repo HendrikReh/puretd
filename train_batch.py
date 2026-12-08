@@ -31,7 +31,7 @@ import torch
 from c_api.puretd_py import BACKENDS as CAPI_BACKENDS, PLAY_BACKEND as DEFAULT_C_COLLECT_BACKEND
 from td_agent import TDAgent
 from puretd.training.train_cli import (
-    add_common_args, apply_cubeful_money_upgrades,
+    DEFAULT_HIDDEN, add_common_args, apply_cubeful_money_upgrades,
     build_mode, build_network, eval_vs_random, resolve_save_path,
 )
 from trainer import (DEFAULT_MAX_EPISODE_PLIES, CCollectUnavailable, Trainer,
@@ -244,6 +244,7 @@ def main():
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     add_common_args(parser)
+    parser.set_defaults(hidden=None)
 
     g_opt = parser.add_argument_group("optimizer")
     g_opt.add_argument("--optimizer", choices=["adam", "sgd"], default="adam")
@@ -468,18 +469,15 @@ def main():
     if args.torch_seed is not None:
         torch.manual_seed(args.torch_seed)
 
-    _hidden_explicit = any(
-        tok == "--hidden" or tok.startswith("--hidden=")
-        for tok in sys.argv[1:]
-    )
-    if args.resume_state and not _hidden_explicit and not any((
-        getattr(args, "resume", None),
-        getattr(args, "expand", None),
-        getattr(args, "expand_depth", None),
+    if args.resume_state and args.hidden is None and not any((
+        args.resume, args.expand, args.expand_depth,
+        args.warm_start_equity, args.warm_start_cubeful,
     )):
         _pre_rs = load_resume_state(args.resume_state)
         net = build_network_from_meta(_pre_rs["model_meta"])
     else:
+        if args.hidden is None:
+            args.hidden = DEFAULT_HIDDEN
         net = build_network(args)
     agent_device = "cpu" if args.device == "mlx" else args.device
     agent = TDAgent(net, device=agent_device, oneply=args.oneply_acting,
