@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.1.1] — 2026-12-08 (`2f09b07`..`7166fab`)
+
 ### Fixed
 - **Exact-state resume restores the saved architecture (`train_batch.py`):** Without an explicit `--hidden`, `--resume-state` rebuilds the network from the `.resume.pt` sidecar's `model_meta` instead of the default hidden sizes, so wide models (for example `[768,768,512,256,256]`) resume after a pause or crash. `--hidden` abbreviations are now recognized as explicit (`7a20144`, #47).
 - **Control Room queue across pause and resume (`tools/dashboard/runner.py`):** An interrupted parent with recovery state keeps its queued dependents waiting for the resume; one without recovery state cancels them and their dependents. Dependents follow a resumed run's replacement ID, including jobs submitted during or after the resume. **Resume Run** passes the saved `--hidden` sizes, and **Save & Pause** waits up to 60 s for 1-ply trainers (20 s otherwise) (`7a20144`, #47).
@@ -13,6 +15,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 - `docs/dashboard.md` describes the 1-ply stop grace period and how queued dependents behave across pause and resume.
+- Rust workspace crates and the `puretd_rs` package are versioned `0.1.1`.
 
 ## [0.1.0] — 2026-12-07 (`0d71554`..`dee37a3`)
 
