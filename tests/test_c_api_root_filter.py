@@ -23,6 +23,8 @@ os.environ.setdefault("BENCH_NO_PIN", "1")
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "experiments", "benchmarks"))
 
+import bearoff  # noqa: E402
+
 
 def _P():
     """c_api.puretd_py, imported at test time, not at collection."""
@@ -148,6 +150,9 @@ def test_cagent_reads_env(engines, monkeypatch):
     assert a.engine.root_filter == 0.0
 
 
+@pytest.mark.skipif(
+    not (os.path.exists(bearoff.DEFAULT_TABLE) and os.path.exists(bearoff.DEFAULT_TS_TABLE)),
+    reason="bearoff tables not built")
 def test_janowski_cagent_ignores_env(engines, monkeypatch):
     """PURETD_ROOT_FILTER does not apply to Prob5Jan; an explicit filter raises."""
     P = _P()

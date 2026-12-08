@@ -401,6 +401,7 @@ def test_gpu_context_physical_and_p_cores(monkeypatch):
     monkeypatch.setattr(gpu_context.sys, "platform", "darwin")
     monkeypatch.setattr(gpu_context, "_SYSCTL_CACHE", {"hw.physicalcpu": 14, "hw.perflevel0.physicalcpu": 10})
     monkeypatch.setattr(gpu_context.os, "cpu_count", lambda: 14)
+    monkeypatch.setattr(gpu_context.os, "sched_getaffinity", lambda _pid: set(range(14)), raising=False)
     assert gpu_context.physical_cores() == 14
     assert gpu_context.p_cores() == 10
 

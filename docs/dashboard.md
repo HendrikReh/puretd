@@ -98,6 +98,7 @@ Verify local Apple Silicon environment health and track the exact Tier 1 / Tier 
 
 ## 8. How Interruption, Save & Pause, and One-Click Resume Work
 
-1. **Save & Pause (Graceful Stop):** Clicking **Save & Pause** sends `SIGTERM` and waits up to 20 seconds for the trainer or `label_bank` to finish its current step and atomically flush an interrupt checkpoint + `.resume.pt` / `.partial.npz` sidecar (revealing an optional **Force Kill** fallback only if a process hangs).
+1. **Save & Pause (Graceful Stop):** Clicking **Save & Pause** sends `SIGTERM` and waits up to 20 seconds (60 seconds for 1-ply trainers) for the trainer or `label_bank` to finish its current step and atomically flush an interrupt checkpoint + `.resume.pt` / `.partial.npz` sidecar (revealing an optional **Force Kill** fallback only if a process hangs).
 2. **Automatic Resume Detection:** Any stopped, interrupted, or crashed run with a `.resume.pt`, `.partial.npz`, or saved `.pt` checkpoint automatically surfaces a preservation badge (`Adam + LR preserved`, `Partial ExIt bank preserved`, or `Weights checkpoint`).
 3. **One-Click Resume:** Click **Resume Run** from the Command Center banner, Run History table, Pipeline Stage Inspector, or Steering Advisor card — the dashboard relaunches the job seamlessly via `--resume-state` or `label_bank --resume` and links `resumed_from` ancestry automatically.
+4. **Queued Dependents Survive Pause & Resume:** Jobs queued behind a paused or interrupted run keep waiting while it can be resumed, and follow the resumed run's new run ID once you click **Resume Run** (including jobs you queue during or after the resume). If the interrupted run has nothing to resume from, its queued dependents and their own dependents are cancelled.
