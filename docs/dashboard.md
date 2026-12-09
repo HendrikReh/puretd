@@ -2,6 +2,8 @@
 
 The **PureTD Grandmaster Control Room** (`tools/training_dashboard.py`) is a zero-dependency local web application that visualizes your entire training pipeline, streams real-time telemetry, compares real checkpoints on a strength-vs-latency Pareto frontier, diagnoses bottlenecks, and lets you safely launch, pause, and resume runs with one click.
 
+> **New to PureTD?** Complete the 5-minute build in [Getting Started](getting-started.md) first, or browse the [Documentation Hub](README.md).
+
 ## Table of Contents
 
 1. [Launching the Web App](#1-launching-the-web-app)
@@ -59,7 +61,7 @@ This view turns PureTD's measured training physics into concrete steering guidan
 ![Steering Advisor and Run Composer](assets/dashboard-steering-composer.png)
 
 - **Steering Advisor Feed:** Automatically detects NaN/loss spikes, accidental Python-collector fallbacks, 0-ply loss floors, M4 Pro E-core stragglers (`BG_COLLECT_CHUNK_EPS=4`), untapped `5L → 4L` distillation, the `cube_plies=0` blindspot, SWA eligibility, and interrupted resumable runs — each with a one-click **Apply to Composer** or **Resume Run** button.
-- **Interactive Command & LR Composer:** Pick any allowlisted tool (`train_batch`, `train_prob5`, `distill`, `collect_positions`, `label_bank`, `average_checkpoints`, `variance`, `export_bgnv`), tune architecture/LR/episodes, and watch:
+- **Interactive Command & LR Composer:** Pick any allowlisted tool (`train_batch`, `train_prob5`, `distill`, `collect_positions`, `label_bank`, `average_checkpoints`, `variance`, `export_bgnv`), tune architecture/LR/episodes/1-ply options (including `--cube-plies 1` for cubeful `--oneply`), and watch:
   - the **M4 Pro 16 MB L2 Cache Bar** update live (`CHUNK_ROWS=72` vs `144`),
   - estimated M4 Pro wall-clock time & `ep/s`,
   - real-time safety warnings (e.g., `--boltzmann-temp` trap or L2 cache spill), and

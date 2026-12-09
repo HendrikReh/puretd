@@ -31,7 +31,7 @@ PureTD ships two deployment tiers across both **money play (`cubeful-money`)** a
 
 ## 2. Three Structural Ceilings Blocking the Next Jump
 
-1. **The `cube_plies=0` Blindspot in `--oneply` TD:** Even with `--oneply`, `train_batch.py` computes cube-action targets (`is_cube_action=1`) at **0-ply** (`v_nd = V_0ply(s)`, `v_dt = 2·V_0ply(s, THEIRS)` — zero dice expectation). On the 334-position hard contact rollout suite, 4L cubeful cube PR is **21.09 (0-ply) / 20.16 (1-ply)**, dropping to **10.61 (2-ply)** and **6.38 (3-ply cube)** (`prob5jan`: **29.01 → 9.17 → 3.51**). Since v0.1.2, `train_batch.py --oneply --cube-plies 1` (cubeful money) trains on 1-ply cube targets, which closes the 0-ply gap; deeper cube targets still need ExIt.
+1. **The `cube_plies=0` Blindspot in Default `--oneply` TD:** By default, `train_batch.py --oneply` computes cube-action targets (`is_cube_action=1`) at **0-ply** (`v_nd = V_0ply(s)`, `v_dt = 2·V_0ply(s, THEIRS)` — zero dice expectation). On the 334-position hard contact rollout suite, 4L cubeful cube PR is **21.09 (0-ply) / 20.16 (1-ply)**, dropping to **10.61 (2-ply)** and **6.38 (3-ply cube)** (`prob5jan`: **29.01 → 9.17 → 3.51**). Since v0.1.2 (ABI v7), `train_batch.py --oneply --cube-plies 1` (cubeful money) trains on fused 1-ply cube targets to close the 0-ply gap, while Rust ExIt (`label_bank`) goes further with 2-ply / 3-ply cube (`Analysis3PlyCube`) and VR rollout targets.
 2. **The 1-Ply Bellman Horizon Ceiling:** Rust 2-ply beats 1-ply by **`+18.24 mEq`** (cubeful) and **`+24.86 mEq`** (`janowski:prob5`) on current 4L weights, while an extra `+125M` 1-ply TD episodes yielded only `+7.2 mEq`. Pure 1-ply self-play cannot teach multi-roll priming, containment, or backgame timing, and spends ~40% of updates on simple races/bearoffs.
 3. **Untapped Capacity & 5L→4L Distillation:** Width scaling is not saturated at 1.07M params (`[768,768,256,256,256]` gained `+11.4 mEq` over `[768,512,256,256,256]`), and distilling a wider teacher into a smaller student previously gained **`+26.6 mEq`** at identical parameter count (`small_models/` 3L `27a728cf` vs top-level 3L `799f8c75`).
 
@@ -48,7 +48,9 @@ PureTD ships two deployment tiers across both **money play (`cubeful-money`)** a
 | **`5L-wide [768,768,512,256,256]`** | **1,336k** | **5.34 MB** | **10.6 MB** (`CHUNK=72`) | **~240 ms / ~90 ms** | **Recommended Flagship** (removes 768→256 bottleneck; keeps `max_dim=768`) |
 | `5L [1024,768,512,256,256]` | 1,584k | 6.33 MB | 13.6 MB (`CHUNK=72`) | ~320 ms / ~130 ms | Optional stretch |
 
-### M4 Pro Throughput Anchors (`--workers 14 --device mlx --pipeline-collect`)
+### M4 Pro Throughput Anchors (`--device mlx --pipeline-collect`)
+
+*(Use `--workers 14` for `4L` and `--workers 9`–`10` P-cores for `> 3 MB` `5L`/`5L-wide` nets or `--c-collect-backend cblas`.)*
 
 | Workload | 4L `[512,512,256,256]` | 5L `[768,768,256,256,256]` | 5L-wide `[768,768,512,256,256]` |
 |---|---:|---:|---:|
@@ -136,14 +138,14 @@ caffeinate -i env BG_ROUND_TIMING=1 .venv/bin/python train_batch.py \
   --workers 14 --device mlx --pipeline-collect \
   --metrics-log runs/p1_expand/metrics.jsonl --save working_models/gm_cf_5lw_p1_expand.pt
 
-# 1b. 1-ply RL descent (BG_COLLECT_CHUNK_EPS=4 prevents M4 Pro E-core tail stragglers)
+# 1b. 1-ply RL descent (10 P-cores keep 5L-wide in 16 MiB P-L2; add --cube-plies 1 for fused 1-ply cube targets)
 caffeinate -i env BG_ROUND_TIMING=1 BG_COLLECT_CHUNK_EPS=4 .venv/bin/python train_batch.py \
   --game-mode cubeful-money --jacoby \
   --resume working_models/gm_cf_5lw_p1_expand.pt --oneply \
   --num-episodes 35000000 --episodes-per-round 4000 --batch-size 256 \
   --lr 1.5e-5 --end-lr 2e-7 --grad-clip 1.0 \
   --save-every 5000000 --save-every-minutes 15 --auto-resume \
-  --workers 14 --device mlx --pipeline-collect \
+  --workers 10 --device mlx --pipeline-collect \
   --metrics-log runs/p1_1ply/metrics.jsonl --save working_models/gm_cf_5lw_p1_1ply.pt
 
 # 1c. Export BGNV v2 teacher binary for Phase 2 ExIt

@@ -2,6 +2,8 @@
 
 **Never judge backgammon playing strength from self-play TD loss alone.** Because the network plays against itself, a stronger opponent keeps TD loss nearly flat even as playing strength jumps dramatically. Always gate checkpoints against fixed baselines, external engines, and rollout ground truth.
 
+> **Looking for unit/parity regression suites?** See the **[Testing, Parity & QA Guide](testing-guide.md)**. Deploying a certified model into a host app? See the **[Integration & Embedding Guide](integration-guide.md)**.
+
 ## Table of Contents
 
 1. [Local Environment Preflight](#1-local-environment-preflight)
@@ -32,8 +34,8 @@ Before running external benchmarks against GNU Backgammon `1.08.003` or Rust mul
 ```
 
 > **Apple Silicon Threading Rule:**
-> - For **0-ply VR (`--backend neon`)**: use `.venv/bin/python` with `--workers 14` (~185 games/s across all 10P + 4E cores).
-> - For **multi-ply VR (`--backend rust`)**: use `rust/puretd-py/.venv/bin/python` with `--workers 10 --rust-threads 1 --rust-cache-mb 16` to prevent process × thread oversubscription.
+> - **0-ply VR (`--backend neon` or `--backend cblas`, model-vs-model):** Runs in-process via `_ThreadedNeonRunner` sharing one `Arc<Model>` / `cblas_weights` in L2. Use `.venv/bin/python` with `--workers 14` (`4L` `neon`) or `--workers 10` (`5L+` / `cblas`).
+> - **Multi-ply VR (`--backend rust`, Rust-vs-Rust):** Runs in-process via `puretd_rs.play_batch_vr(..., threads=workers)` sharing one `Arc<Model>` in L2. For mixed/external opponents (`gnubg-ext`), `variance.py` spawns worker processes, so keep `--workers 10 --rust-threads 1 --rust-cache-mb 16` to prevent process × thread oversubscription.
 
 ---
 
