@@ -204,6 +204,15 @@ Both position-bank collection and distillation run on the native Apple Silicon s
   --out working_models/cf_4l_distilled.pt
 ```
 
+For cubeful-money DAgger rounds, **`tools/collect_siblings.py`** is a sibling-complete alternative to step 1. Besides the chosen move it records every non-terminal legal sibling of each checker turn, plus all three cube-phase rows (`W_no_double`, `W_doubled`, `V_pre_cube`) whenever the cube can be offered. Per-turn balanced weights `w` keep the top moves, close rivals, and borderline cube decisions from being drowned out by high-branching turns. `--models` accepts several acting nets (games are split evenly) and `--explore-prob` (default `0.05`) picks among the top 3 to widen coverage. It runs PyTorch forwards per worker, so it is much slower than the NEON `collect_positions.py` path; label the bank with `distill.py --teacher ... --use-weights`.
+
+```bash
+.venv/bin/python tools/collect_siblings.py \
+  --models best_models/cubeful_money_512_512_256_256.pt \
+  --games 20000 --workers 14 --seed 1 \
+  --out working_models/cf_sib_bank_r0.npz
+```
+
 To train directly on Rust 2-ply / 3-ply-cube / VR-rollout ExIt banks (`label_bank`), replace `--teacher ...` with **`--use-bank-targets`** (sample weights `w` from the `.npz` are applied automatically unless `--no-weights` is passed).
 
 ---

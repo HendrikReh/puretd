@@ -96,7 +96,7 @@ flowchart TD
 | Path | Responsibility |
 |---|---|
 | `tools/training_dashboard.py`, `tools/dashboard/` | Zero-dependency local Grandmaster Control Room web app (`server.py`, `registry.py`, `runner.py`, `advisor.py`, `static/`) |
-| `tools/` | `export_bgnv_stdlib.py` (zero-torch exporter), `collect_positions.py`, `distill.py`, `average_checkpoints.py`, `metrics_log.py`, `describe_model.py`, `analyze_xg_results.py`, `gpu_eval_server_validity.py` |
+| `tools/` | `export_bgnv_stdlib.py` (zero-torch exporter), `collect_positions.py`, `collect_siblings.py`, `distill.py`, `average_checkpoints.py`, `metrics_log.py`, `describe_model.py`, `analyze_xg_results.py`, `gpu_eval_server_validity.py` |
 | `third_party_opponents/` | Opponent adapters for GNUbg 1.08.003 (`gnubg-ext`), HedgeHog, and Open Sage (`bgsage`). See [third_party_opponents/README.md](https://github.com/HendrikReh/puretd/blob/main/third_party_opponents/README.md) |
 | `experiments/` | Head-to-head VR runner (`head_to_head/variance.py`, `run.py`), compute benchmarks (`benchmarks/`), retraining recipe (`retraining/`), Rust engine design spec (`rust_nply/PLAN.md`), capacity & Janowski studies |
 | `best_models/` | Tracked curated `.pt` baseline checkpoints (`experimental/`, `history/`, `small_models/`) |
