@@ -41,9 +41,9 @@ Before running external benchmarks against GNU Backgammon `1.08.003` or Rust mul
 
 ## 2. Statistical Power & M4 Pro Evaluation Speed
 
-With luck-adjusted paired dice (`variance.py`, $\beta = 1$, fixed 4L reference net), 95% confidence interval half-widths scale as $1.96 \cdot \sigma_{\text{pair}} / \sqrt{N_{\text{pairs}}}$:
+With luck-adjusted paired dice (`variance.py`, `β = 1`, fixed 4L reference net), 95% confidence interval half-widths scale as `1.96 · σ_pair / √N_pairs`:
 
-| Matchup | Measured $\sigma_{\text{pair}}$ | `5k pairs` (10k g) | `25k pairs` (50k g) | `100k pairs` (200k g) | `250k pairs` (500k g) |
+| Matchup | Measured `σ_pair` | `5k pairs` (10k g) | `25k pairs` (50k g) | `100k pairs` (200k g) | `250k pairs` (500k g) |
 |---|---:|---:|---:|---:|---:|
 | **Cubeful 0p vs Baseline 0p** | `~145 mEq` | `±4.0 mEq` (~55 s `neon`) | `±1.8 mEq` (~4.5 m) | `±0.90 mEq` (~18 m) | `±0.57 mEq` (~45 m) |
 | **Prob5 0p vs Baseline 0p** | `~60 mEq` | `±1.7 mEq` (~1.0 m `neon`) | `±0.74 mEq` (~5.0 m) | `±0.37 mEq` (~20 m) | `±0.24 mEq` (~50 m) |

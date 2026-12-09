@@ -1,6 +1,7 @@
 # PureTD: Self-Play Reinforcement Learning for Backgammon
 
 [![Paper: arXiv:2608.15146](https://img.shields.io/badge/paper-arXiv%3A2608.15146-B31B1B)](https://arxiv.org/abs/2608.15146)
+[![Handbook: GitHub Pages](https://img.shields.io/badge/handbook-GitHub%20Pages-3F51B5?logo=githubpages&logoColor=white)](https://hendrikreh.github.io/puretd/)
 [![Upstream: alexstrehl/puretd](https://img.shields.io/badge/upstream-alexstrehl%2Fpuretd-181717?logo=github)](https://github.com/alexstrehl/puretd)
 [![Rust Engine: Apple Silicon](https://img.shields.io/badge/Rust%20engine-Apple%20Silicon%20%28arm64%29-000000?logo=apple&logoColor=white)](docs/integration-guide.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
@@ -15,7 +16,7 @@ PureTD is an open-source backgammon AI trained entirely through self-play [reinf
 
 ## Start Here — Documentation by Role
 
-Jump straight to the guide built for your workflow (or browse the full **[Documentation Hub](docs/README.md)**):
+Jump straight to the guide built for your workflow — browse the online **[PureTD Handbook](https://hendrikreh.github.io/puretd/)** or the in-repo **[Documentation Hub](docs/README.md)**:
 
 | If you are a… | Start with | Also useful |
 |---|---|---|

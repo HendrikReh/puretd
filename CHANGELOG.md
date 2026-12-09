@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 - **Persona-targeted documentation hub (`docs/`):** Added dedicated [Developer & Architecture Guide](docs/developer-guide.md), [Testing, Parity & QA Guide](docs/testing-guide.md), and [Integration & Embedding Guide](docs/integration-guide.md).
+- **Zensical GitHub Pages handbook (`zensical.toml`, `requirements-docs.txt`, `docs-theme/`, `.github/workflows/docs.yml`, `tools/publish_docs.sh`):** Added strict Zensical `0.1.4` handbook build and GitHub Pages publishing matching NeonDojo and NeonGammon (`https://hendrikreh.github.io/puretd/`).
 
 ### Changed
 - **Net2WiderNet zero-sum neuron splitting (`model.py`, `tests/test_prob5.py`):** Replaced zero-outgoing width-expansion padding in `TDNetwork.width_expand` and `ProbNetwork.width_expand` with round-robin neuron splitting plus zero-sum antithetic outgoing noise (`noise_std=0.05`). Expanded layers preserve the source network's output function at init while keeping new units at full incoming/outgoing weight scale so split twins diverge immediately even at low 1-ply learning rates (`f68d5a9`).

@@ -122,8 +122,8 @@ cargo run --release --manifest-path rust/Cargo.toml -p puretd-search --example b
 
 ### C-API & Cross-Engine Fixed-Pool Benchmarks
 
-- **C-API bare forward & self-play:** `c_api/bench_forward.py` and `c_api/puretd_selfplay_neon` (see [c_api/README.md](../c_api/README.md#example)).
-- **Single-core cross-engine suite (PureTD vs GNUbg vs Open Sage vs HedgeHog):** See [experiments/benchmarks/README.md](../experiments/benchmarks/README.md).
+- **C-API bare forward & self-play:** `c_api/bench_forward.py` and `c_api/puretd_selfplay_neon` (see [c_api/README.md](https://github.com/HendrikReh/puretd/blob/main/c_api/README.md#example)).
+- **Single-core cross-engine suite (PureTD vs GNUbg vs Open Sage vs HedgeHog):** See [experiments/benchmarks/README.md](https://github.com/HendrikReh/puretd/blob/main/experiments/benchmarks/README.md).
 - **Luck-adjusted VR H2H & 3-Tier Promotion Gates:** See [Evaluation, Statistical Power & Promotion Gates](evaluation-and-gates.md).
 
 ---
@@ -148,7 +148,7 @@ export GNUBG_CMD=/path/to/gnubg
   --pairs 20 --workers 14 --chunk-pairs 2 --out logs/vr_sanity_20p.npz
 ```
 
-Setup instructions for **HedgeHog** (`libhhagent.so`) and **Open Sage** (`bgsage==2.0.20260907`) live in [third_party_opponents/README.md](../third_party_opponents/README.md).
+Setup instructions for **HedgeHog** (`libhhagent.so`) and **Open Sage** (`bgsage==2.0.20260907`) live in [third_party_opponents/README.md](https://github.com/HendrikReh/puretd/blob/main/third_party_opponents/README.md).
 
 ---
 

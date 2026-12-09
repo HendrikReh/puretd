@@ -47,7 +47,7 @@ Targeted regression suites by subsystem:
 - C-API / movegen / Janowski: `tests/test_c_api.py`, `tests/test_c_collect.py`, `tests/test_janowski_c.py`, `tests/test_movegen_order_stable.py`, `tests/test_tier_b_capi.py`, `tests/test_perf_capi_fixes.py` (`CAPI_FULL=1 CCOLLECT_FULL=1 pytest --slow ...` for full pools).
 - Collector / MLX / distillation: `tests/test_tier_a_collector.py`, `tests/test_tier_a_mlx.py`, `tests/test_tier_b_pipeline.py`, `tests/test_distill.py`, `tests/test_perf_mlx_fixes.py`.
 - Eval / H2H / dashboard: `tests/test_eval_h2h_perf.py`, `tests/test_training_dashboard.py`, `tests/test_perf_eval_fixes.py`.
-- Markdown hygiene: `tests/test_readme_markdown.py` (guards `README.md` and `experiments/**/README.md` against mid-paragraph list markers and indented `#` headings).
+- Markdown hygiene & handbook build: `tests/test_readme_markdown.py` (guards `README.md`, `docs/**/*.md`, and `experiments/**/README.md` against mid-paragraph list markers and indented `#` headings), `zensical build --clean --strict` (via `requirements-docs.txt`), and `bash tools/publish_docs.sh [--dry-run]` to verify and publish the GitHub Pages handbook.
 
 ## Core Domain Invariants
 
