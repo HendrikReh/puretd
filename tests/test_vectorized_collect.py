@@ -284,6 +284,18 @@ class TestGuards:
         with pytest.raises(AssertionError, match="oneply-acting"):
             V.vectorized_collect_worker(tuple(args))
 
+    def test_trainer_refuses_cube_plies(self):
+        from trainer import Trainer
+        net = _net()
+        agent = TDAgent(net, oneply=True, device="cpu")
+        tr = Trainer(agent, lr=1e-6)
+        with pytest.raises(ValueError, match="cube-plies"):
+            tr.train(
+                CubefulMoneyMode(), num_episodes=2, episodes_per_round=2,
+                workers=2, oneply=True, cube_plies=1,
+                vectorized_collect=True,
+            )
+
     def test_trainer_refuses_oneply_acting(self):
         from trainer import Trainer
         net = _net()

@@ -57,7 +57,7 @@ flowchart LR
 | **0-ply** (default) | Sampled single dice roll (`loss floor ~0.004`) | **~4,545 ep/s** (`0.61 h / 10M`) | MLX GPU | Seeding, task transfers (`--warm-start-*`), and Net2Net `--expand` absorption |
 | **1-ply** (`--oneply`) | Exact probability-weighted expectation over all 21 rolls (`loss floor ~0.0001`) | **~185–240 ep/s** (`12–15 h / 10M`) | CPU NEON (~96%) | High-precision refinement and post-ExIt on-policy polish |
 
-> **Important:** Even under `--oneply`, cube-action targets (`is_cube_action=1`) in `train_batch.py` are still computed at 0-ply (`cube_plies=0`). To break both the 1-ply horizon and `cube_plies=0` blindspot, use **Rust Expert Iteration (`label_bank`)** covered in the [Grandmaster Roadmap](grandmaster-roadmap.md).
+> **Important:** By default, cube-action targets (`is_cube_action=1`) in `train_batch.py` are computed at 0-ply (`--cube-plies 0`) even under `--oneply`. For `--game-mode cubeful-money --oneply`, pass `--cube-plies 1` to compute 1-ply cube targets and decisions from the same 21-roll expansion as the checker target (C-API ABI v7; the C and CPU collectors support it, `--vectorized-collect` refuses it). Checker play stays 0-ply. To break the 1-ply horizon itself, use **Rust Expert Iteration (`label_bank`)** covered in the [Grandmaster Roadmap](grandmaster-roadmap.md).
 
 ---
 

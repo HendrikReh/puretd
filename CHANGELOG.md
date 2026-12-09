@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.1.2] — 2026-12-08 (`eedcdbe`, #50)
+
+### Added
+- **Fused 1-ply cube targets (`train_batch.py --cube-plies 1`, `c_api/puretd.c`, `c_api/puretd_collect.c`, `trainer.py`, `puretd/training/threaded_collect.py`):** For `--game-mode cubeful-money --oneply`, cube-action targets and double/take decisions come from a 1-ply expansion instead of 0-ply. The C collector computes the 1-ply cube values, the 1-ply checker target, and the 0-ply checker play from one shared 21-roll expansion with a shared Layer-0 forward. The Python collector matches it within `5e-5` (`tests/test_c_collect.py::test_collect_cubeful_cube_plies_1_parity`). The default stays `--cube-plies 0`; the Control Room composer passes `cube_plies` through for 1-ply cubeful runs (`eedcdbe`).
+
+### Changed
+- **C-API ABI v7 (`c_api/puretd.h`, `c_api/puretd_py.py`, `rust/puretd-sys/src/ffi.rs`):** `bgc_collect_opts` gains a trailing `int cube_plies` field. Rebuild every `libpuretd_*.so` (and `libbgt_*.so`) after upgrading; `puretd_py` refuses v6 libraries.
+- `docs/training-guide.md`, `docs/grandmaster-roadmap.md`, `README.md`, and `AGENTS.md` describe `--cube-plies 1` and ABI v7.
+- Rust workspace crates and the `puretd_rs` package are versioned `0.1.2`.
+
+### Fixed
+- **`--cube-plies 1` with the vectorized collector (`trainer.py`):** `Trainer.train` refuses `cube_plies > 0` with `--vectorized-collect` (including CUDA auto-routing), which computes 0-ply cube targets only, instead of silently ignoring it.
+- **Steering Advisor cube-plies evidence (`tools/dashboard/advisor.py`):** The `cube_plies=0` blindspot card reads the `train_params.cube_plies` value trainers record, falling back to `collect_engine.cube_plies`.
+
 ## [0.1.1] — 2026-12-08 (`2f09b07`..`7166fab`)
 
 ### Fixed
