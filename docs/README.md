@@ -17,24 +17,24 @@ Train self-play RL models (`DMP → cubeless → cubeful / prob5`), run MLX GPU 
 2. **[Grandmaster Roadmap](grandmaster-roadmap.md)** — pushing beyond 0.72 XG++ PR via M4 Pro 16 MiB L2 width scaling (`5L-wide`), 14-core Rust ExIt (`label_bank`), and 4-phase recipes
 3. **[Grandmaster Control Room (Web App)](dashboard.md)** — live SSE telemetry, Steering Advisor diagnostics, Pareto frontier, and Run Composer
 4. **[Evaluation & Promotion Gates](evaluation-and-gates.md)** — luck-adjusted VR H2H, statistical power tables, and Tier 1/2/3 promotion gates
-5. **Research & Recipes:** [From-Scratch 4L Retraining Recipe](../experiments/retraining/README.md) · [Paper Tables & Reproductions](../EXPERIMENTS.md) · [Model Capacity Study](../experiments/capacity/README.md) · [Janowski Experiments](../experiments/janowski/README.md)
+5. **Research & Recipes:** [From-Scratch 4L Retraining Recipe](https://github.com/HendrikReh/puretd/blob/main/experiments/retraining/README.md) · [Paper Tables & Reproductions](https://github.com/HendrikReh/puretd/blob/main/EXPERIMENTS.md) · [Model Capacity Study](https://github.com/HendrikReh/puretd/blob/main/experiments/capacity/README.md) · [Janowski Experiments](https://github.com/HendrikReh/puretd/blob/main/experiments/janowski/README.md)
 
 ### Tester / QA & Benchmark Engineer
 Run fast/slow test tiers, verify 0-ULP determinism and cross-backend parity, preflight third-party opponents, and certify candidate checkpoints.
 1. **[Testing, Parity & QA Guide](testing-guide.md)** — verification matrix, regression suites by subsystem, Rust oracle/match/rollout/3-ply-cube tests, parity bounds, micro-benchmarks, and troubleshooting
 2. **[Evaluation & Promotion Gates](evaluation-and-gates.md)** — statistical power sizing, Tier 1/2/3 gates, GNUbg `1.08.003` anchor, and `.mat` XG++ PR scoring
-3. **Benchmark & Opponent Specs:** [Head-to-Head & VR Methodology](../experiments/head_to_head/README.md) · [Single-Core Compute Benchmarks](../experiments/benchmarks/README.md) · [Third-Party Opponents](../third_party_opponents/README.md)
+3. **Benchmark & Opponent Specs:** [Head-to-Head & VR Methodology](https://github.com/HendrikReh/puretd/blob/main/experiments/head_to_head/README.md) · [Single-Core Compute Benchmarks](https://github.com/HendrikReh/puretd/blob/main/experiments/benchmarks/README.md) · [Third-Party Opponents](https://github.com/HendrikReh/puretd/blob/main/third_party_opponents/README.md)
 
 ### Developer / Engine Contributor
 Understand the architecture across Python, C (`ABI v7`), and Rust (`rust/`), build every target, and follow PureTD's invariants and guardrails.
 1. **[Developer & Architecture Guide](developer-guide.md)** — architecture diagram, complete repository map, build commands, core domain invariants, ABI v7 3-file lockstep, L2/threading guardrails, and extension guide
 2. **[Testing, Parity & QA Guide](testing-guide.md)** — targeted regression suites and parity bounds
-3. **Low-Level Specs:** [C API Reference (`libpuretd`)](../c_api/README.md) · [Rust Analysis Engine Plan](../experiments/rust_nply/PLAN.md) · [Changelog](../CHANGELOG.md) · [Agent Repo Rules (`AGENTS.md`)](../AGENTS.md)
+3. **Low-Level Specs:** [C API Reference (`libpuretd`)](https://github.com/HendrikReh/puretd/blob/main/c_api/README.md) · [Rust Analysis Engine Plan](https://github.com/HendrikReh/puretd/blob/main/experiments/rust_nply/PLAN.md) · [Changelog](https://github.com/HendrikReh/puretd/blob/main/CHANGELOG.md) · [Agent Repo Rules (`AGENTS.md`)](https://github.com/HendrikReh/puretd/blob/main/AGENTS.md)
 
 ### App Integrator / Embedder
 Embed PureTD into a native desktop study app (such as NeonDojo), a Python analysis tool, or a C/C++ program.
 1. **[Integration & Embedding Guide](integration-guide.md)** — choosing Rust crates vs `puretd_rs` vs `libpuretd`, zero-torch `BGNV v2` & bearoff packaging, Rust/Python/C code snippets, presets, `CancelToken`, M4 Pro latency budgets, and NeonDojo deployment checklist
-2. **Binding References:** [PyO3 Harness (`rust/puretd-py`)](../rust/puretd-py/README.md) · [C API Reference (`c_api`)](../c_api/README.md) · [Rust Analysis Engine Plan](../experiments/rust_nply/PLAN.md)
+2. **Binding References:** [PyO3 Harness (`rust/puretd-py`)](https://github.com/HendrikReh/puretd/blob/main/rust/puretd-py/README.md) · [C API Reference (`c_api`)](https://github.com/HendrikReh/puretd/blob/main/c_api/README.md) · [Rust Analysis Engine Plan](https://github.com/HendrikReh/puretd/blob/main/experiments/rust_nply/PLAN.md)
 
 ---
 
@@ -55,11 +55,11 @@ Embed PureTD into a native desktop study app (such as NeonDojo), a Python analys
 
 ## Subsystem & Research References
 
-- **[Repository README](../README.md)** — project overview, model leaderboard, and role-based quick navigation
-- **[Changelog](../CHANGELOG.md)** — release history, ABI updates, and Apple Silicon performance milestones
-- **[C API Reference](../c_api/README.md)** — `libpuretd` backends (`neon`, `cblas`, `simd`, `torch`, `ref`), ABI v7, Prob5Jan, VR dice luck, and encoders
-- **[PyO3 Harness (`puretd_rs`)](../rust/puretd-py/README.md)** — localized Python bindings to the Rust engine for `play_models.py` and `variance.py`
-- **[Rust Analysis Engine Spec](../experiments/rust_nply/PLAN.md)** — `W`/`V` expectimax recursion, match play, VR rollouts, and Phase 6 3-ply cube design
-- **[From-Scratch Retraining Recipe](../experiments/retraining/README.md)** — full `DMP → cubeless → cubeful / prob5` 4L training curriculum
-- **[Paper Experiments (`EXPERIMENTS.md`)](../EXPERIMENTS.md)** — mapping from paper tables to scripts, commands, and committed results
-- **[Third-Party Opponents](../third_party_opponents/README.md)** — GNUbg 1.08.003, HedgeHog, and Open Sage adapter setup
+- **[Repository README](https://github.com/HendrikReh/puretd/blob/main/README.md)** — project overview, model leaderboard, and role-based quick navigation
+- **[Changelog](https://github.com/HendrikReh/puretd/blob/main/CHANGELOG.md)** — release history, ABI updates, and Apple Silicon performance milestones
+- **[C API Reference](https://github.com/HendrikReh/puretd/blob/main/c_api/README.md)** — `libpuretd` backends (`neon`, `cblas`, `simd`, `torch`, `ref`), ABI v7, Prob5Jan, VR dice luck, and encoders
+- **[PyO3 Harness (`puretd_rs`)](https://github.com/HendrikReh/puretd/blob/main/rust/puretd-py/README.md)** — localized Python bindings to the Rust engine for `play_models.py` and `variance.py`
+- **[Rust Analysis Engine Spec](https://github.com/HendrikReh/puretd/blob/main/experiments/rust_nply/PLAN.md)** — `W`/`V` expectimax recursion, match play, VR rollouts, and Phase 6 3-ply cube design
+- **[From-Scratch Retraining Recipe](https://github.com/HendrikReh/puretd/blob/main/experiments/retraining/README.md)** — full `DMP → cubeless → cubeful / prob5` 4L training curriculum
+- **[Paper Experiments (`EXPERIMENTS.md`)](https://github.com/HendrikReh/puretd/blob/main/EXPERIMENTS.md)** — mapping from paper tables to scripts, commands, and committed results
+- **[Third-Party Opponents](https://github.com/HendrikReh/puretd/blob/main/third_party_opponents/README.md)** — GNUbg 1.08.003, HedgeHog, and Open Sage adapter setup

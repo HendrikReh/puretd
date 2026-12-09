@@ -79,7 +79,7 @@ flowchart TD
 |---|---|
 | `c_engine/` | Fast C move generator (`bg_engine.c`, 32-byte `CompactBoard` + bitmask DFS, LUT+NEON `encode_state`) and 2-ply C reference (`bg_nply.c`, links Accelerate on macOS) |
 | `c_inference/` | Minimal C weight loader and forward pass (`nn_eval.c/h`, `prob5` supported) |
-| `c_api/` | `libpuretd_<backend>.so` (`puretd.h`, `puretd.c`, `puretd_collect.c`, `puretd_janowski.c`, `puretd_py.py`): 0/1-ply checker & cube play, VR dice luck, self-play collectors (`neon`, `cblas`, `simd`, `torch`, `ref`). See [c_api/README.md](../c_api/README.md) |
+| `c_api/` | `libpuretd_<backend>.so` (`puretd.h`, `puretd.c`, `puretd_collect.c`, `puretd_janowski.c`, `puretd_py.py`): 0/1-ply checker & cube play, VR dice luck, self-play collectors (`neon`, `cblas`, `simd`, `torch`, `ref`). See [c_api/README.md](https://github.com/HendrikReh/puretd/blob/main/c_api/README.md) |
 
 ### Rust Analysis & ExIt Engine (`rust/`)
 
@@ -89,7 +89,7 @@ flowchart TD
 | `rust/puretd-nn/` | Format-2 `BGNV` loader (tiled 4×4 NEON pack), 0-ULP batch-invariant sparse/dense NEON kernels (`MR=3` cube Layer-0 sharing, adaptive L2 chunks up to `1024`-wide), `EvalScratch`, integer `prob5` board sanity masking |
 | `rust/puretd-search/` | Pure-Rust analysis engine split into `expectimax/` (0–2 ply `W`/`V` search, `Analysis3PlyCube`, transposition caches), `match_play/` (`prob5` + Kazaross-XG2 MET + recursive match Janowski), `bearoff/` (mmapped `BGBO v1` lookup), and `rollout/` (14-core lockstep micro-batched VR rollouts & `vr_match.rs`), plus examples (`build_bearoff`, `label_bank`, `bench_2ply`, `bench_rollout`, `bench_phase6_3ply`) |
 | `rust/puretd-capi-neon/` | C-ABI `staticlib` bridging `puretd-nn` into `c_api/backend_neon.c` (`libpuretd_neon.so`) with process-wide `Arc<Model>` L2 sharing |
-| `rust/puretd-py/` | Localized PyO3/maturin Python harness (`puretd_rs`), intentionally excluded from `rust/Cargo.toml` workspace members. See [rust/puretd-py/README.md](../rust/puretd-py/README.md) |
+| `rust/puretd-py/` | Localized PyO3/maturin Python harness (`puretd_rs`), intentionally excluded from `rust/Cargo.toml` workspace members. See [rust/puretd-py/README.md](https://github.com/HendrikReh/puretd/blob/main/rust/puretd-py/README.md) |
 
 ### Tools, Control Room, Third-Party & Experiments
 
@@ -97,7 +97,7 @@ flowchart TD
 |---|---|
 | `tools/training_dashboard.py`, `tools/dashboard/` | Zero-dependency local Grandmaster Control Room web app (`server.py`, `registry.py`, `runner.py`, `advisor.py`, `static/`) |
 | `tools/` | `export_bgnv_stdlib.py` (zero-torch exporter), `collect_positions.py`, `distill.py`, `average_checkpoints.py`, `metrics_log.py`, `describe_model.py`, `analyze_xg_results.py`, `gpu_eval_server_validity.py` |
-| `third_party_opponents/` | Opponent adapters for GNUbg 1.08.003 (`gnubg-ext`), HedgeHog, and Open Sage (`bgsage`). See [third_party_opponents/README.md](../third_party_opponents/README.md) |
+| `third_party_opponents/` | Opponent adapters for GNUbg 1.08.003 (`gnubg-ext`), HedgeHog, and Open Sage (`bgsage`). See [third_party_opponents/README.md](https://github.com/HendrikReh/puretd/blob/main/third_party_opponents/README.md) |
 | `experiments/` | Head-to-head VR runner (`head_to_head/variance.py`, `run.py`), compute benchmarks (`benchmarks/`), retraining recipe (`retraining/`), Rust engine design spec (`rust_nply/PLAN.md`), capacity & Janowski studies |
 | `best_models/` | Tracked curated `.pt` baseline checkpoints (`experimental/`, `history/`, `small_models/`) |
 | `working_models/`, `models/`, `local-exports/`, `logs/`, `runs/` | Gitignored scratch checkpoints, exported `.bin`/bearoff files, and telemetry logs |
@@ -206,11 +206,11 @@ Every C, Rust, and Python module must preserve these invariants:
 |---|---|---|
 | **Add or edit a C-API function / collector option** | `c_api/puretd.h`, `puretd.c` / `puretd_collect.c`, `puretd_py.py`, `rust/puretd-sys/src/ffi.rs` (bump ABI version if public struct/signature changes) | `bash c_api/build.sh neon cblas ref` + `pytest tests/test_c_api.py tests/test_c_collect.py tests/test_tier_b_capi.py` + `cargo test --release --manifest-path rust/Cargo.toml` |
 | **Add a base feature encoder** | `encoding.py` + one row in `BGC_BASES` (`c_api/puretd.c`) with bit-exact C encode function; `cubeful_<name>` follows automatically | `tests/test_c_api_encoder.py` + `tests/test_c_collect.py` |
-| **Modify Rust search, match play, or rollouts** | `rust/puretd-search/src/{expectimax,match_play,bearoff,rollout}/` + [experiments/rust_nply/PLAN.md](../experiments/rust_nply/PLAN.md) | `cargo test --release --manifest-path rust/Cargo.toml` + `tests/test_rust_py.py` |
+| **Modify Rust search, match play, or rollouts** | `rust/puretd-search/src/{expectimax,match_play,bearoff,rollout}/` + [experiments/rust_nply/PLAN.md](https://github.com/HendrikReh/puretd/blob/main/experiments/rust_nply/PLAN.md) | `cargo test --release --manifest-path rust/Cargo.toml` + `tests/test_rust_py.py` |
 | **Modify MLX trainer or threaded collector** | `puretd/training/{mlx_trainer,threaded_collect}.py`, `train_batch.py`, `train_prob5.py`, `tools/distill.py` | `pytest tests/test_apple_silicon_pipeline.py tests/test_tier_a_mlx.py tests/test_tier_a_collector.py tests/test_perf_mlx_fixes.py` |
 | **Extend Control Room dashboard** | `tools/dashboard/{registry,runner,advisor,server}.py` and `tools/dashboard/static/` | `pytest tests/test_training_dashboard.py` |
-| **Update docs or READMEs** | Keep `README.md` 9-column model table intact (`tools/dashboard/registry.py` parses it) and avoid mid-paragraph list markers or 1–3 space indented `#` | `pytest tests/test_readme_markdown.py tests/test_training_dashboard.py` |
+| **Update docs or publish the handbook** | Keep `README.md` 9-column model table intact (`tools/dashboard/registry.py` parses it) and use GitHub URLs for files outside `docs/` | `pytest tests/test_readme_markdown.py` + `bash tools/publish_docs.sh --dry-run` (or `bash tools/publish_docs.sh` to publish to GitHub Pages) |
 
 ---
 
-**Next:** Verify your changes using the **[Testing & QA Guide](testing-guide.md)**, or dive into the low-level specs in **[c_api/README.md](../c_api/README.md)** and **[experiments/rust_nply/PLAN.md](../experiments/rust_nply/PLAN.md)**.
+**Next:** Verify your changes using the **[Testing & QA Guide](testing-guide.md)**, or dive into the low-level specs in **[c_api/README.md](https://github.com/HendrikReh/puretd/blob/main/c_api/README.md)** and **[experiments/rust_nply/PLAN.md](https://github.com/HendrikReh/puretd/blob/main/experiments/rust_nply/PLAN.md)**.

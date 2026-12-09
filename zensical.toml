@@ -1,0 +1,88 @@
+[project]
+site_name = "PureTD Documentation"
+site_description = "Self-play reinforcement learning backgammon engine, Apple Silicon Rust analysis suite, and Grandmaster Control Room."
+site_url = "https://hendrikreh.github.io/puretd/"
+repo_url = "https://github.com/HendrikReh/puretd"
+repo_name = "HendrikReh/puretd"
+edit_uri = "edit/main/docs/"
+copyright = "PureTD is licensed under MIT."
+
+docs_dir = "docs"
+site_dir = "site"
+use_directory_urls = true
+
+nav = [
+  { "NeonDojo manual" = "https://hendrikreh.github.io/neondojo/" },
+  { "NeonGammon manual" = "https://hendrikreh.github.io/neongammon/" },
+  { "PureTD manual" = "README.md" },
+  { "New Users" = [
+    { "Getting Started" = "getting-started.md" },
+    { "Grandmaster Control Room" = "dashboard.md" },
+  ] },
+  { "Data Scientists & Researchers" = [
+    { "Training Guide" = "training-guide.md" },
+    { "Grandmaster Roadmap" = "grandmaster-roadmap.md" },
+  ] },
+  { "Testers & QA" = [
+    { "Testing, Parity & QA Guide" = "testing-guide.md" },
+    { "Evaluation & Promotion Gates" = "evaluation-and-gates.md" },
+  ] },
+  { "Developers & Integrators" = [
+    { "Developer & Architecture Guide" = "developer-guide.md" },
+    { "Integration & Embedding Guide" = "integration-guide.md" },
+  ] },
+]
+
+[project.validation]
+invalid_links = true
+invalid_link_anchors = true
+
+[project.theme]
+variant = "classic"
+custom_dir = "docs-theme"
+logo = "assets/neondojo-logo.svg"
+favicon = "assets/neondojo-logo.svg"
+features = [
+  "navigation.sections",
+  "navigation.top",
+  "navigation.footer",
+  "search.highlight",
+  "content.code.copy",
+  "content.action.edit",
+  "toc.follow",
+]
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: light)"
+scheme = "default"
+primary = "indigo"
+accent = "pink"
+toggle.icon = "material/weather-night"
+toggle.name = "Switch to dark mode"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: dark)"
+scheme = "slate"
+primary = "indigo"
+accent = "pink"
+toggle.icon = "material/weather-sunny"
+toggle.name = "Switch to light mode"
+
+[project.markdown_extensions]
+tables = {}
+admonition = {}
+attr_list = {}
+md_in_html = {}
+footnotes = {}
+# Keep the published heading anchors aligned with their GitHub counterparts.
+toc.permalink = true
+toc.slugify.object = "pymdownx.slugs.slugify"
+toc.slugify.kwds.case = "lower"
+"pymdownx.highlight" = {}
+"pymdownx.inlinehilite" = {}
+"pymdownx.details" = {}
+
+[[project.markdown_extensions."pymdownx.superfences".custom_fences]]
+name = "mermaid"
+class = "mermaid"
+format = "pymdownx.superfences.fence_code_format"

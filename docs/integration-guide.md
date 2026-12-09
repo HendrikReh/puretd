@@ -153,7 +153,7 @@ let match_cube = match_engine.analyze_match_cube(
 
 ### Full Analysis & Rollouts (`puretd_rs.RustAgent`)
 
-Build the localized PyO3 package once (`(cd rust/puretd-py && maturin develop --release)` — works with or without PyTorch). Full API reference: [rust/puretd-py/README.md](../rust/puretd-py/README.md).
+Build the localized PyO3 package once (`(cd rust/puretd-py && maturin develop --release)` — works with or without PyTorch). Full API reference: [rust/puretd-py/README.md](https://github.com/HendrikReh/puretd/blob/main/rust/puretd-py/README.md).
 
 ```python
 from backgammon_engine import BoardState
@@ -200,7 +200,7 @@ bgc_engine *e = bgc_open_ex("local-exports/cubeful_money_512_512_256_256.bin", e
 /* Check bgc_abi_version() == BGC_ABI_VERSION (7) when loading dynamically. */
 ```
 
-See [c_api/README.md](../c_api/README.md) for the complete C API table, Prob5Jan setup, and `example_selfplay.c`.
+See [c_api/README.md](https://github.com/HendrikReh/puretd/blob/main/c_api/README.md) for the complete C API table, Prob5Jan setup, and `example_selfplay.c`.
 
 ---
 

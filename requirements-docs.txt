@@ -1,0 +1,3 @@
+# Documentation site (GitHub Pages). Build locally with:
+#   python -m pip install -r requirements-docs.txt && zensical build --clean --strict
+zensical==0.1.4
