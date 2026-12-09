@@ -26,8 +26,7 @@ each linked to a temp name and renamed into place.
 `play_models.py`, `experiments/head_to_head/run.py` and the trainers build
 the library they need on demand (`puretd_py.ensure_lib`, one NOTE).
 
-ABI: `BGC_ABI_VERSION` (`puretd.h`) equals `puretd_py.ABI_VERSION`; bump
-both on any public struct or signature change. `ensure_lib` rebuilds a
+ABI (currently **v7**): `BGC_ABI_VERSION` (`c_api/puretd.h`), `puretd_py.ABI_VERSION` (`c_api/puretd_py.py`), and `BGC_ABI_VERSION` (`rust/puretd-sys/src/ffi.rs`) must stay equal; bump all three on any public struct or signature change. `ensure_lib` rebuilds a
 library whose `puretd-abi:<v>` tag differs (`--c-api` refuses it instead,
 naming the rebuild); `load_lib` refuses one whose `bgc_abi_version()` or
 `bgc_struct_sizes()` differ from the ctypes declarations.
@@ -79,7 +78,9 @@ generation, selection, cube logic and the game loop are shared (`puretd.c`).
 | `bgc_rng_*` | `random.Random(seed)`-compatible MT19937 |
 | `bgc_play_game(white, black, opts, rng, res, rec, ctx)` | one cubeful or cubeless game, optional per-decision callback |
 | `bgc_play_game_vr(...)` | money game plus a centered dice-luck sum in actual points, with unchanged play and RNG |
-| `bgc_collect(e, opts, seed, n, enc, tgt, cap, &n_discarded)` | `trainer.collect_episode` samples of `n` self-play episodes (dmp, cubeless money, cubeful money; 0-ply or 1-ply targets, 0-ply play, argmin), one `random.Random(seed)` stream; -2 when `cap` rows do not fit (replay the seed); -3 (`BGC_COLLECT_UNSUPPORTED`) for an encoder without a C collector |
+| `bgc_prewarm_memory` / `bgc_reload_version` | zero-disk O(1) version-keyed weight preload & swap across threaded collectors (`MemoryWeights`) |
+| `bgc_collect(e, opts, seed, n, enc, tgt, cap, &n_discarded)` | `trainer.collect_episode` samples of `n` self-play episodes (dmp, cubeless money, cubeful money; 0-ply or 1-ply targets, optional fused `cube_plies = 1` in ABI v7, 0-ply play, argmin), one `random.Random(seed)` stream; -2 when `cap` rows do not fit (replay the seed); -3 (`BGC_COLLECT_UNSUPPORTED`) for an encoder without a C collector |
+| `bgc_collect_batched` / `bgc_collect_shared_counter` | lockstep multi-game 0-ply batched collector (`cblas`/`neon`) and cross-thread atomic work-stealing collector with optional direct arena packing |
 | `bgc_bench_checker` / `bgc_bench_cube` / `bgc_bench_selfplay` | benchmark loops timed inside C |
 
 | kind | net | NULL cube |

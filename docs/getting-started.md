@@ -1,15 +1,18 @@
-# Getting Started on Apple Silicon (macOS)
+# Getting Started with PureTD
 
-This guide gets PureTD installed, compiled, and running on an Apple Silicon Mac (M1/M2/M3/M4; timings assume a Mac mini M4 Pro with 10P + 4E cores and 64 GB RAM) in under 5 minutes.
+This guide gets PureTD installed, compiled, and running on an Apple Silicon Mac (M1/M2/M3/M4; timings assume a Mac mini M4 Pro with 10P + 4E cores and 64 GB RAM) in under 5 minutes, with a quick Linux/x86-64/CUDA note at the end.
+
+> **Looking for a deeper role-specific guide?** Browse the **[Documentation Hub](README.md)** for the [Training Guide](training-guide.md) (data scientists), [Testing & QA Guide](testing-guide.md) (testers), [Developer Guide](developer-guide.md) (contributors), or [Integration Guide](integration-guide.md) (app embedders).
 
 ## Table of Contents
 
 1. [Prerequisites](#1-prerequisites)
-2. [One-Time Environment Setup](#2-one-time-environment-setup)
-3. [Your First 2-Minute Training Run](#3-your-first-2-minute-training-run)
+2. [One-Time Environment Setup (Apple Silicon)](#2-one-time-environment-setup-apple-silicon)
+3. [Smoke-Test Play & Your First 2-Minute Training Run](#3-smoke-test-play--your-first-2-minute-training-run)
 4. [Reading the Training Output](#4-reading-the-training-output)
 5. [Launching the Live Control Room Web App](#5-launching-the-live-control-room-web-app)
-6. [Common Issues & Quick Fixes](#6-common-issues--quick-fixes)
+6. [Linux / x86-64 / CUDA Quick Setup](#6-linux--x86-64--cuda-quick-setup)
+7. [Common Issues & Quick Fixes](#7-common-issues--quick-fixes)
 
 ---
 
@@ -22,7 +25,7 @@ This guide gets PureTD installed, compiled, and running on an Apple Silicon Mac 
 
 ---
 
-## 2. One-Time Environment Setup
+## 2. One-Time Environment Setup (Apple Silicon)
 
 Run these commands once from the repository root:
 
@@ -31,8 +34,8 @@ Run these commands once from the repository root:
 uv venv --python python3 .venv
 uv pip install --python .venv/bin/python numpy pytest torch mlx
 
-# 2. Build the Apple Silicon NEON C-API collector (~15 s first time, <1 s incremental)
-bash c_api/build.sh neon
+# 2. Build the Apple Silicon NEON, Accelerate AMX, and scalar C-API backends (ABI v7)
+bash c_api/build.sh neon cblas ref
 
 # 3. Export curated checkpoints to BGNV v2 binaries (including experimental 5L teachers)
 python3 tools/export_bgnv_stdlib.py --all
@@ -48,14 +51,27 @@ cargo build --release --manifest-path rust/Cargo.toml -p puretd-search --example
 ```
 
 When the tests pass, your Mac has:
-- **`neon` C-API collector** (`41×–74×` faster self-play collection than scalar C, auto-selected on `arm64`),
-- **In-process 14-core dynamic-chunked threading** (`puretd/training/threaded_collect.py`, sharing one `Arc<Model>` in M4 Pro's 16 MB L2 cache),
+- **`neon` & `cblas` C-API collectors (ABI v7):** `neon` delivers `41×–74×` faster 0-ULP self-play than scalar `ref` (auto-selected on `arm64`), and `cblas` accelerates wide `768`/`1024` batches via Apple Accelerate AMX/SME,
+- **In-process threaded collection** (`puretd/training/threaded_collect.py`, sharing one `Arc<Model>` in M4 Pro's 16 MiB P-cluster L2 cache),
 - **Compiled MLX Metal GPU training** (`--device mlx`), and
 - **Native Rust 2-ply / 3-ply-cube / 14-core VR rollout engine** (`rust/puretd-search`).
 
 ---
 
-## 3. Your First 2-Minute Training Run
+## 3. Smoke-Test Play & Your First 2-Minute Training Run
+
+### A. Quick 15-Second Model-vs-Model Evaluation
+
+Play the experimental 5L cubeful model against the production 4L model for 500 paired-dice games using the native `neon` C API:
+
+```bash
+.venv/bin/python play_models.py --game-mode cubeful-money --jacoby --paired-dice \
+  --model1 best_models/experimental/cubeful_money_768_768_256_256_256.pt \
+  --model2 best_models/cubeful_money_512_512_256_256.pt \
+  --games 500 --workers 14
+```
+
+### B. Your First 2-Minute Training Run
 
 Before running multi-hour production jobs, train a tiny 1-layer `[80]` DMP network from random weights and watch it climb past 95% win rate against a random player in ~30 seconds:
 
@@ -123,17 +139,39 @@ See the **[Grandmaster Control Room Guide](dashboard.md)** for a full walkthroug
 
 ---
 
-## 6. Common Issues & Quick Fixes
+## 6. Linux / x86-64 / CUDA Quick Setup
+
+Upstream PureTD scripts and the AVX2/AVX-512 `simd` C API continue to run on Linux / x86-64:
+
+```bash
+python3 -m venv .venv        # Python 3.10–3.13 (required for gnubg-nn wheels)
+. .venv/bin/activate
+pip install -r requirements.txt
+bash c_api/build.sh ref simd
+
+# Evaluate 4L cubeful vs GNU Backgammon 1.08
+python play_models.py --model1 best_models/cubeful_money_512_512_256_256.pt \
+  --model2 gnubg-ext --plies 0 --games 1000 --game-mode cubeful-money --jacoby
+```
+
+---
+
+## 7. Common Issues & Quick Fixes
 
 | Symptom | Likely Cause | Fix |
 |---|---|---|
+| `C API ABI 6, this module expects 7` | Stale `libpuretd_*.so` built before ABI v7 | Rebuild via `bash c_api/build.sh neon cblas ref`. |
 | `recent batch loss nan` | `--lr` too high (especially on linear `equity` nets) | Resume from the last healthy checkpoint with lower `--lr` and `--grad-clip 1.0`. |
-| `falling back to the Python collector` | `libpuretd_neon.so` missing, or used `--boltzmann-temp` / `--oneply-acting` | Rebuild via `bash c_api/build.sh neon`; avoid `--boltzmann-temp` and `--oneply-acting` in TD runs. |
+| `falling back to the Python collector` | `libpuretd_neon.so` missing, or used `--boltzmann-temp` / `--oneply-acting` | Rebuild via `bash c_api/build.sh neon cblas ref`; avoid `--boltzmann-temp` and `--oneply-acting` in TD runs. |
 | `--device mlx` Metal error | Running inside a headless SSH session or restricted sandbox | Run from a normal macOS Terminal session, or fall back to `--device cpu`. |
-| Slow 5L 1-ply tail latency | M4 Pro E-cores stuck on large chunks at round end | Set `BG_COLLECT_CHUNK_EPS=4` (applied automatically by the Dashboard Composer). |
-| `gnubg-ext` binary not found | GNUbg is missing from the executable search path or `GNUBG_CMD` points to a missing executable | Check `command -v gnubg`. Add the installation’s bin directory to `PATH` or set `GNUBG_CMD` to the executable’s absolute path. |
+| Slow 5L 1-ply tail latency | M4 Pro E-cores stuck on large chunks at round end, or L2 spill on `> 3 MB` nets | Set `BG_COLLECT_CHUNK_EPS=4` and prefer `--workers 10` (P-cores) for wide 5L nets. |
+| `gnubg-ext` binary not found | GNUbg is missing from `PATH` or `GNUBG_CMD` points to a missing executable | Check `command -v gnubg`. Add its bin directory to `PATH` or set `GNUBG_CMD` to its absolute path. |
 | `ERROR: --resume and --hidden` | `--resume` inherits the saved checkpoint's shape | Omit `--hidden` when resuming; use `--expand` or `--expand-depth` to grow the network. |
 
 ---
 
-**Next:** Read the **[Training Guide](training-guide.md)** to master model types, learning rates, SWA, and seamless interruption/resume, or jump straight to the **[Grandmaster Roadmap](grandmaster-roadmap.md)**.
+**Next steps by role:**
+
+- **Training models?** Read the **[Training Guide](training-guide.md)** or **[Grandmaster Roadmap](grandmaster-roadmap.md)**.
+- **Running tests & benchmarks?** Read the **[Testing, Parity & QA Guide](testing-guide.md)**.
+- **Contributing code or embedding the engine?** Read the **[Developer Guide](developer-guide.md)** or **[Integration Guide](integration-guide.md)**.

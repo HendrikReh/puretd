@@ -56,8 +56,9 @@ flowchart LR
 |---|---|---:|---|---|
 | **0-ply** (default) | Sampled single dice roll (`loss floor ~0.004`) | **~4,545 ep/s** (`0.61 h / 10M`) | MLX GPU | Seeding, task transfers (`--warm-start-*`), and Net2Net `--expand` absorption |
 | **1-ply** (`--oneply`) | Exact probability-weighted expectation over all 21 rolls (`loss floor ~0.0001`) | **~185–240 ep/s** (`12–15 h / 10M`) | CPU NEON (~96%) | High-precision refinement and post-ExIt on-policy polish |
+| **1-ply + fused cube** (`--oneply --cube-plies 1`, ABI v7) | Exact 21-roll expectation for **both** checker and cube-phase (`is_cube_action=1`) targets & decisions | Shared 21-dice expansion (cubeful-money only) | CPU NEON | Addressing the `cube_plies=0` blindspot on-policy during cubeful 1-ply training |
 
-> **Important:** By default, cube-action targets (`is_cube_action=1`) in `train_batch.py` are computed at 0-ply (`--cube-plies 0`) even under `--oneply`. For `--game-mode cubeful-money --oneply`, pass `--cube-plies 1` to compute 1-ply cube targets and decisions from the same 21-roll expansion as the checker target (C-API ABI v7; the C and CPU collectors support it, `--vectorized-collect` refuses it). Checker play stays 0-ply. To break the 1-ply horizon itself, use **Rust Expert Iteration (`label_bank`)** covered in the [Grandmaster Roadmap](grandmaster-roadmap.md).
+> **Cube lookahead & Expert Iteration:** By default, cube-action targets (`is_cube_action=1`) in `train_batch.py` are computed at 0-ply (`--cube-plies 0`) even under `--oneply`. For `--game-mode cubeful-money --oneply`, pass **`--cube-plies 1`** (C-API ABI v7; supported by the C and CPU collectors, refused by `--vectorized-collect`) to compute fused 1-ply cube targets and decisions from the same 21-roll expansion as the checker target while checker play stays 0-ply. To push past the 1-ply horizon altogether (2-ply / 3-ply cube / VR rollouts), use **Rust Expert Iteration (`label_bank`)** covered in the [Grandmaster Roadmap](grandmaster-roadmap.md).
 
 ---
 
@@ -85,11 +86,13 @@ caffeinate -i env BG_ROUND_TIMING=1 BG_COLLECT_CHUNK_EPS=4 .venv/bin/python trai
   --resume best_models/experimental/cubeful_money_768_768_256_256_256.pt --oneply \
   --num-episodes 15000000 --episodes-per-round 4000 --batch-size 256 \
   --lr 8e-6 --end-lr 1.5e-7 --grad-clip 1.0 \
-  --workers 14 --device mlx --pipeline-collect \
+  --workers 10 --device mlx --pipeline-collect \
   --save-every 2000000 --save-every-minutes 15 --auto-resume \
   --metrics-log runs/cf_5l_1ply/metrics.jsonl \
   --save working_models/cf_5l_1ply.pt
 ```
+
+*(Add `--cube-plies 1` to enable fused on-policy 1-ply cube Bellman targets and decisions during cubeful 1-ply refinement.)*
 
 ### Prob5 (`train_prob5.py`) — 1-Ply Refinement
 
@@ -98,11 +101,13 @@ caffeinate -i env BG_ROUND_TIMING=1 BG_COLLECT_CHUNK_EPS=4 .venv/bin/python trai
   --resume best_models/experimental/cubeless_prob5_768_768_256_256_256.pt --oneply \
   --num-episodes 15000000 --episodes-per-round 4000 --batch-size 256 \
   --lr 6e-5 --end-lr 1e-6 --grad-clip 1.0 \
-  --workers 14 --device mlx --pipeline-collect \
+  --workers 10 --device mlx --pipeline-collect \
   --save-every 2000000 --save-every-minutes 15 --auto-resume \
   --metrics-log runs/p5_5l_1ply/metrics.jsonl \
   --save working_models/p5_5l_1ply.pt
 ```
+
+> **M4 Pro L2 Worker Sizing:** Use `--workers 14` (`10P + 4E`) for `<= 2.5 MB` `neon` models (`4L`), and prefer **`--workers 9` or `10`** (P-cores only) for `> 3 MB` wide models (`5L`/`5L-wide`/`1024`) or `--c-collect-backend cblas` so hot weights stay inside the 16 MiB P-cluster L2 cache instead of thrashing the 4 MiB E-cluster L2.
 
 ---
 
@@ -119,7 +124,11 @@ caffeinate -i env BG_ROUND_TIMING=1 BG_COLLECT_CHUNK_EPS=4 .venv/bin/python trai
 | `--grad-clip` | `1.0` | Global gradient norm clip (supported in both `train_batch.py` and `train_prob5.py`, PyTorch + MLX) |
 | `--warmup-cycles` | `20` on transfers, `0` otherwise | Ramps LR `0.1× → 1.0×` over the first 20 rounds after adding a fresh head or cube columns |
 | `--expand` / `--expand-depth` | Function-preserving Net2Net | Grow width (`--expand PATH --hidden ...`) or append a square layer (`--expand-depth PATH --expand-depth-eps 1e-4`) |
-| `--workers 14 --device mlx --pipeline-collect` | Always ON on M4 Pro | 14-thread NEON collection overlapped with compiled MLX Metal GPU training |
+| `--workers 14 --device mlx --pipeline-collect` | `14` (`4L`), `9–10` (`5L+`/`cblas`) | In-process threaded C collection overlapped with compiled MLX Metal GPU training |
+| `--cube-plies {0,1}` | `0` (default) | Cubeful `--oneply` only (ABI v7): `1` enables fused 1-ply cube Bellman targets & decisions from the shared 21-dice expansion |
+| `--c-collect-backend {neon,cblas,simd,torch,ref}` | `neon` on arm64 | Choose C-API collector backend (`cblas` uses Apple Accelerate AMX/SME with auto `--collect-batch-games 32` in 0-ply for wide `768`/`1024` nets) |
+| `--epochs-per-round` / `--amp-bf16` | `1` / off *(opt-in)* | Extra epochs per round or BF16 MLX matmuls (FP32 master weights, loss & Adam) for higher GPU utilization |
+| `--replay-rounds` / `--online-swa-tail` | `1` / `0` *(opt-in, `train_prob5.py`)* | FIFO multi-round replay window and online tail-weight averaging |
 | `--save-every` / `--save-every-minutes` | `2000000` / `15` | Episode checkpoints + time-based atomic `.resume.pt` autosave |
 | `--auto-resume` / `--resume-state PATH` | Always ON for long runs | Seamlessly restores weights + Adam moments + exact LR curve after any interruption |
 | `--metrics-log PATH` | `runs/<id>/metrics.jsonl` | Structured JSONL telemetry streamed live by the [Control Room Web App](dashboard.md) |
@@ -206,9 +215,12 @@ To train directly on Rust 2-ply / 3-ply-cube / VR-rollout ExIt banks (`label_ban
 | Variable | Effect |
 |---|---|
 | `BG_ROUND_TIMING=1` | Prints `collect Xs train Ys` on every round |
+| `BG_ROUND_PHASES=1` | Prints granular MLX phase timings (`compact`, `mx_copy`, `mx_gather`, `mx_steps`) |
 | `BG_COLLECT_CHUNK_EPS=4` | Smaller dynamic chunks for 5L+ 1-ply runs so M4 Pro E-cores never stall the tail |
 | `BG_COLLECT_THREADS=0` | Disables in-process threading and falls back to multiprocessing (use `--workers 10`) |
-| `BG_MLX_EVAL_EVERY=16` | MLX batches queued before syncing GPU to host |
+| `BG_MLX_SUPERSTEP_K=8` | Number of compiled Adam steps fused into each MLX Metal super-step |
+| `BG_MLX_CACHE_LIMIT_MB` | Caps MLX Metal allocator cache size (MiB) |
+| `VECLIB_MAXIMUM_THREADS=1` | Pins Apple Accelerate threading in multi-worker Python scripts (set alongside `OMP_NUM_THREADS=1`) |
 | `BG_METRICS_LOG=PATH` | Sets the default JSONL telemetry log path when `--metrics-log` is omitted |
 
 ### Concise Glossary

@@ -74,10 +74,13 @@ Targeted regression suites by subsystem:
 
 | When working on… | Read |
 |---|---|
-| Repo overview, current `best_models/` benchmarks, quick-start commands | [README.md](README.md) |
-| Release history, ABI v6 & Apple Silicon performance milestones | [CHANGELOG.md](CHANGELOG.md) |
-| Documentation sitemap & Apple Silicon setup | [docs/README.md](docs/README.md) · [docs/getting-started.md](docs/getting-started.md) |
-| Apple Silicon training (`train_batch.py`, `train_prob5.py`, `--device mlx`, `--auto-resume`, SWA, `distill.py`) | [docs/training-guide.md](docs/training-guide.md) |
+| Repo overview, role-based quick navigation, current `best_models/` benchmarks | [README.md](README.md) |
+| Release history, ABI v7 & Apple Silicon performance milestones | [CHANGELOG.md](CHANGELOG.md) |
+| Persona-driven documentation hub & Apple Silicon setup | [docs/README.md](docs/README.md) · [docs/getting-started.md](docs/getting-started.md) |
+| Developer architecture, full repo map, build matrix, ABI v7 & Apple Silicon guardrails | [docs/developer-guide.md](docs/developer-guide.md) |
+| QA verification matrix, subsystem pytest/Cargo suites, 0-ULP & parity bounds | [docs/testing-guide.md](docs/testing-guide.md) |
+| Embedding Rust crates, `puretd_rs`, `libpuretd`, `BGNV v2`, NeonDojo checklist | [docs/integration-guide.md](docs/integration-guide.md) |
+| Apple Silicon training (`train_batch.py`, `--cube-plies 1`, `train_prob5.py`, `--device mlx`, `--auto-resume`, SWA, `distill.py`) | [docs/training-guide.md](docs/training-guide.md) |
 | Super-Grandmaster 4-phase roadmap, Rust ExIt (`label_bank.rs`), L2-fit 5L-wide scaling | [docs/grandmaster-roadmap.md](docs/grandmaster-roadmap.md) |
 | Grandmaster Control Room web app (`tools/training_dashboard.py`, `tools/dashboard/`, SSE, Steering Advisor) | [docs/dashboard.md](docs/dashboard.md) |
 | Statistical power, Tier 1–3 promotion gates, `variance.py --backend neon`, NeonDojo deployment | [docs/evaluation-and-gates.md](docs/evaluation-and-gates.md) |

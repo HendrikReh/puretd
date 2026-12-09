@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **Persona-targeted documentation hub (`docs/`):** Added dedicated [Developer & Architecture Guide](docs/developer-guide.md), [Testing, Parity & QA Guide](docs/testing-guide.md), and [Integration & Embedding Guide](docs/integration-guide.md).
+
+### Changed
+- Reorganized `README.md` and `docs/README.md` around clear role-based navigation tracks (New User, Data Scientist / ML Researcher, Tester / QA Engineer, Developer / Contributor, App Integrator) and refreshed `docs/` guides, `c_api/README.md`, and `AGENTS.md` for ABI v7, `--cube-plies 1`, and Wave 2 flags.
+
 ## [0.1.2] — 2026-12-08 (`eedcdbe`, #50)
 
 ### Added
