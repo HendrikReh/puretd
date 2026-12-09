@@ -216,6 +216,37 @@ class TestExpand:
         moved = (w0.detach()[8:16] - before[8:16]).abs().max().item()
         assert moved > 1e-6, f"new units did not train (max|delta|={moved:.2e})"
 
+    def test_tdnetwork_width_expand_net2wider_awake_and_diverges(self):
+        from model import TDNetwork
+        torch.manual_seed(7)
+        src = TDNetwork(
+            hidden_sizes=[16, 16, 8, 8],
+            input_size=200,
+            encoder_name="cubeful_perspective196",
+            output_mode="equity",
+        )
+        wide = TDNetwork.width_expand(src, [24, 16, 16, 8])
+        x = torch.randn(32, 200)
+        assert torch.allclose(src(x), wide(x), atol=1e-5)
+
+        # Expanded units in layer 2 (8 -> 16) must start fully awake on outgoing layer 3
+        w3 = wide.hidden_layers[3].weight.detach()
+        rms_old = w3[:, :8].pow(2).mean().sqrt().item()
+        rms_new = w3[:, 8:].pow(2).mean().sqrt().item()
+        assert rms_new > 0.7 * rms_old, f"new outgoing units asleep: {rms_new:.4f} vs {rms_old:.4f}"
+
+        # Twin incoming rows start equal and must diverge immediately even at gentle 1-ply LR
+        w2 = wide.hidden_layers[2].weight
+        assert torch.allclose(w2.detach()[:8], w2.detach()[8:])
+        opt = torch.optim.Adam(wide.parameters(), lr=1e-5)
+        for _ in range(10):
+            xb = torch.randn(32, 200)
+            (wide(xb) ** 2).mean().backward()
+            opt.step()
+            opt.zero_grad()
+        twin_diff = (w2.detach()[:8] - w2.detach()[8:]).abs().max().item()
+        assert twin_diff > 1e-6, f"split twins failed to break symmetry (max|diff|={twin_diff:.2e})"
+
     def test_depth_expand_identity_preserves_function(self):
         # eps=0 -> exact identity; post-ReLU non-negativity makes the
         # appended ReLU layer an exact pass-through.

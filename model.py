@@ -49,6 +49,95 @@ def suggested_depth_expand_eps(new_layer_size: int) -> float:
     return DEPTH_EXPAND_EPS_SCALE / (float(new_layer_size) ** 0.5)
 
 
+def _net2wider_expand_layers(
+    src_weights: List[torch.Tensor],
+    src_biases: List[torch.Tensor],
+    dst_weights: List[torch.Tensor],
+    dst_biases: List[torch.Tensor],
+    old_hidden: List[int],
+    new_hidden: List[int],
+    *,
+    noise_std: float = 0.05,
+) -> None:
+    """True Net2WiderNet neuron splitting with zero-sum antithetic outgoing noise.
+
+    For each expanded hidden layer ``i`` (``new_s > old_s``), every existing
+    unit ``j`` is replicated round-robin into ``count[j]`` twins whose incoming
+    rows are copied identically and whose outgoing columns in layer ``i + 1``
+    are divided by ``count[j]``. A zero-sum perturbation across each unit's
+    twins in the outgoing weights preserves the network's output function
+    identically at init (``sum(delta) == 0``) while breaking gradient symmetry
+    immediately on step 1 even at low 1-ply learning rates.
+    """
+    n_hidden = len(old_hidden)
+    assert len(src_weights) == n_hidden + 1
+    assert len(dst_weights) == n_hidden + 1
+
+    # Round-robin source index mapping and replication counts per hidden layer.
+    mappings: List[List[int]] = []
+    counts: List[List[int]] = []
+    for old_s, new_s in zip(old_hidden, new_hidden):
+        g = [k if k < old_s else (k - old_s) % old_s for k in range(new_s)]
+        c = [0] * old_s
+        for src_j in g:
+            c[src_j] += 1
+        mappings.append(g)
+        counts.append(c)
+
+    with torch.no_grad():
+        for i in range(n_hidden + 1):
+            sw = src_weights[i]
+            sb = src_biases[i]
+            dw = dst_weights[i]
+            db = dst_biases[i]
+
+            # Row mapping: hidden layers replicate rows; output layer keeps rows as-is.
+            if i < n_hidden:
+                row_idx = torch.tensor(mappings[i], dtype=torch.long, device=sw.device)
+                w_rows = sw.index_select(0, row_idx)
+                b_rows = sb.index_select(0, row_idx)
+            else:
+                w_rows = sw
+                b_rows = sb
+
+            # Column mapping: layer 0 reads raw inputs; later layers split prev hidden cols.
+            if i == 0:
+                w_new = w_rows.clone()
+            else:
+                prev_g = mappings[i - 1]
+                prev_c = counts[i - 1]
+                col_idx = torch.tensor(prev_g, dtype=torch.long, device=sw.device)
+                inv_c = torch.tensor(
+                    [1.0 / prev_c[j] for j in prev_g],
+                    dtype=sw.dtype,
+                    device=sw.device,
+                )
+                w_new = w_rows.index_select(1, col_idx) * inv_c.unsqueeze(0)
+
+                # Zero-sum antithetic symmetry-breaking noise across replicated twins.
+                if noise_std > 0.0 and new_hidden[i - 1] > old_hidden[i - 1]:
+                    groups: dict[int, List[int]] = {}
+                    for dst_col, src_j in enumerate(prev_g):
+                        groups.setdefault(src_j, []).append(dst_col)
+                    col_rms = sw.pow(2).mean(dim=0).sqrt().clamp_min(1e-3)
+                    for src_j, dst_cols in groups.items():
+                        m = len(dst_cols)
+                        if m < 2:
+                            continue
+                        scale = (noise_std / m) * float(col_rms[src_j].item())
+                        delta = torch.randn(
+                            (w_new.shape[0], m),
+                            dtype=w_new.dtype,
+                            device=w_new.device,
+                        ) * scale
+                        delta -= delta.mean(dim=1, keepdim=True)
+                        for k_pos, dst_col in enumerate(dst_cols):
+                            w_new[:, dst_col] += delta[:, k_pos]
+
+            dw.copy_(w_new)
+            db.copy_(b_rows)
+
+
 class TDNetwork(nn.Module):
     """Single-output value network.
 
@@ -141,14 +230,20 @@ class TDNetwork(nn.Module):
         return model
 
     @classmethod
-    def width_expand(cls, source: "TDNetwork", new_hidden_sizes: List[int]) -> "TDNetwork":
-        """Wider network initialised from a narrower one (Net2Net-style,
-        https://arxiv.org/abs/1511.05641): same depth, no layer shrinks.
-        The function is unchanged at init: weights from new units into
-        old units and into the output are zeroed.
+    def width_expand(
+        cls,
+        source: "TDNetwork",
+        new_hidden_sizes: List[int],
+        *,
+        noise_std: float = 0.05,
+    ) -> "TDNetwork":
+        """Wider network initialised via Net2WiderNet neuron splitting
+        (https://arxiv.org/abs/1511.05641): same depth, no layer shrinks.
 
-        Args:
-            new_hidden_sizes: same layer count as source, each >= old.
+        Existing units are replicated round-robin into twins whose outgoing
+        weights are divided by the replication count plus a zero-sum
+        antithetic perturbation (`noise_std`), preserving the output function
+        at init while keeping all expanded units fully awake from step 1.
         """
         old_sizes = source.hidden_sizes
         if len(new_hidden_sizes) != len(old_sizes):
@@ -170,24 +265,14 @@ class TDNetwork(nn.Module):
             output_mode=source.output_mode,
         )
 
-        with torch.no_grad():
-            for i, (old_layer, new_layer) in enumerate(
-                zip(source.hidden_layers, expanded.hidden_layers)
-            ):
-                old_out, old_in = old_layer.weight.shape
-                # Copy the old block. New units' rows keep their random init.
-                new_layer.weight[:old_out, :old_in] = old_layer.weight
-                new_layer.bias[:old_out] = old_layer.bias
-                if i > 0:
-                    prev_old = old_sizes[i - 1]
-                    # Old units must not see the previous layer's new units.
-                    new_layer.weight[:old_out, prev_old:] = 0.0
-
-            # Output layer: copy old weights, zero the new units' columns.
-            old_out_w = source.fc_output.weight
-            expanded.fc_output.weight[:, :old_sizes[-1]] = old_out_w
-            expanded.fc_output.weight[:, old_sizes[-1]:] = 0.0
-            expanded.fc_output.bias[:] = source.fc_output.bias
+        src_w = [l.weight for l in source.hidden_layers] + [source.fc_output.weight]
+        src_b = [l.bias for l in source.hidden_layers] + [source.fc_output.bias]
+        dst_w = [l.weight for l in expanded.hidden_layers] + [expanded.fc_output.weight]
+        dst_b = [l.bias for l in expanded.hidden_layers] + [expanded.fc_output.bias]
+        _net2wider_expand_layers(
+            src_w, src_b, dst_w, dst_b, old_sizes, new_hidden_sizes,
+            noise_std=noise_std,
+        )
 
         expanded._expanded_from = f"{old_sizes} -> {new_hidden_sizes}"
         return expanded
@@ -386,9 +471,13 @@ class ProbNetwork(nn.Module):
 
     @classmethod
     def width_expand(
-        cls, source: "ProbNetwork", new_hidden_sizes: List[int],
+        cls,
+        source: "ProbNetwork",
+        new_hidden_sizes: List[int],
+        *,
+        noise_std: float = 0.05,
     ) -> "ProbNetwork":
-        """Function-preserving width expansion; same depth."""
+        """Function-preserving Net2WiderNet width expansion; same depth."""
         if len(new_hidden_sizes) != len(source.hidden_sizes):
             raise ValueError(
                 f"Layer count mismatch: source has "
@@ -406,29 +495,23 @@ class ProbNetwork(nn.Module):
             encoder_name=source.encoder_name,
             raw_logits=source.raw_logits,
         )
-        src_sd = source.state_dict()
-        with torch.no_grad():
-            old_sizes = source.hidden_sizes
-            for i in range(len(old_sizes)):
-                wkey = f"trunk.{2 * i}.weight"
-                bkey = f"trunk.{2 * i}.bias"
-                dst_w = expanded.get_parameter(wkey)
-                dst_b = expanded.get_parameter(bkey)
-                src_w = src_sd[wkey]
-                src_b = src_sd[bkey]
-                old_out, old_in = src_w.shape
-                # Copy the old block. New units' rows keep their random
-                # init. Old units must not see the previous layer's new
-                # units.
-                dst_w[:old_out, :old_in] = src_w
-                dst_w[:old_out, old_in:] = 0.0
-                dst_b[:old_out] = src_b
-            # Output head: copy existing rows, zero new columns.
-            dst_hw = expanded.get_parameter("head.weight")
-            dst_hb = expanded.get_parameter("head.bias")
-            dst_hw.zero_()
-            dst_hw[:, : old_sizes[-1]] = src_sd["head.weight"]
-            dst_hb.copy_(src_sd["head.bias"])
+        old_sizes = source.hidden_sizes
+        src_w = [source.get_parameter(f"trunk.{2 * i}.weight") for i in range(len(old_sizes))] + [
+            source.get_parameter("head.weight")
+        ]
+        src_b = [source.get_parameter(f"trunk.{2 * i}.bias") for i in range(len(old_sizes))] + [
+            source.get_parameter("head.bias")
+        ]
+        dst_w = [expanded.get_parameter(f"trunk.{2 * i}.weight") for i in range(len(old_sizes))] + [
+            expanded.get_parameter("head.weight")
+        ]
+        dst_b = [expanded.get_parameter(f"trunk.{2 * i}.bias") for i in range(len(old_sizes))] + [
+            expanded.get_parameter("head.bias")
+        ]
+        _net2wider_expand_layers(
+            src_w, src_b, dst_w, dst_b, old_sizes, new_hidden_sizes,
+            noise_std=noise_std,
+        )
         expanded._expanded_from = (
             f"{source.hidden_sizes} -> {new_hidden_sizes} (width)"
         )

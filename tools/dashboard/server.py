@@ -78,7 +78,10 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
 
     def log_message(self, fmt: str, *args: Any) -> None:
         if not self.server.quiet:
-            super().log_message(fmt, *args)
+            try:
+                super().log_message(fmt, *args)
+            except OSError:
+                pass
 
     # ------------------------------------------------------------------
     # Response helpers
