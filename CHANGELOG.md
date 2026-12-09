@@ -10,7 +10,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Persona-targeted documentation hub (`docs/`):** Added dedicated [Developer & Architecture Guide](docs/developer-guide.md), [Testing, Parity & QA Guide](docs/testing-guide.md), and [Integration & Embedding Guide](docs/integration-guide.md).
 
 ### Changed
+- **Net2WiderNet zero-sum neuron splitting (`model.py`, `tests/test_prob5.py`):** Replaced zero-outgoing width-expansion padding in `TDNetwork.width_expand` and `ProbNetwork.width_expand` with round-robin neuron splitting plus zero-sum antithetic outgoing noise (`noise_std=0.05`). Expanded layers preserve the source network's output function at init while keeping new units at full incoming/outgoing weight scale so split twins diverge immediately even at low 1-ply learning rates (`f68d5a9`).
 - Reorganized `README.md` and `docs/README.md` around clear role-based navigation tracks (New User, Data Scientist / ML Researcher, Tester / QA Engineer, Developer / Contributor, App Integrator) and refreshed `docs/` guides, `c_api/README.md`, and `AGENTS.md` for ABI v7, `--cube-plies 1`, and Wave 2 flags.
+
+### Fixed
+- **Control Room detached-PTY logging (`tools/dashboard/server.py`):** `DashboardRequestHandler.log_message` now swallows `OSError` when stderr's controlling PTY has detached, keeping HTTP endpoints responsive across background/server restarts (`f68d5a9`).
 
 ## [0.1.2] — 2026-12-08 (`eedcdbe`, #50)
 
