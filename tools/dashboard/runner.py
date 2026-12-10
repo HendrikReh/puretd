@@ -430,6 +430,8 @@ def estimate_job(
         elif base_ckpt:
             if expand:
                 argv.extend(["--expand", base_ckpt, "--hidden", ",".join(str(h) for h in hidden_sizes)])
+                if tool == "train_batch" and payload.get("expand_noise_std") not in (None, ""):
+                    argv.extend(["--expand-noise-std", f"{float(payload['expand_noise_std']):g}"])
             else:
                 argv.extend(["--resume", base_ckpt])
             if strict_inputs and not (repo_root / base_ckpt).is_file():
@@ -472,6 +474,9 @@ def estimate_job(
             "--batch-size", str(batch_size),
             "--lr", f"{lr:g}",
         ])
+        epochs_per_round = int(payload.get("epochs_per_round") or 1)
+        if tool == "train_batch" and epochs_per_round > 1:
+            argv.extend(["--epochs-per-round", str(epochs_per_round)])
         if end_lr_f is not None:
             argv.extend(["--end-lr", f"{end_lr_f:g}"])
         if grad_clip > 0:

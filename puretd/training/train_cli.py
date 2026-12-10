@@ -121,11 +121,12 @@ def build_network(args) -> TDNetwork:
     if args.expand:
         source = TDNetwork.load(args.expand)
         target_hidden = parse_hidden_sizes(args.hidden)
-        net = TDNetwork.width_expand(source, target_hidden)
+        noise_std = float(getattr(args, "expand_noise_std", 0.05))
+        net = TDNetwork.width_expand(source, target_hidden, noise_std=noise_std)
         print(
             f"Width-expanded from {args.expand}: "
             f"{source.hidden_sizes} -> {target_hidden} "
-            f"(output_mode={net.output_mode}, encoder={net.encoder_name})"
+            f"(noise_std={noise_std:g}, output_mode={net.output_mode}, encoder={net.encoder_name})"
         )
         return net
 
@@ -328,9 +329,11 @@ def add_common_args(parser: argparse.ArgumentParser) -> None:
                       help="Path to a saved TDNetwork (.pt) to continue training from. "
                            "Architectural flags are ignored when this is set.")
     g_io.add_argument("--expand", default=None, metavar="PATH",
-                      help="Width-expand a smaller saved network to --hidden. "
-                           "The new neurons start at zero so the function is "
-                           "preserved at init.")
+                      help="Width-expand a smaller saved network to --hidden via "
+                           "Net2WiderNet zero-sum neuron splitting (function preserved at init).")
+    g_io.add_argument("--expand-noise-std", type=float, default=0.05, metavar="STD",
+                      help="Zero-sum antithetic outgoing noise scale for --expand "
+                           "twin symmetry breaking (default: 0.05).")
     g_io.add_argument("--expand-depth", default=None, metavar="PATH",
                       help="Depth-expand a saved network by appending one hidden "
                            "layer initialized as near-identity. "
