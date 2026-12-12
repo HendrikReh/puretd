@@ -1,6 +1,6 @@
 [package]
 name = "puretd-py"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2021"
 license = "MIT"
 description = "Thin localized PyO3 dev/benchmark harness for puretd-search"
