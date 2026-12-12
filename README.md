@@ -34,11 +34,14 @@ Jump straight to the guide built for your workflow — browse the online **[Pure
 |-------|------|--------|-------------|--------|----------------|-----------------|-----|------|
 | Best 4L cubeful | cubeful-money | equity | [512,512,256,256] | 563k | **+94.1 mEq/game** [+93.3, +94.9] | **0.72** [0.68, 0.76] | `4e25e4f7` | `best_models/cubeful_money_512_512_256_256.pt` |
 | Wide 5L cubeful | cubeful-money | equity | [768,768,256,256,256] | 1,074k | **+106.8 mEq/game** [+105.5, +108.0] | — | `16039ea7` | `best_models/experimental/cubeful_money_768_768_256_256_256.pt` |
+| 5L-Wide cubeful | cubeful-money | equity | [768,768,512,256,256] | 1,336k | **+107.5 mEq/game** [+105.4, +109.6]² | — | `20510cbd` | `best_models/experimental/cubeful_money_768_768_512_256_256.pt` |
 | Best 3L cubeful | cubeful-money | equity | [512,512,256] | 497k | **+54.1 mEq/game** [+53.0, +55.3] | — | `799f8c75` | `best_models/cubeful_money_512_512_256.pt` |
 | 4L cubeless prob5 | cubeless-money | prob5 | [512,512,256,256] | 562k | **+48.5 mEq/game** [+48.1, +48.8] | — | `88b03c1c` | `best_models/cubeless_prob5_512_512_256_256.pt` |
 | Wide 5L cubeless prob5 | cubeless-money | prob5 | [768,768,256,256,256] | 1,072k | **+55.6 mEq/game** [+55.1, +56.1] | — | `b8d4306c` | `best_models/experimental/cubeless_prob5_768_768_256_256_256.pt` |
 
 *"vs gnubg 0-ply": 200k games (100k paired-dice pairs) per row (4L cubeful and 4L prob5: 400k games), scored with the luck-adjusted estimator ([variance.py](experiments/head_to_head/variance.py), beta 1, luck reference the former 4L net of the same family, `6afda0f8` or `ac95a983`), 95% CIs over pairs. Cubeful rows are capped at ±128 (no game exceeded the cap) and use Jacoby. All rows play the real gnubg 1.08.003 binary over its external-player socket. XG++ PR is the eXtreme Gammon (XG++) Performance Rating, lower is better, measured at 0-ply on 1,000 self-play games with bootstrap 95% CIs. Pooled outputs: [results/gnubg_vr_20261105/](experiments/head_to_head/results/gnubg_vr_20261105/).*
+
+*² `20510cbd` (`[768,768,512,256,256]`, Net2WiderNet from `16039ea7` + 4.0M 1-ply episodes + tail-5 float64 SWA on M4 Pro): **+107.52 mEq** [+105.44, +109.60] vs `gnubg-ext` 0-ply (50k games, Rust VR, luck reference `16039ea7`), **+0.49 mEq** [+0.08, +0.90] vs `16039ea7` at 0-ply (250k games pooled across two independent seeds: 100k-pair Tier-3 **+0.46 mEq** [+0.01, +0.92] and 25k-pair Tier-2 +0.61 mEq [-0.32, +1.55]), and **+0.63 mEq** [-2.24, +3.49] vs `16039ea7` at 2-ply (2k games, Rust VR).*
 
 `best_models/experimental/` holds larger cubeful and `prob5` checkpoints that evaluate stronger at higher compute cost; see [best_models/experimental/README.md](best_models/experimental/README.md).
 
