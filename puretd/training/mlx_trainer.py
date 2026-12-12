@@ -396,6 +396,24 @@ def _np_array_sig(arr: np.ndarray) -> Tuple:
     return (arr.shape, str(arr.dtype), arr.__array_interface__["data"][0], sample)
 
 
+def _bce_with_logits_mx(mx, mnn, logits, targets):
+    """Numerically stable elementwise BCEWithLogits in MLX.
+
+    Uses `mlx.nn.losses.binary_cross_entropy(..., with_logits=True)` when
+    available (exact analytic gradient `sigmoid(z) - y` even at `z == 0` and
+    saturated `|z| > 1000`), falling back to primitive ops for fake-MLX stubs.
+    """
+    losses = getattr(mnn, "losses", None)
+    fn = getattr(losses, "binary_cross_entropy", None) if losses is not None else None
+    if fn is not None:
+        return fn(logits, targets, with_logits=True, reduction="none")
+    return (
+        mx.maximum(logits, 0.0)
+        - logits * targets
+        + mx.log1p(mx.exp(-mx.abs(logits)))
+    )
+
+
 def _prob5_postprocess_mx(mx, probs):
     """Clamp `(..., 5)` prob5 predictions to nested-event constraints."""
     p0 = probs[:, 0]
@@ -1077,8 +1095,13 @@ class MlxProb5Trainer:
 
         dims = [self.input_size] + list(self.hidden_sizes) + [5]
         raw_logits = bool(net.raw_logits)
+        # Always compute BCE directly on pre-sigmoid logits via MLX's fused
+        # binary_cross_entropy(with_logits=True). Differentiating through
+        # log(maximum(sigmoid(z), 1e-38)) overflows float32 gradients to NaN
+        # whenever a trained ProbNetwork emits saturated logits (|z| > ~17).
+        final_sigmoid = bool(use_mse and not raw_logits)
         self.model = _build_mlp_module(
-            mx, mnn, dims, self.activation, not raw_logits, amp_bf16=self.amp_bf16
+            mx, mnn, dims, self.activation, final_sigmoid, amp_bf16=self.amp_bf16
         )
         _copy_torch_layers_to_mlx(mx, _torch_prob5_layers(net), self.model.layers)
 
@@ -1097,20 +1120,10 @@ class MlxProb5Trainer:
 
         def _loss_and_per_out(model, xb, yb):
             pred = model(xb)
-            if raw_logits:
-                # Numerically stable BCEWithLogits matching PyTorch.
-                elem = (
-                    mx.maximum(pred, 0.0)
-                    - pred * yb
-                    + mx.log1p(mx.exp(-mx.abs(pred)))
-                )
-            elif use_mse:
+            if use_mse:
                 elem = mx.square(pred - yb)
             else:
-                # Matches PyTorch F.binary_cross_entropy log clamp (-100).
-                log_p = mx.maximum(mx.log(mx.maximum(pred, 1e-38)), -100.0)
-                log_1mp = mx.maximum(mx.log(mx.maximum(1.0 - pred, 1e-38)), -100.0)
-                elem = -(yb * log_p + (1.0 - yb) * log_1mp)
+                elem = _bce_with_logits_mx(mx, mnn, pred, yb)
             per_out = mx.mean(elem, axis=0)
             loss = mx.mean(per_out * weights)
             return loss, per_out
@@ -1470,7 +1483,10 @@ class MlxDistillTrainer:
         out_dim = 5 if self.is_prob5 else 1
         dims = [int(net.input_size)] + [int(h) for h in net.hidden_sizes] + [out_dim]
         if self.is_prob5:
-            final_sigmoid = not self.raw_logits
+            # Always keep logits pre-sigmoid so prob5 BCE uses MLX's fused
+            # numerically stable with_logits=True path without float32 NaN
+            # gradients on saturated logits.
+            final_sigmoid = False
             torch_layers = _torch_prob5_layers(net)
         else:
             final_sigmoid = getattr(net, "output_mode", "probability") != "equity"
@@ -1516,16 +1532,7 @@ class MlxDistillTrainer:
         def _per_row_loss(model, xb, yb):
             pred = model(xb)
             if is_prob5:
-                if raw_logits:
-                    elem = (
-                        mx.maximum(pred, 0.0)
-                        - pred * yb
-                        + mx.log1p(mx.exp(-mx.abs(pred)))
-                    )
-                else:
-                    log_p = mx.maximum(mx.log(mx.maximum(pred, 1e-38)), -100.0)
-                    log_1mp = mx.maximum(mx.log(mx.maximum(1.0 - pred, 1e-38)), -100.0)
-                    elem = -(yb * log_p + (1.0 - yb) * log_1mp)
+                elem = _bce_with_logits_mx(mx, mnn, pred, yb)
                 return mx.mean(elem, axis=-1)
             pred = pred.squeeze(-1)
             return mx.square(pred - yb)
@@ -1563,18 +1570,8 @@ class MlxDistillTrainer:
         def _eval_per_row_and_ae(xb, yb):
             pred = self.model(xb)
             if is_prob5:
-                if raw_logits:
-                    elem = (
-                        mx.maximum(pred, 0.0)
-                        - pred * yb
-                        + mx.log1p(mx.exp(-mx.abs(pred)))
-                    )
-                    probs = mx.sigmoid(pred)
-                else:
-                    log_p = mx.maximum(mx.log(mx.maximum(pred, 1e-38)), -100.0)
-                    log_1mp = mx.maximum(mx.log(mx.maximum(1.0 - pred, 1e-38)), -100.0)
-                    elem = -(yb * log_p + (1.0 - yb) * log_1mp)
-                    probs = pred
+                elem = _bce_with_logits_mx(mx, mnn, pred, yb)
+                probs = mx.sigmoid(pred)
                 per_row = mx.mean(elem, axis=-1)
                 pp = _prob5_postprocess_mx(mx, probs)
                 p_eq = mx.sum(pp * eq_w, axis=-1) - 1.0

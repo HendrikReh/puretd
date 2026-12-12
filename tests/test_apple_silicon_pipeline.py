@@ -287,6 +287,44 @@ def test_mlx_prob5_trainer_matches_pytorch(raw_logits, use_mse):
     assert max_w_diff < 5e-5, f"max weight diff {max_w_diff}"
 
 
+@pytest.mark.skipif(not _HAS_MLX, reason="MLX Metal GPU unavailable")
+def test_mlx_prob5_saturated_logits_stay_finite():
+    """MlxProb5Trainer and MlxDistillTrainer stay finite when trained ProbNetwork
+    weights emit saturated logits (|z| > 1000, sigmoid(z) == 0 or 1 in float32)."""
+    from puretd.training.mlx_trainer import MlxDistillTrainer, MlxProb5Trainer
+
+    torch.manual_seed(7)
+    net = ProbNetwork(hidden_sizes=[32, 16], raw_logits=False)
+    with torch.no_grad():
+        net.head.bias.copy_(torch.tensor([1200.0, -1200.0, 0.0, 800.0, -1400.0]))
+
+    rng = np.random.default_rng(123)
+    x = rng.standard_normal((128, 196)).astype(np.float32)
+    y = rng.random((128, 5)).astype(np.float32)
+    y[0] = np.array([1.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    y[1] = np.array([0.0, 0.0, 0.0, 1.0, 1.0], dtype=np.float32)
+    perm = np.arange(len(x), dtype=np.int64)
+
+    tr = MlxProb5Trainer(net, lr=1e-4, pw_weight=1.0, use_mse=False, grad_clip=1.0)
+    losses, per_out = tr.train_round(x, y, perm, batch_size=32)
+    assert np.all(np.isfinite(losses)), f"non-finite MlxProb5Trainer losses: {losses}"
+    assert np.all(np.isfinite(per_out)), f"non-finite per_out: {per_out}"
+    mw = tr.export_weights_memory()
+    assert all(np.isfinite(w).all() and np.isfinite(b).all() for w, b, _ in mw.layers)
+
+    net_d = ProbNetwork(hidden_sizes=[32, 16], raw_logits=False)
+    with torch.no_grad():
+        net_d.head.bias.copy_(torch.tensor([1200.0, -1200.0, 0.0, 800.0, -1400.0]))
+    dtr = MlxDistillTrainer(
+        net_d, lr=1e-4, end_lr=1e-5, total_steps=4, grad_clip=1.0
+    )
+    loss_d = dtr.train_epoch(x, y, None, perm, batch_size=32)
+    val_loss_d, val_ae_d = dtr.evaluate(x, y, None, chunk_size=32)
+    assert np.isfinite(loss_d) and np.isfinite(val_loss_d) and np.isfinite(val_ae_d)
+    dtr.sync_to_torch(net_d)
+    assert all(torch.isfinite(p).all() for p in net_d.parameters())
+
+
 @pytest.mark.skipif(not (_HAS_MLX and _NEON_OK), reason="needs MLX Metal + neon backend")
 def test_cli_mlx_end_to_end_checkpoints(tmp_path):
     """CLI smoke test: train_batch.py and train_prob5.py with --device mlx,
