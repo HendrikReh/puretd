@@ -57,8 +57,14 @@ cargo run --release --manifest-path rust/Cargo.toml -p puretd-search --example b
 
 | Tier | Money Play (`cubeful`) | Match Play (`prob5` + MET + Janowski) | Hot Weight Footprint | 2-Ply Latency (M4 Pro, 10P) |
 |---|---|---|---|---|
-| **Fast Tier (`4L`)** | `cubeful_money_512_512_256_256.bin` (`4e25e4f7`) | `cubeless_prob5_512_512_256_256.bin` (`88b03c1c`) | `2.25 MB` | `94 ms` cubeful · `53 ms` match moves · `9.5 ms` match cube |
-| **Flagship Tier (`5L`)** | `cubeful_money_768_768_256_256_256.bin` (`16039ea7`) | `cubeless_prob5_768_768_256_256_256.bin` (`b8d4306c`) | `4.29 MB` | `~200 ms` cubeful · `~75 ms` match moves |
+| **Fast Tier (`4L`)** | `cubeful_money_512_512_256_256.bin` (`4e25e4f7`) | `cubeless_prob5_512_512_256_256.bin` (`88b03c1c`) | `2.25 MB` | `86–94 ms` cubeful · `53 ms` match moves · `9.5 ms` match cube |
+| **Flagship Tier (`5L`)** | `experimental/cubeful_money_768_768_256_256_256.bin` (`16039ea7`) | `experimental/cubeless_prob5_768_768_256_256_256.bin` (`b8d4306c`) | `4.29 MB` | `192 ms` cubeful · `~75 ms` match moves |
+| **Max Strength (`5L-Wide`)** | `experimental/cubeful_money_768_768_512_256_256.bin` (`20510cbd`) | `experimental/cubeless_prob5_768_768_256_256_256.bin` (`b8d4306c`) | `5.34 MB` | `243 ms` cubeful (`125 ms` `play-2ply`, `1.50 s` `3ply-cube`, `3.90 s` `rollout-fast`) |
+
+Verified `BGNV v2` SHA-256 checksums for the `5L-Wide` bundle:
+
+- `local-exports/experimental/cubeful_money_768_768_512_256_256.bin` (`5,344,368` bytes): `0fbf9b205301d7898b2a5af5a8b753334a933fbcd8ddb8fea49fec3cb69aa189`
+- `local-exports/bg_bearoff_c.bin` (`155,050,458` bytes): `7cf0dce9bedfae022557a169ba52cecfcc183d8de671ad90f48c53845224c1f1`
 
 ---
 

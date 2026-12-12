@@ -20,7 +20,7 @@ Matches export_weights.py byte-for-byte:
 
 Usage:
     python3 tools/export_bgnv_stdlib.py                     # 7 top-level best_models/*.pt -> local-exports/
-    python3 tools/export_bgnv_stdlib.py --all               # all 29 best_models/**/*.pt -> local-exports/
+    python3 tools/export_bgnv_stdlib.py --all               # all 30 best_models/**/*.pt -> local-exports/
     python3 tools/export_bgnv_stdlib.py in.pt [out.bin]     # single checkpoint
 """
 
