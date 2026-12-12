@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "puretd-rs"
-version = "0.1.2"
+version = "0.1.3"
 description = "Thin localized PyO3 harness exposing puretd-search to play_models.py, variance.py, and pytest"
 readme = "README.md"
 requires-python = ">=3.10"
