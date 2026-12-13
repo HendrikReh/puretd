@@ -4,8 +4,10 @@ Self-play reinforcement learning backgammon engine (Python/PyTorch + MLX trainin
 
 ## Platform Scope & Repo Boundaries
 
-- **Fork scope (`HendrikReh/puretd` of `alexstrehl/puretd`):** Primary target is Apple Silicon macOS (arm64; M4 Pro, 10P+4E cores, 16 MiB P-L2, 4 MiB E-L2, 64 GB unified memory), where the Rust crates (`rust/puretd-{sys,nn,search,capi-neon}`), NEON & Accelerate AMX C-API backends (`c_api/backend_{neon,cblas}.c`), threaded C collector (`puretd/training/threaded_collect.py`), and MLX GPU master (`puretd/training/mlx_trainer.py`) live.
-- **Upstream compatibility:** Keep upstream Python training/eval scripts, the x86-64 `simd` C-API backend, `PORTABLE=1` builds, and non-Rust `pytest` runs green. Keep `rust/puretd-py` excluded from `rust/Cargo.toml` workspace members and guard Python bindings with `pytest.importorskip("puretd_rs")` so pure-Rust and non-PyO3 builds never require Python headers.
+- **PureTD (`HendrikReh/puretd`) supports only macOS on Apple Silicon (arm64).** Apply this scope to development, training, testing, documentation, packaging, and releases. Intel Macs, Linux, Windows, other operating systems, x86-64 backends, and CUDA are out of scope. Do not add portability layers or require cross-platform checks.
+- Use native macOS tools and APIs, including NEON, Accelerate, Metal, and MLX. For process discovery use macOS tools such as `pgrep` or `ps`. Avoid Linux-specific interfaces such as `/proc`.
+- The reference Mac is an M4 Pro with 10 performance cores, 4 efficiency cores, 16 MiB P-L2, 4 MiB E-L2, and 64 GB unified memory. Run latency checks on an idle Mac, separately from training, compilation, and other tests.
+- Keep `rust/puretd-py` outside the `rust/Cargo.toml` workspace and guard binding tests with `pytest.importorskip("puretd_rs")` so the Rust engine can build without Python headers.
 - **Gitignore & checkpoint boundaries:** Put scratch runs, exports, logs, and raw `.npz` banks in gitignored `working_models/`, `models/`, `local-exports/`, `logs/`, `runs/`, and `runlogs/`. Treat tracked `best_models/**/*.pt` checkpoints as curated baselines.
 - **Git worktrees:** Run every read, edit, build, and test against the active worktree path so `.so` libraries and `rust/target/` stay local to that worktree.
 
@@ -16,12 +18,12 @@ Self-play reinforcement learning backgammon engine (Python/PyTorch + MLX trainin
 ```bash
 uv venv --python python3 .venv
 uv pip install --python .venv/bin/python numpy pytest torch mlx
-bash c_api/build.sh neon cblas ref   # libpuretd_{neon,cblas,ref}.so (Darwin arm64 uses -mcpu=native; set PORTABLE=1 for portable)
+bash c_api/build.sh neon cblas ref   # Apple Silicon backends and scalar reference
 bash c_engine/build_unix.sh          # libbg_engine.so (-O3 -mcpu=native, atomic mv)
 bash c_engine/build_nply.sh          # libbg_nply.so (2-ply C reference linking Accelerate)
 ```
 
-- `c_api/build.sh` builds all backends whose dependencies are present (`ref simd neon cblas torch`); pass explicit names to fail if any is skipped.
+- Pass explicit backend names to `c_api/build.sh` so missing dependencies fail the build. For arm64 release binaries, `PORTABLE=1` disables tuning for the build Mac's specific CPU.
 - Backend choice on M4 Pro: use `neon` (default, 0-ULP) for `256`/`512`-wide models and small batches; use `cblas` (Accelerate AMX/SME, adaptive `CHUNK=128/256`, auto `--collect-batch-games 32` in 0-ply) for `768`/`1024`-wide training batches (`n >= 64`).
 
 ### Rust Analysis Engine (`rust/`)
@@ -30,6 +32,8 @@ bash c_engine/build_nply.sh          # libbg_nply.so (2-ply C reference linking 
 python3 tools/export_bgnv_stdlib.py                                                           # .pt -> local-exports/*.bin (BGNV v2, zero torch/numpy)
 cargo run --release --manifest-path rust/Cargo.toml -p puretd-search --example build_bearoff  # local-exports/bg_bearoff_c.bin (~155 MB)
 cargo test --release --manifest-path rust/Cargo.toml                                          # unit, oracle parity, match-play, rollout & 3-ply cube tests
+cargo fmt --manifest-path rust/Cargo.toml --all -- --check
+cargo fmt --manifest-path rust/puretd-py/Cargo.toml -- --check
 ```
 
 - Optional localized PyO3 harness (`puretd_rs` for `play_models.py --rust-api` and `variance.py --backend rust`): `(cd rust/puretd-py && maturin develop --release)`.
@@ -37,7 +41,7 @@ cargo test --release --manifest-path rust/Cargo.toml                            
 ### Python Tests
 
 ```bash
-.venv/bin/pytest                                          # default tier (no CUDA; OMP/BLAS/VECLIB pinned to 4 threads in conftest.py)
+.venv/bin/pytest                                          # default tier (OMP/BLAS/VECLIB pinned to 4 threads in conftest.py)
 .venv/bin/pytest --slow                                   # full suite including long training/1-ply/CLI tests (or BG_TESTS_SLOW=1)
 .venv/bin/pytest -v tests/test_apple_silicon_pipeline.py  # threaded C collector + MLX GPU parity
 rust/puretd-py/.venv/bin/pytest -v tests/test_rust_py.py  # PyO3 harness parity (skips if puretd_rs not installed)
