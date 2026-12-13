@@ -816,8 +816,7 @@ impl RustEngine {
             cfg.threads = t.max(1);
         }
 
-        let mut eng =
-            Engine::from_model_with_config(model, mode, cfg).map_err(search_err_to_py)?;
+        let mut eng = Engine::from_model_with_config(model, mode, cfg).map_err(search_err_to_py)?;
         if let Some(bo_path) = bearoff_path {
             let store = load_shared_bearoff(bo_path)?;
             eng = eng.with_bearoff(store);

@@ -153,20 +153,15 @@ def test_worker_fault_handler_prints_a_traceback(tmp_path):
 # ── End to end: kill a worker inside a real training run ─────────────
 
 def _children(pid):
-    out = []
-    for d in os.listdir("/proc"):
-        if not d.isdigit():
-            continue
-        try:
-            with open(f"/proc/{d}/stat") as f:
-                ppid = int(f.read().rsplit(")", 1)[1].split()[1])
-            with open(f"/proc/{d}/cmdline", "rb") as f:
-                cmd = f.read()
-        except OSError:
-            continue
-        if ppid == pid and b"spawn_main" in cmd:
-            out.append(int(d))
-    return sorted(out)
+    """Find only this trainer's spawned workers, excluding the resource tracker."""
+    result = subprocess.run(
+        ["pgrep", "-P", str(pid), "-f", "multiprocessing[.]spawn import spawn_main"],
+        capture_output=True, text=True,
+    )
+    if result.returncode == 1:  # no matching children
+        return []
+    result.check_returncode()
+    return sorted(map(int, result.stdout.split()))
 
 
 def _run_and_kill_a_worker(cmd, n_kill=1, timeout=240):
@@ -203,12 +198,16 @@ def _run_and_kill_a_worker(cmd, n_kill=1, timeout=240):
         p.wait(timeout=60)
     finally:
         if p.poll() is None:
-            p.kill()
-            for k in _children(p.pid):
-                try:
-                    os.kill(k, signal.SIGKILL)
-                except OSError:
-                    pass
+            # Look up the workers before killing their parent reparents them.
+            try:
+                for k in _children(p.pid):
+                    try:
+                        os.kill(k, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+            finally:
+                p.kill()
+                p.wait()
     return p.returncode, "".join(lines)
 
 
