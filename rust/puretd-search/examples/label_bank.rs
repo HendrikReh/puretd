@@ -49,6 +49,7 @@ const TAG_BROAD_CUBE: u8 = 1;
 const TAG_HARD_CONTACT: u8 = 2;
 const TAG_HARD_CUBE: u8 = 3;
 const TAG_RIVAL_CANDIDATE: u8 = 4;
+const TAG_SIBLING_ANCHOR: u8 = 5;
 
 const MAX_GAME_PLIES: usize = 300;
 const BORDERLINE_CUBE_2PLY_MARGIN: f64 = 0.15;
@@ -140,6 +141,8 @@ struct CliArgs {
     rollout_truncate: u16,
     rollout_vr_plies: u16,
     explore_prob: f64,
+    include_siblings: bool,
+    sibling_top_k: usize,
     threads: usize,
     seed: u64,
     out: PathBuf,
@@ -191,6 +194,8 @@ fn print_usage() {
            --rollout-truncate P     Rollout truncation plies (0 = full game, default: 12)\n\
            --rollout-vr-plies V     Number of opening VR plies (default: 6)\n\
            --explore-prob F         Root top-3 exploration probability (default: 0.12)\n\
+           --include-siblings       On each broad checker turn, label top-K legal moves at 2-ply and anchor remaining siblings at 0-ply\n\
+           --sibling-top-k K        Top legal moves per turn labeled at 2-ply with --include-siblings (default: 3)\n\
            --threads N              Worker threads (default: 14)\n\
            --seed U64               Deterministic seed (default: 20261206)\n\
            --out PATH               Output uncompressed .npz path\n\
@@ -213,6 +218,8 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut rollout_truncate: u16 = 12;
     let mut rollout_vr_plies: u16 = 6;
     let mut explore_prob: f64 = 0.12;
+    let mut include_siblings = false;
+    let mut sibling_top_k: usize = 3;
     let mut threads: usize = 14;
     let mut seed: u64 = 20261206;
     let mut out: Option<PathBuf> = None;
@@ -299,6 +306,16 @@ fn parse_args() -> Result<CliArgs, String> {
                     return Err(format!("--explore-prob must be in [0, 1], got {v}"));
                 }
             }
+            "--include-siblings" => include_siblings = true,
+            "--sibling-top-k" => {
+                let v = next_val(&mut i, "--sibling-top-k")?;
+                sibling_top_k = v
+                    .parse()
+                    .map_err(|_| format!("invalid --sibling-top-k '{v}'"))?;
+                if sibling_top_k == 0 {
+                    return Err("--sibling-top-k must be >= 1".to_string());
+                }
+            }
             "--threads" => {
                 let v = next_val(&mut i, "--threads")?;
                 threads = v.parse().map_err(|_| format!("invalid --threads '{v}'"))?;
@@ -357,6 +374,8 @@ fn parse_args() -> Result<CliArgs, String> {
         rollout_truncate,
         rollout_vr_plies,
         explore_prob,
+        include_siblings,
+        sibling_top_k,
         threads,
         seed,
         out,
@@ -519,6 +538,7 @@ enum LabelKind {
     HardContact,
     HardCube,
     RivalCandidate,
+    SiblingAnchor,
 }
 
 impl LabelKind {
@@ -530,6 +550,7 @@ impl LabelKind {
             Self::HardContact => TAG_HARD_CONTACT,
             Self::HardCube => TAG_HARD_CUBE,
             Self::RivalCandidate => TAG_RIVAL_CANDIDATE,
+            Self::SiblingAnchor => TAG_SIBLING_ANCHOR,
         }
     }
 
@@ -549,6 +570,8 @@ struct MinedItem {
     kind: LabelKind,
     /// For `cubeful` rows, whether input col 199 (`is_cube_action`) is 1.0.
     is_cube_action: bool,
+    /// Sample weight for broad / sibling-anchor rows (1.0 by default).
+    weight: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -687,11 +710,14 @@ struct MinedGameResult {
     hard: Vec<MinedHardEntry>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn mine_single_game(
     engine_0ply: &Engine,
     scratch: &mut SearchScratch,
     mode: BankMode,
     explore_prob: f64,
+    include_siblings: bool,
+    sibling_top_k: usize,
     seed: u64,
     game_idx: usize,
     need: MineBatchNeed,
@@ -757,6 +783,7 @@ fn mine_single_game(
                                     cube: Some(c),
                                     kind: LabelKind::HardCube,
                                     is_cube_action: true,
+                                    weight: 1.0,
                                 },
                                 Vec::new(),
                             ));
@@ -776,6 +803,7 @@ fn mine_single_game(
                                     cube: Some(c),
                                     kind: LabelKind::BroadCube,
                                     is_cube_action: true,
+                                    weight: 1.0,
                                 },
                             ));
                             broad_this_game += 1;
@@ -837,6 +865,7 @@ fn mine_single_game(
                                 cube,
                                 kind: LabelKind::RivalCandidate,
                                 is_cube_action: r_is_cube_action,
+                                weight: 1.0,
                             },
                         ));
                     }
@@ -848,6 +877,7 @@ fn mine_single_game(
                         cube,
                         kind: LabelKind::HardContact,
                         is_cube_action: false,
+                        weight: 1.0,
                     },
                     item_rivals,
                 ));
@@ -858,19 +888,70 @@ fn mine_single_game(
             && broad_this_game < max_broad_per_game
             && rng.next_f64() < 0.25
         {
-            let key = make_dedup_key(&board, cube, false);
-            if !seen_game.contains(&key) {
-                seen_game.push(key);
-                broad.push((
-                    key,
-                    MinedItem {
-                        board,
-                        cube,
-                        kind: LabelKind::BroadChecker,
-                        is_cube_action: false,
-                    },
-                ));
-                broad_this_game += 1;
+            if include_siblings {
+                let non_term: Vec<BoardState> = moves
+                    .iter()
+                    .map(|m| m.play.resulting_state)
+                    .filter(|s| !s.is_game_over())
+                    .collect();
+                if !non_term.is_empty() {
+                    let n_total = non_term.len();
+                    let n_top = sibling_top_k.min(n_total);
+                    let n_rest = n_total - n_top;
+                    let w_top = if n_rest > 0 {
+                        0.70f32 / (n_top as f32)
+                    } else {
+                        1.0f32 / (n_top as f32)
+                    };
+                    let w_rest = if n_rest > 0 {
+                        0.30f32 / (n_rest as f32)
+                    } else {
+                        0.0f32
+                    };
+                    let mut added_any = false;
+                    for (idx, rstate) in non_term.into_iter().enumerate() {
+                        let r_is_cube_action = cube.is_some_and(|c| c.can_offer(rstate.turn));
+                        let rkey = make_dedup_key(&rstate, cube, r_is_cube_action);
+                        if !seen_game.contains(&rkey) {
+                            seen_game.push(rkey);
+                            let (kind, weight) = if idx < n_top {
+                                (LabelKind::BroadChecker, w_top)
+                            } else {
+                                (LabelKind::SiblingAnchor, w_rest)
+                            };
+                            broad.push((
+                                rkey,
+                                MinedItem {
+                                    board: rstate,
+                                    cube,
+                                    kind,
+                                    is_cube_action: r_is_cube_action,
+                                    weight,
+                                },
+                            ));
+                            added_any = true;
+                        }
+                    }
+                    if added_any {
+                        broad_this_game += 1;
+                    }
+                }
+            } else {
+                let key = make_dedup_key(&board, cube, false);
+                if !seen_game.contains(&key) {
+                    seen_game.push(key);
+                    broad.push((
+                        key,
+                        MinedItem {
+                            board,
+                            cube,
+                            kind: LabelKind::BroadChecker,
+                            is_cube_action: false,
+                            weight: 1.0,
+                        },
+                    ));
+                    broad_this_game += 1;
+                }
             }
         }
 
@@ -909,6 +990,8 @@ fn mine_positions(
     broad_target: usize,
     hard_target: usize,
     explore_prob: f64,
+    include_siblings: bool,
+    sibling_top_k: usize,
     seed: u64,
     t_run_start: Instant,
     logger: &MetricsLogger,
@@ -1017,18 +1100,19 @@ fn mine_positions(
         .collect();
 
     while !interrupted
-        && (broad.len() < broad_target || hard.len() < hard_target)
+        && ((broad_checker_count + broad_cube_count) < broad_target || hard.len() < hard_target)
         && games_played < max_games
     {
         let batch_start = games_played;
         let batch_end = (batch_start + batch_games).min(max_games);
         let batch_len = batch_end - batch_start;
         let relaxed_batch = batch_start >= relax_after_games;
+        let broad_2ply_done = broad_checker_count + broad_cube_count;
         let need = MineBatchNeed {
-            need_broad_checker: broad.len() < broad_target
+            need_broad_checker: broad_2ply_done < broad_target
                 && (broad_checker_count < broad_checker_target || relaxed_batch),
             need_broad_cube: mode == BankMode::Cubeful
-                && broad.len() < broad_target
+                && broad_2ply_done < broad_target
                 && (broad_cube_count < broad_cube_target || relaxed_batch),
             need_hard_contact: hard.len() < hard_target
                 && (hard_contact_count < hard_contact_target || relaxed_batch),
@@ -1056,6 +1140,8 @@ fn mine_positions(
                                 scratch,
                                 mode,
                                 explore_prob,
+                                include_siblings,
+                                sibling_top_k,
                                 seed,
                                 game_idx,
                                 need,
@@ -1081,9 +1167,18 @@ fn mine_positions(
             games_played += 1;
             let relaxed = games_played > relax_after_games;
 
+            let mut accept_trailing_siblings = false;
             for (key, item) in game_res.broad {
-                if broad.len() >= broad_target {
-                    break;
+                let broad_2ply_done = broad_checker_count + broad_cube_count;
+                if matches!(item.kind, LabelKind::SiblingAnchor) {
+                    if accept_trailing_siblings && seen.insert(key) {
+                        broad.push(item);
+                    }
+                    continue;
+                }
+                if broad_2ply_done >= broad_target {
+                    accept_trailing_siblings = false;
+                    continue;
                 }
                 let ok_quota = match item.kind {
                     LabelKind::BroadChecker => {
@@ -1094,11 +1189,19 @@ fn mine_positions(
                 };
                 if ok_quota && seen.insert(key) {
                     match item.kind {
-                        LabelKind::BroadChecker => broad_checker_count += 1,
-                        LabelKind::BroadCube => broad_cube_count += 1,
+                        LabelKind::BroadChecker => {
+                            broad_checker_count += 1;
+                            accept_trailing_siblings = include_siblings;
+                        }
+                        LabelKind::BroadCube => {
+                            broad_cube_count += 1;
+                            accept_trailing_siblings = false;
+                        }
                         _ => {}
                     }
                     broad.push(item);
+                } else if matches!(item.kind, LabelKind::BroadCube) {
+                    accept_trailing_siblings = false;
                 }
             }
 
@@ -1126,13 +1229,14 @@ fn mine_positions(
                 }
             }
 
-            if broad.len() >= broad_target && hard.len() >= hard_target {
+            if (broad_checker_count + broad_cube_count) >= broad_target && hard.len() >= hard_target
+            {
                 break;
             }
         }
 
         emit_mine_progress(
-            broad.len(),
+            broad_checker_count + broad_cube_count,
             hard.len(),
             rivals.len(),
             games_played,
@@ -1148,7 +1252,7 @@ fn mine_positions(
     }
 
     emit_mine_progress(
-        broad.len(),
+        broad_checker_count + broad_cube_count,
         hard.len(),
         rivals.len(),
         games_played,
@@ -1197,7 +1301,7 @@ fn label_broad_item(
     scratch.clear_local_cache();
     let x = encode_item_features(&item.board, item.cube, item.is_cube_action, mode);
     match (mode, item.kind) {
-        (BankMode::Cubeful, LabelKind::BroadChecker) => {
+        (BankMode::Cubeful, LabelKind::BroadChecker) if !item.is_cube_action => {
             let c = item.cube.expect("cubeful broad checker needs cube");
             let raw = engine
                 .eval_post_cube(&item.board, Some(c), 2, scratch)
@@ -1207,12 +1311,12 @@ fn label_broad_item(
                 x,
                 tgt_scalar: val as f32,
                 tgt_prob5: [0.0; 5],
-                w: 1.0,
+                w: item.weight,
                 tag: item.kind.tag(),
                 upgraded_3ply_cube: false,
             })
         }
-        (BankMode::Cubeful, LabelKind::BroadCube) => {
+        (BankMode::Cubeful, LabelKind::BroadCube | LabelKind::BroadChecker) => {
             let c = item.cube.expect("cubeful broad cube needs cube");
             let ev2 = engine
                 .analyze_cube(&item.board, c, 2, scratch)
@@ -1235,9 +1339,23 @@ fn label_broad_item(
                 x,
                 tgt_scalar: val as f32,
                 tgt_prob5: [0.0; 5],
-                w: 1.0,
+                w: item.weight,
                 tag: item.kind.tag(),
                 upgraded_3ply_cube: upgraded,
+            })
+        }
+        (BankMode::Cubeful, LabelKind::SiblingAnchor) => {
+            let c = item.cube.expect("cubeful sibling anchor needs cube");
+            let val = engine
+                .value(&item.board, Some(c), item.is_cube_action, scratch)
+                .map_err(|e| format!("sibling 0-ply value failed: {e}"))?;
+            Ok(LabeledRow {
+                x,
+                tgt_scalar: val as f32,
+                tgt_prob5: [0.0; 5],
+                w: item.weight,
+                tag: item.kind.tag(),
+                upgraded_3ply_cube: false,
             })
         }
         (BankMode::Prob5, LabelKind::BroadChecker) => {
@@ -1255,7 +1373,33 @@ fn label_broad_item(
                     c[3] as f32,
                     c[4] as f32,
                 ],
-                w: 1.0,
+                w: item.weight,
+                tag: item.kind.tag(),
+                upgraded_3ply_cube: false,
+            })
+        }
+        (BankMode::Prob5, LabelKind::SiblingAnchor) => {
+            let (p32, _) = engine
+                .value_prob5(&item.board, scratch)
+                .map_err(|e| format!("sibling 0-ply value_prob5 failed: {e}"))?;
+            let c = clamp_prob5_f64([
+                p32[0] as f64,
+                p32[1] as f64,
+                p32[2] as f64,
+                p32[3] as f64,
+                p32[4] as f64,
+            ]);
+            Ok(LabeledRow {
+                x,
+                tgt_scalar: 0.0,
+                tgt_prob5: [
+                    c[0] as f32,
+                    c[1] as f32,
+                    c[2] as f32,
+                    c[3] as f32,
+                    c[4] as f32,
+                ],
+                w: item.weight,
                 tag: item.kind.tag(),
                 upgraded_3ply_cube: false,
             })
@@ -2569,11 +2713,11 @@ fn save_bank_npz(
     hard_s: f64,
     elapsed_s: f64,
     is_partial: bool,
-) -> Result<[usize; 5], String> {
+) -> Result<[usize; 6], String> {
     let feat_dim = args.mode.feature_dim();
     let total_rows = broad_rows.len() + rollout_rows.len();
 
-    let mut tag_counts = [0usize; 5];
+    let mut tag_counts = [0usize; 6];
     for row in broad_rows.iter().chain(rollout_rows.iter()) {
         if (row.tag as usize) < tag_counts.len() {
             tag_counts[row.tag as usize] += 1;
@@ -2605,6 +2749,9 @@ fn save_bank_npz(
         "broad_rows": completed_broad,
         "hard_rows": hard_rows_written,
         "rival_rows": rival_rows_written,
+        "sibling_anchor_rows": tag_counts[TAG_SIBLING_ANCHOR as usize],
+        "include_siblings": args.include_siblings,
+        "sibling_top_k": args.sibling_top_k,
         "upgraded_3ply_cubes": upgraded_3ply_cubes,
         "tag_counts": {
             "broad_checker": tag_counts[TAG_BROAD_CHECKER as usize],
@@ -2612,6 +2759,7 @@ fn save_bank_npz(
             "hard_contact": tag_counts[TAG_HARD_CONTACT as usize],
             "hard_cube": tag_counts[TAG_HARD_CUBE as usize],
             "rival_candidate": tag_counts[TAG_RIVAL_CANDIDATE as usize],
+            "sibling_anchor": tag_counts[TAG_SIBLING_ANCHOR as usize],
         },
         "hard_weight": args.hard_weight,
         "rollout": {
@@ -3089,12 +3237,14 @@ fn run() -> Result<(), String> {
     );
 
     eprintln!(
-        "label_bank | mode={} model={} hidden={:?} broad={} hard={} trials={} trunc={} vr={} threads={} seed={} resume={}",
+        "label_bank | mode={} model={} hidden={:?} broad={} hard={} siblings={} top_k={} trials={} trunc={} vr={} threads={} seed={} resume={}",
         args.mode.as_str(),
         args.model.display(),
         hidden_sizes,
         args.broad_positions,
         args.hard_positions,
+        args.include_siblings,
+        args.sibling_top_k,
         args.rollout_trials,
         args.rollout_truncate,
         args.rollout_vr_plies,
@@ -3116,6 +3266,8 @@ fn run() -> Result<(), String> {
         args.broad_positions,
         args.hard_positions,
         args.explore_prob,
+        args.include_siblings,
+        args.sibling_top_k,
         args.seed,
         t_start,
         &logger,
@@ -3283,7 +3435,9 @@ fn run() -> Result<(), String> {
         broad_schedule.sort_by_key(|&abs_idx| {
             let tier = match mined.broad[abs_idx].kind {
                 LabelKind::BroadCube => 0u8,
-                _ => 1u8,
+                LabelKind::BroadChecker => 1u8,
+                LabelKind::SiblingAnchor => 2u8,
+                _ => 2u8,
             };
             (
                 tier,
@@ -3726,13 +3880,14 @@ fn run() -> Result<(), String> {
     );
 
     eprintln!(
-        "wrote {} ({total_rows} rows: broad_checker={}, broad_cube={}, hard_contact={}, hard_cube={}, rival={}) in {final_elapsed:.2}s",
+        "wrote {} ({total_rows} rows: broad_checker={}, broad_cube={}, hard_contact={}, hard_cube={}, rival={}, sibling_anchor={}) in {final_elapsed:.2}s",
         args.out.display(),
         tag_counts[0],
         tag_counts[1],
         tag_counts[2],
         tag_counts[3],
         tag_counts[4],
+        tag_counts[5],
     );
     Ok(())
 }
@@ -3788,6 +3943,8 @@ mod tests {
             64,
             16,
             0.12,
+            false,
+            3,
             20261206,
             Instant::now(),
             &logger_noop,
@@ -3801,6 +3958,8 @@ mod tests {
             64,
             16,
             0.12,
+            false,
+            3,
             20261206,
             Instant::now(),
             &logger_file,
@@ -3933,6 +4092,8 @@ mod tests {
             rollout_truncate: 12,
             rollout_vr_plies: 6,
             explore_prob: 0.12,
+            include_siblings: false,
+            sibling_top_k: 3,
             threads: 2,
             seed: 4242,
             out: tmp_npz.clone(),
@@ -4084,12 +4245,14 @@ mod tests {
                 cube: Some(cube),
                 kind: LabelKind::HardCube,
                 is_cube_action: true,
+                weight: 1.0,
             },
             MinedItem {
                 board,
                 cube: Some(cube),
                 kind: LabelKind::HardContact,
                 is_cube_action: false,
+                weight: 1.0,
             },
         ];
         let ro_cfg = RolloutConfig {
@@ -4139,6 +4302,78 @@ mod tests {
             );
             assert_eq!(got.w.to_bits(), exp.w.to_bits());
             assert_eq!(got.tag, exp.tag);
+        }
+    }
+
+    #[test]
+    fn include_siblings_mines_and_labels_prob5_deterministically() {
+        let model_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../local-exports/cubeless_prob5_512_512_256_256.bin");
+        if !model_path.exists() {
+            eprintln!("skipping: local-exports/cubeless_prob5_512_512_256_256.bin not found");
+            return;
+        }
+        let model = Arc::new(Model::load(&model_path).expect("load prob5 model"));
+        let mut cfg = SearchConfig::default_for_mode(EngineMode::Prob5);
+        cfg.board_sanity = true;
+        cfg.threads = 1;
+        cfg.cache_mb = 4;
+        let engine =
+            Engine::from_model_with_config(model, EngineMode::Prob5, cfg).expect("build engine");
+        let pool1 = build_all_core_pool(1).expect("pool 1");
+        let pool4 = build_all_core_pool(4).expect("pool 4");
+        let logger = MetricsLogger::new(None).expect("noop logger");
+
+        let b1 = mine_positions(
+            &pool1,
+            &engine,
+            BankMode::Prob5,
+            24,
+            0,
+            0.12,
+            true,
+            3,
+            20261213,
+            Instant::now(),
+            &logger,
+        )
+        .expect("mine siblings 1t");
+        let b4 = mine_positions(
+            &pool4,
+            &engine,
+            BankMode::Prob5,
+            24,
+            0,
+            0.12,
+            true,
+            3,
+            20261213,
+            Instant::now(),
+            &logger,
+        )
+        .expect("mine siblings 4t");
+
+        assert_eq!(b1.broad.len(), b4.broad.len());
+        let n_2ply = b1
+            .broad
+            .iter()
+            .filter(|it| matches!(it.kind, LabelKind::BroadChecker))
+            .count();
+        let n_anc = b1
+            .broad
+            .iter()
+            .filter(|it| matches!(it.kind, LabelKind::SiblingAnchor))
+            .count();
+        assert_eq!(n_2ply, 24);
+        assert!(n_anc > 0, "expected sibling anchor rows");
+
+        let mut scratch = engine.new_scratch();
+        for item in b1.broad.iter().take(12) {
+            let row =
+                label_broad_item(&engine, BankMode::Prob5, item, &mut scratch).expect("label item");
+            assert_eq!(row.w.to_bits(), item.weight.to_bits());
+            assert_eq!(row.tag, item.kind.tag());
+            assert!(row.w > 0.0 && row.w <= 1.0);
         }
     }
 }
