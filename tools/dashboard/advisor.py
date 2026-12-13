@@ -312,7 +312,7 @@ def build_advisor(
                 "Click Resume Run to pick up seamlessly with exact Adam optimizer moments and LR schedule preserved."
                 if r_kind == "exact_state"
                 else (
-                    "Click Resume Run to continue deterministic Rust ExIt labeling from the saved `.partial.npz` bank."
+                    "Click Resume Run to continue Rust ExIt labeling from the saved bank or shard journal."
                     if r_kind == "partial_bank"
                     else "Click Resume Run to continue from the latest saved weights checkpoint."
                 )

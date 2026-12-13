@@ -567,11 +567,11 @@
             <div id="comp-sec-label" class="form-grid-3" style="display:none">
               <div class="field">
                 <label for="comp-hard-pos">Hard Contact/Cube Positions</label>
-                <input type="number" id="comp-hard-pos" class="input mono" value="30000" step="5000" min="100" />
+                <input type="number" id="comp-hard-pos" class="input mono" value="30000" min="0" />
               </div>
               <div class="field">
                 <label for="comp-broad-pos">Broad Self-Play Positions</label>
-                <input type="number" id="comp-broad-pos" class="input mono" value="400000" step="50000" min="100" />
+                <input type="number" id="comp-broad-pos" class="input mono" value="400000" min="0" />
               </div>
               <div class="field">
                 <label for="comp-hard-weight">Hard Position Sample Weight</label>
@@ -579,15 +579,28 @@
               </div>
               <div class="field">
                 <label for="comp-rollout-trials">VR Rollout Trials</label>
-                <input type="number" id="comp-rollout-trials" class="input mono" value="144" step="36" min="36" />
+                <input type="number" id="comp-rollout-trials" class="input mono" value="144" min="1" />
               </div>
               <div class="field">
                 <label for="comp-rollout-trunc">Rollout Truncate Depth</label>
-                <input type="number" id="comp-rollout-trunc" class="input mono" value="8" min="2" max="20" />
+                <input type="number" id="comp-rollout-trunc" class="input mono" value="8" min="0" max="65535" />
               </div>
               <div class="field">
                 <label for="comp-rollout-vr-plies">Rollout VR Plies</label>
-                <input type="number" id="comp-rollout-vr-plies" class="input mono" value="6" min="0" max="20" />
+                <input type="number" id="comp-rollout-vr-plies" class="input mono" value="6" min="0" max="65535" />
+              </div>
+              <div class="field">
+                <label for="comp-label-seed">Mining Seed</label>
+                <input type="text" inputmode="numeric" id="comp-label-seed" class="input mono" value="20261206" />
+              </div>
+              <div class="field">
+                <label for="comp-explore-prob">Exploration Probability</label>
+                <input type="number" id="comp-explore-prob" class="input mono" value="0.12" min="0" max="1" step="any" />
+              </div>
+              <div class="field">
+                <label class="checkbox-row"><input type="checkbox" id="comp-include-siblings" /> Include Sibling Moves</label>
+                <label for="comp-sibling-top-k">2-ply Moves per Turn</label>
+                <input type="number" id="comp-sibling-top-k" class="input mono" value="3" min="1" />
               </div>
             </div>
 

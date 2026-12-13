@@ -28,6 +28,7 @@ from typing import Any
 import zipfile
 
 from third_party_opponents.gnubg.binary import resolve_gnubg_command
+from . import label_bank
 
 # ---------------------------------------------------------------------------
 # Hardware & Architecture Math (Apple Silicon M4 Pro: 10P+4E, 16 MB shared L2)
@@ -1189,7 +1190,7 @@ def _resolve_resume_info(
     total_items: int | None,
     epochs_done: int | None,
     total_epochs: int | None,
-    command: str | None,
+    active_info: dict[str, Any] | None,
 ) -> dict[str, Any]:
     empty = {
         "resumable": False,
@@ -1239,26 +1240,24 @@ def _resolve_resume_info(
                     "resume_note": f"Saved at {_prog_str()} · Adam + LR preserved",
                 }
 
-    # 2. Rust label_bank `.partial.npz`
-    if tool == "label_bank":
+    # 2. A graceful pause writes an NPZ. A crash may leave only the shard journal.
+    if tool == "label_bank" and status not in ("running", "starting", "queued", "stopping"):
         part_cands: list[str | None] = [run_end.get("resume_state_path")]
         if save_path:
-            part_cands.append(f"{save_path}.partial.npz")
+            part_cands.extend(f"{save_path}{suffix}" for suffix in label_bank.PARTIAL_SUFFIXES)
+        for ck in reversed(checkpoints):
+            part_cands.extend([ck.get("resume_state_path"), ck.get("path")])
         for cand in part_cands:
             rel = _resolve_existing_rel(cand, repo_root)
-            if rel:
-                if command and "--resume" not in command:
-                    rcmd = f"{command} --resume"
-                elif command:
-                    rcmd = command
-                else:
-                    out_target = save_path or rel[:-len(".partial.npz")]
-                    rcmd = f"caffeinate -i cargo run --release --manifest-path rust/Cargo.toml -p puretd-search --example label_bank -- --resume --out {out_target}"
+            if rel and rel.endswith(label_bank.PARTIAL_SUFFIXES):
+                settings = label_bank.saved_recipe(run_start, active_info or {})
+                settings["save_path"] = rel.rsplit(".partial.", 1)[0]
                 return {
                     "resumable": True,
                     "resume_kind": "partial_bank",
                     "resume_state_path": rel,
-                    "resume_command": rcmd,
+                    "resume_command": label_bank.resume_command(settings),
+                    "label_bank_settings": settings,
                     "resume_note": f"Partial bank at {_prog_str()} · deterministic resume",
                 }
 
@@ -1336,6 +1335,12 @@ def _parse_metrics_file_cached(metrics_path: Path) -> tuple[dict[str, Any], os.s
             continue
         kind = ev.get("event")
         if kind == "run_start":
+            # A CLI resume can append to the same log. A previous interrupt
+            # must not expose another Resume button for the new process.
+            if ev.get("tool") == "label_bank":
+                run_end = {}
+                checkpoints.clear()
+                last_point = {}
             run_start = ev
         elif kind == "run_end":
             run_end = ev
@@ -1496,8 +1501,12 @@ def parse_metrics_jsonl(
     )
     stage_id = (active_info or {}).get("stage_id") or run_start.get("stage_id")
     track = (active_info or {}).get("track") or run_start.get("track") or run_start.get("game_mode")
-    if track == "cubeless-money":
+    if tool == "label_bank" and not track:
+        track = run_start.get("mode")
+    if track in label_bank.PROB5_MODES:
         track = "cubeless_prob5"
+    elif track == "cubeful":
+        track = "cubeful-money"
 
     hidden = run_start.get("hidden_sizes") or run_start.get("hidden")
     if isinstance(hidden, list) and hidden:
@@ -1538,7 +1547,7 @@ def parse_metrics_jsonl(
         total_items=int(total_items) if total_items is not None else None,
         epochs_done=int(epochs_done) if epochs_done is not None else None,
         total_epochs=int(total_epochs) if total_epochs is not None else None,
-        command=cmd_resolved,
+        active_info=active_info,
     )
 
     summary = {

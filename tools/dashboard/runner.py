@@ -21,6 +21,7 @@ import threading
 import time
 from typing import Any
 
+from . import label_bank
 from .advisor import POWER_PROFILES
 from .registry import (
     compute_l2_footprint,
@@ -279,6 +280,8 @@ def estimate_job(
     if game_mode == "cubeless_prob5":
         game_mode = "cubeless-money"
     is_prob5 = (tool == "train_prob5") or (game_mode == "cubeless-money" and "prob5" in str(payload.get("base_ckpt") or payload.get("teacher_ckpt") or ""))
+    if tool == "label_bank":
+        is_prob5 = (payload.get("mode") or game_mode) in label_bank.PROB5_MODES
     is_cubeful = game_mode == "cubeful-money" and not is_prob5
 
     base_ckpt, err = _safe_rel_path(payload.get("base_ckpt"), repo_root)
@@ -637,12 +640,17 @@ def estimate_job(
         bottleneck = "CPU NEON Threaded Collector"
 
     elif tool == "label_bank":
-        broad = max(0, int(float(payload.get("broad_positions") if payload.get("broad_positions") is not None else 100_000)))
-        hard = max(0, int(float(payload.get("hard_positions") if payload.get("hard_positions") is not None else 10_000)))
-        hard_weight = float(payload.get("hard_weight") or 3.0)
-        trials = max(6, int(float(payload.get("rollout_trials") or 72)))
-        trunc = max(2, int(float(payload.get("rollout_truncate") or 12)))
-        vr_plies = max(0, int(float(payload.get("rollout_vr_plies") if payload.get("rollout_vr_plies") is not None else 6)))
+        try:
+            options = label_bank.numeric_options(payload)
+        except (TypeError, ValueError, OverflowError) as err:
+            errors.append({"code": "invalid_label_bank", "message": str(err)})
+            options = label_bank.numeric_options({})
+        broad = options["broad_positions"]
+        hard = options["hard_positions"]
+        trials = options["rollout_trials"]
+        bearoff, err = _safe_rel_path(payload.get("bearoff"), repo_root)
+        if err:
+            errors.append({"code": "invalid_path", "message": err})
         mode_arg = "prob5" if is_prob5 else "cubeful"
         model_bin = base_ckpt or (
             "local-exports/cubeless_prob5_512_512_256_256.bin"
@@ -660,23 +668,14 @@ def estimate_job(
                 "--manifest-path", str(repo_root / "rust" / "Cargo.toml"),
                 "-p", "puretd-search", "--example", "label_bank", "--",
             ]
-        argv.extend([
-            "--model", model_bin,
-            "--bearoff", "local-exports/bg_bearoff_c.bin",
-            "--mode", mode_arg,
-            "--broad-positions", str(broad),
-            "--hard-positions", str(hard),
-            "--hard-weight", f"{hard_weight:g}",
-            "--rollout-trials", str(trials),
-            "--rollout-truncate", str(trunc),
-            "--rollout-vr-plies", str(vr_plies),
-            "--threads", str(workers),
-            "--out", out_npz,
-        ])
+        argv.extend(label_bank.flags({
+            **options, "base_ckpt": model_bin, "bearoff": bearoff, "mode": mode_arg,
+            "workers": workers, "save_path": out_npz,
+        }))
         if auto_resume or resume_state_path:
             argv.append("--resume")
-        if payload.get("checkpoint_every"):
-            argv.extend(["--checkpoint-every", str(max(1, int(float(payload["checkpoint_every"]))))])
+        if strict_inputs and resume_state_path and not (repo_root / resume_state_path).is_file():
+            errors.append({"code": "missing_input", "message": f"Partial bank not found: {resume_state_path}"})
         if metrics_log_path:
             argv.extend(["--metrics-log", metrics_log_path])
         if workers > 1:
@@ -1172,7 +1171,8 @@ class JobManager:
         log_abs = run_dir / "stdout.log"
         track = (
             "cubeless_prob5"
-            if (tool == "train_prob5" or payload.get("game_mode") in ("cubeless-money", "cubeless_prob5"))
+            if (tool == "train_prob5" or payload.get("game_mode") in label_bank.PROB5_MODES
+                or (tool == "label_bank" and payload.get("mode") == "prob5"))
             else "cubeful-money"
         )
 
@@ -1862,9 +1862,12 @@ class JobManager:
             payload["resume_state_path"] = resume_state
             payload.pop("expand", None)
         elif resume_kind == "partial_bank":
-            payload["auto_resume"] = True
-            if not payload.get("save_path") and resume_state and resume_state.endswith(".partial.npz"):
-                payload["save_path"] = resume_state[:-len(".partial.npz")]
+            for key in label_bank.RECIPE_KEYS:
+                payload.pop(key, None)
+            payload.update(run["label_bank_settings"])
+            payload["resume_state_path"] = resume_state
+            if not payload.get("base_ckpt"):
+                return 400, {"ok": False, "error": "Cannot resume label bank without the original teacher model."}
         elif resume_kind == "checkpoint_only" and resume_state:
             payload["base_ckpt"] = resume_state
             payload["expand"] = False
@@ -1963,7 +1966,8 @@ class JobManager:
                         pass
                 sp = info.get("save_path")
                 if not interrupted_clean and was_stopped and sp:
-                    if (self.repo_root / f"{sp}.resume.pt").is_file() or (self.repo_root / f"{sp}.partial.npz").is_file():
+                    if any((self.repo_root / f"{sp}{suffix}").is_file()
+                           for suffix in (".resume.pt", *label_bank.PARTIAL_SUFFIXES)):
                         interrupted_clean = True
 
                 if interrupted_clean:
