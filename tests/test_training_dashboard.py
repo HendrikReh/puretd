@@ -610,6 +610,164 @@ def test_estimate_auto_resume_and_save_every_minutes(live_server):
     assert "--resume" in est_lb["argv"]
 
 
+def test_label_bank_builder_preserves_explicit_options(tmp_path: Path):
+    estimate = estimate_job(tmp_path, {
+        "tool": "label_bank", "game_mode": "cubeless-money",
+        "base_ckpt": "local-exports/wide.bin", "bearoff": "none",
+        "include_siblings": True, "sibling_top_k": 5, "seed": 0,
+        "explore_prob": 0, "hard_positions": 0, "checkpoint_every": 0,
+        "rollout_truncate": 0, "rollout_trials": 3,
+    })
+    assert estimate["ok"], estimate["errors"]
+    argv = estimate["argv"]
+    assert "--include-siblings" in argv
+    for flag, value in {
+        "--mode": "prob5", "--seed": "0", "--sibling-top-k": "5",
+        "--explore-prob": "0", "--checkpoint-every": "0", "--bearoff": "none",
+        "--hard-positions": "0", "--rollout-truncate": "0", "--rollout-trials": "3",
+    }.items():
+        assert argv[argv.index(flag) + 1] == value
+    for bad in ({"seed": -1}, {"sibling_top_k": 0}, {"explore_prob": 1.1},
+                {"bearoff": "../outside.bin"}):
+        assert not estimate_job(tmp_path, {"tool": "label_bank", **bad})["ok"]
+
+
+@pytest.mark.parametrize("suffix", [".partial.npz", ".partial.shards"])
+def test_resume_external_label_bank_keeps_mining_recipe(tmp_path: Path, suffix):
+    import shlex
+
+    # CLI run with only JSONL, including the pre-upgrade argv-only sibling options.
+    run_dir = tmp_path / "runs" / "manual"
+    run_dir.mkdir(parents=True)
+    output = "working_models/round 1.npz"
+    checkpoint = output + suffix
+    (tmp_path / "working_models").mkdir()
+    (tmp_path / checkpoint).write_bytes(b"checkpoint")
+    (tmp_path / "local-exports").mkdir()
+    (tmp_path / "local-exports/wide.bin").touch()
+    flags = [
+        "--model", "local-exports/wide.bin", "--mode", "prob5", "--bearoff", "none",
+        "--seed", "18446744073709551615", "--include-siblings", "--sibling-top-k", "5",
+        "--broad-positions", "500000", "--hard-positions", "0", "--explore-prob", "0.097654321",
+        "--checkpoint-every", "10000", "--threads", "14", "--out", output,
+    ]
+    events = [
+        {"tool": "label_bank", "event": "run_start", "mode": "prob5",
+         "game_mode": "cubeless-prob5", "base_ckpt": "local-exports/wide.bin",
+         "save_path": output, "argv": ["./label_bank", *flags, "--metrics-log", "old.jsonl"]},
+        {"tool": "label_bank", "event": "checkpoint", "path": checkpoint,
+         "resume_state_path": checkpoint},
+    ]
+    if suffix == ".partial.npz":
+        events.append({"tool": "label_bank", "event": "run_end", "status": "interrupted"})
+    (run_dir / "metrics.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+    # A fresh metrics file without a run_end can belong to a live, unmanaged process.
+    if suffix == ".partial.shards":
+        import os
+        assert not scan_runs(tmp_path)["runs"][0]["resumable"]
+        os.utime(run_dir / "metrics.jsonl", (100, 100))
+    run = scan_runs(tmp_path)["runs"][0]
+    assert run["resumable"] and run["resume_kind"] == "partial_bank"
+    assert run["resume_state_path"] == checkpoint
+    assert run["track"] == "cubeless_prob5"
+
+    # A real, harmless stand-in records what one-click resume actually launches.
+    binary = tmp_path / "rust/target/release/examples/label_bank"
+    binary.parent.mkdir(parents=True)
+    binary.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > resumed-args.txt\n')
+    binary.chmod(0o755)
+    manager = JobManager(tmp_path, EventBroadcaster())
+    code, response = manager.resume_job("manual", {"caffeinate": False, "workers": 2})
+    assert code == 201, response
+    deadline = time.monotonic() + 10
+    while manager.active_jobs() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    launched = (tmp_path / "resumed-args.txt").read_text().splitlines()
+    for argv, threads in [(shlex.split(run["resume_command"]), "14"), (launched, "2")]:
+        assert argv.count("--resume") == 1
+        assert "--include-siblings" in argv
+        for flag in flags:
+            if flag.startswith("--") and flag != "--include-siblings":
+                expected = threads if flag == "--threads" else flags[flags.index(flag) + 1]
+                assert argv[argv.index(flag) + 1] == expected
+    assert "old.jsonl" not in launched
+    assert (tmp_path / checkpoint).read_bytes() == b"checkpoint"
+
+
+def test_label_bank_shard_from_checkpoint_event_without_save_path(tmp_path: Path):
+    run_dir = tmp_path / "runs" / "crashed"
+    run_dir.mkdir(parents=True)
+    shard = "work.npz.partial.shards"
+    (tmp_path / shard).touch()
+    events = [
+        {"tool": "label_bank", "event": "run_start", "mode": "prob5"},
+        {"event": "checkpoint", "kind": "shard", "path": shard},
+        {"event": "run_end", "status": "failed"},
+    ]
+    (run_dir / "metrics.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+    run = scan_runs(tmp_path)["runs"][0]
+    assert run["resume_state_path"] == shard
+    assert "--out work.npz" in run["resume_command"]
+
+
+def test_label_bank_restarted_in_same_metrics_log_is_not_resumable(tmp_path: Path):
+    log = tmp_path / "runs/manual/metrics.jsonl"
+    log.parent.mkdir(parents=True)
+    (tmp_path / "bank.npz.partial.shards").touch()
+    start = {"tool": "label_bank", "event": "run_start", "save_path": "bank.npz"}
+    events = [start, {"event": "run_end", "status": "interrupted"}, start]
+    log.write_text("".join(json.dumps(e) + "\n" for e in events))
+    run = scan_runs(tmp_path)["runs"][0]
+    assert run["status"] == "running"
+    assert not run["resumable"]
+
+
+def test_label_bank_saved_command_preserves_only_known_options(tmp_path: Path):
+    import shlex
+
+    log = tmp_path / "runs/old/metrics.jsonl"
+    log.parent.mkdir(parents=True)
+    (tmp_path / "bank.npz.partial.shards").touch()
+    start = {"tool": "label_bank", "event": "run_start", "save_path": "bank.npz"}
+    log.write_text(json.dumps(start) + "\n")
+    old = {
+        "status": "failed", "tool": "label_bank",
+        "original_payload": {"base_ckpt": "old.bin", "seed": 1, "include_siblings": False},
+        "command": ("some-old-labeler --model 'my teacher.bin' --mode prob5 --seed 44 "
+                    "--include-siblings --sibling-top-k 4 --hard-positions 0 "
+                    "--out bank.npz --metrics-log old.jsonl --resume"),
+    }
+    run = scan_runs(tmp_path, {"old": old})["runs"][0]
+    argv = shlex.split(run["resume_command"])
+    assert argv.count("--resume") == 1
+    assert argv[argv.index("--model") + 1] == "my teacher.bin"
+    assert "--include-siblings" in argv and "--sibling-top-k" in argv
+    assert argv[argv.index("--seed") + 1] == "44"
+    assert "some-old-labeler" not in argv and "old.jsonl" not in argv
+
+
+def test_label_bank_cli_defaults_override_stale_dashboard_payload(tmp_path: Path):
+    log = tmp_path / "runs/manual/metrics.jsonl"
+    log.parent.mkdir(parents=True)
+    (tmp_path / "bank.npz.partial.shards").touch()
+    start = {
+        "tool": "label_bank", "event": "run_start", "save_path": "bank.npz",
+        "bearoff": None, "mode": "prob5",
+        "argv": ["label_bank", "--model", "wide.bin", "--mode", "prob5", "--out", "bank.npz"],
+    }
+    log.write_text(json.dumps(start) + "\n")
+    job = {
+        "tool": "label_bank", "status": "stopped",
+        "original_payload": {"broad_positions": 99, "include_siblings": True, "seed": 123},
+    }
+    run = scan_runs(tmp_path, {"manual": job})["runs"][0]
+    saved = run["label_bank_settings"]
+    assert saved["bearoff"] == "none"
+    assert not saved["include_siblings"]
+    assert saved["broad_positions"] == 1000 and saved["hard_positions"] == 200
+    assert saved.get("seed", 20261206) == 20261206
+
+
 def test_resume_detection_all_three_kinds_and_advisor_card(tmp_path: Path):
     wm = tmp_path / "working_models"
     wm.mkdir()

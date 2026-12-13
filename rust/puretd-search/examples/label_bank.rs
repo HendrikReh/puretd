@@ -11,7 +11,7 @@
 //!   `rollout_cube`), weighted by `--hard-weight`.
 //!
 //! Supports bulletproof interruption & resume (`SIGINT`/`SIGTERM` graceful flush to
-//! `<out>.partial.npz`, periodic checkpoints via `--checkpoint-every`, and exact resume via
+//! `<out>.partial.npz`, periodic checkpoints in `<out>.partial.shards`, and exact resume via
 //! `--resume`). Writes a standard uncompressed `.npz` archive (ZIP STORE + NumPy NPY v1.0,
 //! zero extra crates) containing `x.npy`, `tgt.npy`, `w.npy`, `tag.npy`, and `meta.npy`, plus
 //! optional structured JSONL telemetry (`--metrics-log` or `BG_METRICS_LOG`).
@@ -21,7 +21,7 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -41,7 +41,7 @@ use serde_json::{json, Value};
 
 const MAX_FEAT_DIM: usize = BASE_FEATURES_196 + 4;
 const SHARD_MAGIC: &[u8; 8] = b"PTLBSHD1";
-const SHARD_VERSION: u32 = 1;
+const SHARD_VERSION: u32 = 2;
 const TAIL_TRIAL_CHUNK: u32 = 4;
 
 const TAG_BROAD_CHECKER: u8 = 0;
@@ -82,7 +82,8 @@ fn stop_requested() -> bool {
     STOP_REQUESTED.load(Ordering::Relaxed)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 enum BankMode {
     Cubeful,
     Prob5,
@@ -153,6 +154,89 @@ struct CliArgs {
     raw_argv: Vec<String>,
 }
 
+/// Inputs that determine position order, labels and weights. Thread count, output
+/// paths and checkpoint frequency can change without changing the bank.
+#[derive(Debug, Clone, serde::Serialize)]
+struct CheckpointConfig {
+    mode: BankMode,
+    seed: u64,
+    // Legacy NPZ metadata has only a path. New checkpoints can be relocated.
+    #[serde(skip)]
+    teacher_path: PathBuf,
+    teacher_crc32: u32,
+    bearoff_crc32: Option<u32>,
+    broad_positions: usize,
+    hard_positions: usize,
+    hard_weight_bits: u32,
+    rollout_trials: u32,
+    rollout_truncate: u16,
+    rollout_vr_plies: u16,
+    explore_prob_bits: u64,
+    include_siblings: bool,
+    sibling_top_k: usize,
+}
+
+impl CheckpointConfig {
+    fn new(args: &CliArgs) -> Result<Self, String> {
+        // Use the journal's CRC implementation to detect accidental file replacement
+        // at the same path. Stream the bearoff database only once per invocation.
+        fn checksum(path: &Path) -> Result<u32, String> {
+            let mut reader =
+                File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+            let mut buf = vec![0; 128 * 1024];
+            let mut crc = !0u32;
+            loop {
+                let n = reader
+                    .read(&mut buf)
+                    .map_err(|e| format!("read {}: {e}", path.display()))?;
+                if n == 0 {
+                    return Ok(!crc);
+                }
+                crc = crc32_update(crc, &buf[..n]);
+            }
+        }
+        Ok(Self {
+            mode: args.mode,
+            seed: args.seed,
+            teacher_path: args.model.clone(),
+            teacher_crc32: checksum(&args.model)?,
+            bearoff_crc32: args
+                .bearoff
+                .as_deref()
+                .filter(|p| p.exists())
+                .map(checksum)
+                .transpose()?,
+            broad_positions: args.broad_positions,
+            hard_positions: args.hard_positions,
+            hard_weight_bits: args.hard_weight.to_bits(),
+            rollout_trials: args.rollout_trials,
+            rollout_truncate: args.rollout_truncate,
+            rollout_vr_plies: args.rollout_vr_plies,
+            explore_prob_bits: args.explore_prob.to_bits(),
+            include_siblings: args.include_siblings,
+            sibling_top_k: args.sibling_top_k,
+        })
+    }
+
+    fn validate(&self, saved: Value) -> Result<(), String> {
+        let expected = json!(self);
+        if saved != expected {
+            let keys = expected
+                .as_object()
+                .unwrap()
+                .keys()
+                .filter(|k| saved.get(*k) != expected.get(*k))
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!(
+                "incompatible checkpoint ({keys}): restore original inputs or use a new --out"
+            ));
+        }
+        Ok(())
+    }
+}
+
 fn partial_npz_path(out: &Path) -> PathBuf {
     let mut os = out.as_os_str().to_os_string();
     os.push(".partial.npz");
@@ -200,13 +284,16 @@ fn print_usage() {
            --seed U64               Deterministic seed (default: 20261206)\n\
            --out PATH               Output uncompressed .npz path\n\
            --metrics-log PATH       Optional JSONL telemetry log path (or BG_METRICS_LOG env)\n\
-           --resume                 Resume from <out>.partial.npz if present\n\
-           --checkpoint-every N     Save <out>.partial.npz every N items (default: 500 broad / 25 hard; 0 = interrupt-only)"
+           --resume                 Resume from compatible <out>.partial.npz and/or <out>.partial.shards\n\
+           --checkpoint-every N     Append to <out>.partial.shards every N items (default: 500 broad / 25 hard; 0 = interrupt-only)"
     );
 }
 
 fn parse_args() -> Result<CliArgs, String> {
-    let raw_argv: Vec<String> = env::args().collect();
+    parse_argv(env::args().collect())
+}
+
+fn parse_argv(raw_argv: Vec<String>) -> Result<CliArgs, String> {
     let mut model: Option<PathBuf> = None;
     let mut bearoff: Option<PathBuf> = Some(PathBuf::from("local-exports/bg_bearoff_c.bin"));
     let mut bearoff_explicit = false;
@@ -2250,8 +2337,7 @@ fn parse_optional_index_list(
 
 fn load_partial_resume(
     path: &Path,
-    mode: BankMode,
-    expected_seed: u64,
+    config: &CheckpointConfig,
     max_broad: usize,
     max_rollout: usize,
 ) -> Result<PartialResumeState, String> {
@@ -2262,6 +2348,49 @@ fn load_partial_resume(
             .ok_or_else(|| "partial npz missing meta.npy".to_string())?,
     )?;
 
+    let mode = config.mode;
+    let expected_seed = config.seed;
+    if let Some(saved) = meta.get("checkpoint_config") {
+        config.validate(saved.clone())?;
+    } else {
+        // Earlier NPZ files stored only some parameters. Pre-sibling banks
+        // always used non-sibling mining. Also verify the actual slots below.
+        let teacher = meta["teacher"]
+            .as_str()
+            .ok_or("missing legacy teacher path")?;
+        if Path::new(teacher) != config.teacher_path
+            && !matches!(
+                (fs::canonicalize(teacher), fs::canonicalize(&config.teacher_path)),
+                (Ok(saved), Ok(current)) if saved == current
+            )
+        {
+            return Err("incompatible legacy partial bank: restore the original teacher".into());
+        }
+        let siblings = meta
+            .get("include_siblings")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if siblings != config.include_siblings
+            || (siblings && meta["sibling_top_k"].as_u64() != Some(config.sibling_top_k as u64))
+            || meta["planned_broad"].as_u64() != Some(max_broad as u64)
+            || meta["planned_hard"]
+                .as_u64()
+                .zip(meta["planned_rivals"].as_u64())
+                .and_then(|(a, b)| a.checked_add(b))
+                != Some(max_rollout as u64)
+            || meta["hard_weight"].as_f64().map(|w| (w as f32).to_bits())
+                != Some(config.hard_weight_bits)
+            || meta["explore_prob"].as_f64() != Some(f64::from_bits(config.explore_prob_bits))
+            || meta["rollout"]["trials"].as_u64() != Some(config.rollout_trials.into())
+            || meta["rollout"]["truncate_plies"].as_u64() != Some(config.rollout_truncate.into())
+            || meta["rollout"]["vr_plies"].as_u64() != Some(config.rollout_vr_plies.into())
+        {
+            return Err(
+                "incompatible legacy partial bank: restore original mining and rollout options"
+                    .into(),
+            );
+        }
+    }
     let saved_mode = meta
         .get("mode")
         .and_then(Value::as_str)
@@ -2448,8 +2577,7 @@ struct ShardRecord {
 
 fn append_checkpoint_shard(
     path: &Path,
-    mode: BankMode,
-    seed: u64,
+    config: &CheckpointConfig,
     records: &[ShardRecord],
 ) -> Result<(), String> {
     if records.is_empty() {
@@ -2469,18 +2597,15 @@ fn append_checkpoint_shard(
         .map_err(|e| format!("open shard journal '{}': {e}", path.display()))?;
     let mut w = BufWriter::with_capacity(256 * 1024, file);
 
+    let mode = config.mode;
     let feat_dim = mode.feature_dim();
-    let mode_byte: u8 = match mode {
-        BankMode::Cubeful => 0,
-        BankMode::Prob5 => 1,
-    };
 
     if need_header {
+        let metadata = serde_json::to_vec(config).map_err(|e| e.to_string())?;
         w.write_all(SHARD_MAGIC)
             .and_then(|_| w.write_all(&SHARD_VERSION.to_le_bytes()))
-            .and_then(|_| w.write_all(&[mode_byte, 0, 0, 0]))
-            .and_then(|_| w.write_all(&seed.to_le_bytes()))
-            .and_then(|_| w.write_all(&(feat_dim as u32).to_le_bytes()))
+            .and_then(|_| w.write_all(&(metadata.len() as u32).to_le_bytes()))
+            .and_then(|_| w.write_all(&metadata))
             .map_err(|e| format!("write shard header: {e}"))?;
     }
 
@@ -2535,8 +2660,7 @@ fn append_checkpoint_shard(
 #[allow(clippy::too_many_arguments)]
 fn replay_checkpoint_shards(
     path: &Path,
-    mode: BankMode,
-    expected_seed: u64,
+    config: &CheckpointConfig,
     broad_slots: &mut [Option<Arc<LabeledRow>>],
     rollout_slots: &mut [Option<Arc<LabeledRow>>],
     broad_completed: &mut usize,
@@ -2545,48 +2669,43 @@ fn replay_checkpoint_shards(
 ) -> Result<usize, String> {
     let bytes =
         fs::read(path).map_err(|e| format!("read shard journal '{}': {e}", path.display()))?;
-    if bytes.len() < 28 {
-        return Ok(0);
-    }
-    if &bytes[0..8] != SHARD_MAGIC {
+    if bytes.len() < 16 || &bytes[0..8] != SHARD_MAGIC {
         return Err(format!(
             "invalid shard journal magic in '{}'",
             path.display()
         ));
     }
     let version = read_u32_le(&bytes, 8)?;
-    if version != SHARD_VERSION {
-        return Err(format!("unsupported shard journal version {version}"));
-    }
-    let expected_mode_byte: u8 = match mode {
-        BankMode::Cubeful => 0,
-        BankMode::Prob5 => 1,
+    let mode = config.mode;
+    let feat_dim = mode.feature_dim();
+    let mut pos = match version {
+        SHARD_VERSION => {
+            let end = 16 + read_u32_le(&bytes, 12)? as usize;
+            let header = bytes.get(16..end).ok_or("truncated shard configuration")?;
+            config.validate(
+                serde_json::from_slice(header)
+                    .map_err(|e| format!("invalid shard configuration: {e}"))?,
+            )?;
+            end
+        }
+        1 => {
+            if bytes.len() < 28
+                || bytes[12] != u8::from(mode == BankMode::Prob5)
+                || bytes[16..24] != config.seed.to_le_bytes()
+                || read_u32_le(&bytes, 24)? as usize != feat_dim
+            {
+                return Err("incompatible legacy shard mode, seed or feature count".into());
+            }
+            28
+        }
+        _ => return Err(format!("unsupported shard journal version {version}")),
     };
-    if bytes[12] != expected_mode_byte {
-        return Err("shard journal mode does not match --mode".to_string());
-    }
-    let saved_seed = u64::from_le_bytes([
-        bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
-    ]);
-    if saved_seed != expected_seed {
-        return Err(format!(
-            "shard journal seed {saved_seed} does not match --seed {expected_seed}"
-        ));
-    }
-    let feat_dim = read_u32_le(&bytes, 24)? as usize;
-    if feat_dim != mode.feature_dim() {
-        return Err(format!(
-            "shard journal feat_dim {feat_dim} != expected {}",
-            mode.feature_dim()
-        ));
-    }
 
     let tgt_floats = match mode {
         BankMode::Cubeful => 1usize,
         BankMode::Prob5 => 5usize,
     };
     let rec_bytes = 1 + 4 + 1 + 1 + 4 + (tgt_floats + feat_dim) * 4;
-    let mut pos = 28usize;
     let mut replayed = 0usize;
 
     while pos + 12 <= bytes.len() {
@@ -2670,13 +2789,21 @@ fn replay_checkpoint_shards(
                 tag,
                 upgraded_3ply_cube: upgraded,
             });
+            let slot_count = if is_rollout {
+                rollout_slots.len()
+            } else {
+                broad_slots.len()
+            };
+            if abs_idx >= slot_count {
+                return Err(format!("shard index {abs_idx} exceeds mined positions"));
+            }
             if is_rollout {
-                if abs_idx < rollout_slots.len() && rollout_slots[abs_idx].is_none() {
+                if rollout_slots[abs_idx].is_none() {
                     rollout_slots[abs_idx] = Some(row);
                     *rollout_completed += 1;
                     replayed += 1;
                 }
-            } else if abs_idx < broad_slots.len() && broad_slots[abs_idx].is_none() {
+            } else if broad_slots[abs_idx].is_none() {
                 broad_slots[abs_idx] = Some(row);
                 *broad_completed += 1;
                 if upgraded {
@@ -2698,6 +2825,7 @@ fn replay_checkpoint_shards(
 fn save_bank_npz(
     path: &Path,
     args: &CliArgs,
+    config: &CheckpointConfig,
     model: &Model,
     broad_rows: &[Arc<LabeledRow>],
     broad_indices: Option<&[usize]>,
@@ -2780,6 +2908,7 @@ fn save_bank_npz(
     });
     if is_partial {
         if let Some(obj) = meta_val.as_object_mut() {
+            obj.insert("checkpoint_config".into(), json!(config));
             if let Some(idxs) = broad_indices {
                 obj.insert("completed_broad_indices".to_string(), json!(idxs));
             }
@@ -2971,8 +3100,6 @@ fn save_bank_npz(
 
 struct ShardFlushJob {
     shards_path: PathBuf,
-    mode: BankMode,
-    seed: u64,
     records: Vec<ShardRecord>,
     completed_broad: usize,
     completed_hard: usize,
@@ -2997,7 +3124,7 @@ struct AsyncCheckpointer {
 }
 
 impl AsyncCheckpointer {
-    fn spawn() -> Result<Self, String> {
+    fn spawn(config: CheckpointConfig) -> Result<Self, String> {
         let shared = Arc::new((
             Mutex::new(CheckpointerState {
                 queue: Vec::new(),
@@ -3029,8 +3156,7 @@ impl AsyncCheckpointer {
                     for job in jobs {
                         let res = append_checkpoint_shard(
                             &job.shards_path,
-                            job.mode,
-                            job.seed,
+                            &config,
                             &job.records,
                         );
                         match res {
@@ -3137,7 +3263,11 @@ impl Drop for AsyncCheckpointer {
 
 fn run() -> Result<(), String> {
     install_signal_handlers();
-    let args = Arc::new(parse_args()?);
+    run_with_args(parse_args()?)
+}
+
+fn run_with_args(args: CliArgs) -> Result<(), String> {
+    let args = Arc::new(args);
     let t_start = Instant::now();
     let logger = Arc::new(MetricsLogger::new(args.metrics_log.as_deref())?);
     let partial_path = partial_npz_path(&args.out);
@@ -3180,6 +3310,8 @@ fn run() -> Result<(), String> {
         }
         None => None,
     };
+
+    let config = CheckpointConfig::new(&args)?;
 
     // 3. Configure search engine (1 internal thread per outer rayon worker; shared cache
     //    disabled because broad workers each own a compact 512 KiB L2-resident local cache).
@@ -3224,6 +3356,8 @@ fn run() -> Result<(), String> {
             "rollout_truncate": args.rollout_truncate,
             "rollout_vr_plies": args.rollout_vr_plies,
             "explore_prob": args.explore_prob,
+            "include_siblings": args.include_siblings,
+            "sibling_top_k": args.sibling_top_k,
             "seed": args.seed,
             "resume": args.resume,
             "checkpoint_every_broad": args.checkpoint_every_broad,
@@ -3231,7 +3365,7 @@ fn run() -> Result<(), String> {
             "base_ckpt": args.model.display().to_string(),
             "save_path": args.out.display().to_string(),
             "partial_path": partial_path.display().to_string(),
-            "bearoff": args.bearoff.as_ref().map(|p| p.display().to_string()),
+            "bearoff": bearoff.as_ref().and(args.bearoff.as_ref()).map(|p| p.display().to_string()),
             "argv": args.raw_argv,
         }),
     );
@@ -3325,8 +3459,7 @@ fn run() -> Result<(), String> {
     if args.resume {
         let mut resumed_any = false;
         if partial_path.exists() {
-            let state =
-                load_partial_resume(&partial_path, args.mode, args.seed, n_broad, n_rollout)?;
+            let state = load_partial_resume(&partial_path, &config, n_broad, n_rollout)?;
             broad_slots = state.broad_slots;
             rollout_slots = state.rollout_slots;
             broad_completed = state.completed_broad;
@@ -3342,8 +3475,7 @@ fn run() -> Result<(), String> {
         if shards_path.exists() {
             let replayed = replay_checkpoint_shards(
                 &shards_path,
-                args.mode,
-                args.seed,
+                &config,
                 &mut broad_slots,
                 &mut rollout_slots,
                 &mut broad_completed,
@@ -3356,7 +3488,35 @@ fn run() -> Result<(), String> {
                 shards_path.display(),
             );
         }
-        if !resumed_any {
+        if resumed_any {
+            // Legacy journals have no mining recipe. Recheck sparse indices against
+            // the actual mined positions before accepting labels or appending data.
+            for (slot, item) in broad_slots
+                .iter()
+                .zip(&mined.broad)
+                .chain(rollout_slots.iter().zip(&rollout_items))
+            {
+                if let Some(row) = slot {
+                    let weight = if item.kind.is_rollout() {
+                        args.hard_weight
+                    } else {
+                        item.weight
+                    };
+                    if row.tag != item.kind.tag()
+                        || row.w.to_bits() != weight.to_bits()
+                        || row.x
+                            != encode_item_features(
+                                &item.board,
+                                item.cube,
+                                item.is_cube_action,
+                                args.mode,
+                            )
+                    {
+                        return Err("incompatible checkpoint row: board, tag or weight differs from the original run".into());
+                    }
+                }
+            }
+        } else {
             eprintln!(
                 "resume requested but '{}' / '{}' not found; starting fresh",
                 partial_path.display(),
@@ -3420,7 +3580,7 @@ fn run() -> Result<(), String> {
         true,
     );
 
-    let checkpointer = AsyncCheckpointer::spawn()?;
+    let checkpointer = AsyncCheckpointer::spawn(config.clone())?;
     let mut interrupted = stop_requested();
 
     // 7. Label broad positions continuously with LPT scheduling (`BroadCube` first, sub-sorted
@@ -3510,8 +3670,6 @@ fn run() -> Result<(), String> {
                                 let elapsed_now = prior_elapsed_s + t_start.elapsed().as_secs_f64();
                                 Some(ShardFlushJob {
                                     shards_path: shards_path.clone(),
-                                    mode: args.mode,
-                                    seed: args.seed,
                                     records,
                                     completed_broad: st.completed,
                                     completed_hard: rollout_completed,
@@ -3543,8 +3701,6 @@ fn run() -> Result<(), String> {
             let elapsed_now = prior_elapsed_s + t_start.elapsed().as_secs_f64();
             checkpointer.submit(ShardFlushJob {
                 shards_path: shards_path.clone(),
-                mode: args.mode,
-                seed: args.seed,
                 records,
                 completed_broad: st.completed,
                 completed_hard: rollout_completed,
@@ -3682,8 +3838,6 @@ fn run() -> Result<(), String> {
                                         prior_elapsed_s + t_start.elapsed().as_secs_f64();
                                     Some(ShardFlushJob {
                                         shards_path: shards_path.clone(),
-                                        mode: args.mode,
-                                        seed: args.seed,
                                         records,
                                         completed_broad: broad_completed,
                                         completed_hard: st.completed,
@@ -3715,8 +3869,6 @@ fn run() -> Result<(), String> {
                 let elapsed_now = prior_elapsed_s + t_start.elapsed().as_secs_f64();
                 checkpointer.submit(ShardFlushJob {
                     shards_path: shards_path.clone(),
-                    mode: args.mode,
-                    seed: args.seed,
                     records,
                     completed_broad: broad_completed,
                     completed_hard: st.completed,
@@ -3775,6 +3927,7 @@ fn run() -> Result<(), String> {
         save_bank_npz(
             &partial_path,
             &args,
+            &config,
             &model,
             &broad_rows,
             broad_indices.as_deref(),
@@ -3837,6 +3990,7 @@ fn run() -> Result<(), String> {
     let tag_counts = save_bank_npz(
         &args.out,
         &args,
+        &config,
         &model,
         &broad_rows,
         None,
@@ -4132,9 +4286,11 @@ mod tests {
         assert_eq!(b_idxs, Some(vec![1, 4]));
         assert_eq!(h_idxs, Some(vec![0, 3]));
 
+        let config = CheckpointConfig::new(&args).unwrap();
         save_bank_npz(
             &tmp_npz,
             &args,
+            &config,
             &model,
             &b_rows,
             b_idxs.as_deref(),
@@ -4153,8 +4309,7 @@ mod tests {
         )
         .expect("save sparse partial");
 
-        let resumed = load_partial_resume(&tmp_npz, BankMode::Cubeful, 4242, 6, 4)
-            .expect("load sparse partial");
+        let resumed = load_partial_resume(&tmp_npz, &config, 6, 4).expect("load sparse partial");
         let _ = fs::remove_file(&tmp_npz);
 
         assert_eq!(resumed.completed_broad, 2);
@@ -4191,8 +4346,7 @@ mod tests {
                 row: make_row(-0.25, TAG_HARD_CONTACT),
             },
         ];
-        append_checkpoint_shard(&tmp_shards, BankMode::Cubeful, 4242, &rec1)
-            .expect("append shard 1");
+        append_checkpoint_shard(&tmp_shards, &config, &rec1).expect("append shard 1");
         // Simulate abrupt crash leaving trailing garbage bytes.
         {
             let mut f = OpenOptions::new().append(true).open(&tmp_shards).unwrap();
@@ -4205,8 +4359,7 @@ mod tests {
         let mut upg = resumed.prior_upgraded_3ply_cubes;
         let replayed = replay_checkpoint_shards(
             &tmp_shards,
-            BankMode::Cubeful,
-            4242,
+            &config,
             &mut b_slots,
             &mut r_slots,
             &mut b_done,
@@ -4303,6 +4456,214 @@ mod tests {
             assert_eq!(got.w.to_bits(), exp.w.to_bits());
             assert_eq!(got.tag, exp.tag);
         }
+    }
+
+    // Exercise the same entry point as the CLI, without installing process-wide signal handlers.
+    fn check_resume(shards: bool) {
+        let model_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../local-exports/cubeless_prob5_512_512_256_256.bin");
+        if !model_path.is_file() {
+            eprintln!("skipping: export the default Prob5 model first");
+            return;
+        }
+        let path =
+            env::temp_dir().join(format!("puretd-resume-{}-{shards}.npz", std::process::id()));
+        let args = parse_argv(
+            [
+                "label_bank",
+                "--model",
+                model_path.to_str().unwrap(),
+                "--mode",
+                "prob5",
+                "--bearoff",
+                "none",
+                "--seed",
+                "20261213",
+                "--include-siblings",
+                "--sibling-top-k",
+                "3",
+                "--broad-positions",
+                "3",
+                "--hard-positions",
+                "0",
+                "--threads",
+                "1",
+                "--resume",
+                "--out",
+                path.to_str().unwrap(),
+            ]
+            .map(String::from)
+            .to_vec(),
+        )
+        .unwrap();
+        let partial = if shards {
+            partial_shards_path(&path)
+        } else {
+            partial_npz_path(&path)
+        };
+        let _ = fs::remove_file(&partial);
+        let config = CheckpointConfig::new(&args).unwrap();
+        // Use one real position from an uninterrupted reference bank. Final banks
+        // have the same row and metadata layout as the legacy (pre-config) NPZ.
+        run_with_args(args.clone()).expect("uninterrupted bank");
+        let reference = read_uncompressed_npz(&path).unwrap();
+        let meta = decode_npy_meta_json(&reference["meta.npy"]).unwrap();
+        let total = meta["planned_broad"].as_u64().unwrap() as usize;
+        // Legacy NPZ files identify the teacher by path only.
+        let mut other_teacher = args.clone();
+        other_teacher.model = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../local-exports/cubeful_money_512_512_256_256.bin");
+        if other_teacher.model.exists() {
+            let other = CheckpointConfig::new(&other_teacher).unwrap();
+            assert!(load_partial_resume(&path, &other, total, 0).is_err());
+        }
+        let mut baseline = load_partial_resume(&path, &config, total, 0).unwrap();
+        let row = baseline.broad_slots[0].take().unwrap();
+        fs::remove_file(&path).unwrap();
+        if shards {
+            append_checkpoint_shard(
+                &partial,
+                &config,
+                &[ShardRecord {
+                    is_rollout: false,
+                    abs_idx: 0,
+                    row,
+                }],
+            )
+            .unwrap();
+        } else {
+            let model = Model::load(&model_path).unwrap();
+            save_bank_npz(
+                &partial,
+                &args,
+                &config,
+                &model,
+                &[row],
+                None,
+                &[],
+                None,
+                total,
+                0,
+                0,
+                0,
+                1,
+                0.,
+                0.,
+                0.,
+                0.,
+                true,
+            )
+            .unwrap();
+        }
+        let before = fs::read(&partial).unwrap();
+        for changed in [
+            CliArgs {
+                sibling_top_k: 1,
+                ..args.clone()
+            },
+            CliArgs {
+                include_siblings: false,
+                ..args.clone()
+            },
+            CliArgs {
+                explore_prob: 0.0,
+                ..args.clone()
+            },
+            CliArgs {
+                broad_positions: 5,
+                ..args.clone()
+            },
+            CliArgs {
+                seed: 0,
+                ..args.clone()
+            },
+            CliArgs {
+                rollout_trials: 1,
+                ..args.clone()
+            },
+        ] {
+            let result = run_with_args(changed);
+            let err = result.expect_err("accepted an incompatible checkpoint");
+            assert!(err.contains("incompatible checkpoint ("), "{err}");
+            assert_eq!(fs::read(&partial).unwrap(), before);
+            assert!(!path.exists());
+        }
+        if shards {
+            // Version 1 had no mining settings. Its payload and CRC format match v2.
+            let payload_start = 16 + read_u32_le(&before, 12).unwrap() as usize;
+            let mut legacy = SHARD_MAGIC.to_vec();
+            legacy.extend_from_slice(&1u32.to_le_bytes());
+            legacy.extend_from_slice(&[1, 0, 0, 0]);
+            legacy.extend_from_slice(&args.seed.to_le_bytes());
+            legacy.extend_from_slice(&196u32.to_le_bytes());
+            legacy.extend_from_slice(&before[payload_start..]);
+            fs::write(&partial, &legacy).unwrap();
+            let err = run_with_args(CliArgs {
+                sibling_top_k: 1,
+                ..args.clone()
+            })
+            .unwrap_err();
+            assert!(err.contains("incompatible checkpoint row"), "{err}");
+            assert_eq!(fs::read(&partial).unwrap(), legacy);
+        }
+        run_with_args(CliArgs {
+            threads: 2,
+            checkpoint_every_broad: 1,
+            ..args
+        })
+        .expect("resume with different worker count and checkpoint cadence");
+        let resumed = read_uncompressed_npz(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        assert!(!partial.exists());
+        for key in ["x.npy", "tgt.npy", "tag.npy", "w.npy"] {
+            assert_eq!(resumed[key], reference[key], "{key} differs after resume");
+        }
+    }
+
+    #[test]
+    fn checkpoint_detects_replaced_teacher_and_bearoff_at_same_paths() {
+        let prefix = env::temp_dir().join(format!("puretd-input-{}", std::process::id()));
+        let teacher = prefix.with_extension("teacher");
+        let bearoff = prefix.with_extension("bearoff");
+        fs::write(&teacher, b"teacher 1").unwrap();
+        fs::write(&bearoff, b"bearoff 1").unwrap();
+        let args = parse_argv(vec![
+            "label_bank".into(),
+            "--model".into(),
+            teacher.display().to_string(),
+            "--bearoff".into(),
+            bearoff.display().to_string(),
+            "--mode".into(),
+            "prob5".into(),
+            "--out".into(),
+            "bank.npz".into(),
+        ])
+        .unwrap();
+        let config = CheckpointConfig::new(&args).unwrap();
+        fs::write(&teacher, b"teacher 2").unwrap();
+        let changed = CheckpointConfig::new(&args).unwrap();
+        assert!(config
+            .validate(json!(changed))
+            .unwrap_err()
+            .contains("teacher_crc32"));
+        fs::write(&bearoff, b"bearoff 2").unwrap();
+        let changed_again = CheckpointConfig::new(&args).unwrap();
+        assert!(changed
+            .validate(json!(changed_again))
+            .unwrap_err()
+            .contains("bearoff_crc32"));
+        fs::remove_file(teacher).unwrap();
+        fs::remove_file(bearoff).unwrap();
+    }
+
+    #[test]
+    fn partial_npz_checks_config_and_resumes_bit_exactly() {
+        check_resume(false);
+    }
+
+    #[test]
+    fn shard_journal_checks_config_and_resumes_legacy_rows_bit_exactly() {
+        check_resume(true);
     }
 
     #[test]

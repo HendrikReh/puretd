@@ -155,9 +155,13 @@ python3 tools/export_bgnv_stdlib.py \
 
 ### Phase 2 — Native Rust Expert Iteration (ExIt Round 1)
 
+To continue a label bank, rerun the original command with `--resume` and the same `--out`. Keep the original teacher, bearoff tables, seed, position counts, exploration, sibling and rollout settings. Changing the worker count or checkpoint interval is safe. Use a new output path for a different recipe.
+
+The labeler re-mines the positions and checks each restored board, tag and weight. New checkpoints also record the labeling settings and file checksums. Older shard journals contain only the mode, seed and feature count in their header, so they cannot confirm the original teacher or rollout settings.
+
 ```bash
 # 2a. Mine & label 1M broad 2-ply (+3-ply borderline cube) + 50k hard VR-rollout positions (~10 h overnight)
-#     Safe to Ctrl+C / pause anytime: --resume restores .partial.npz bit-for-bit!
+#     --resume reads .partial.npz from a clean pause and .partial.shards from periodic saves.
 caffeinate -i ./rust/target/release/examples/label_bank \
   --model local-exports/cubeful_money_768_768_256_256_256.bin \
   --bearoff local-exports/bg_bearoff_c.bin \

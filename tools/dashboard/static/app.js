@@ -1130,12 +1130,18 @@
       payload.lr_schedule = $("comp-lr-schedule").value;
       payload.use_bank_targets = Boolean($("comp-use-bank-targets").checked);
     } else if (tool === "label_bank") {
-      payload.hard_positions = parseInt($("comp-hard-pos").value, 10) || 30000;
-      payload.broad_positions = parseInt($("comp-broad-pos").value, 10) || 400000;
-      payload.hard_weight = parseFloat($("comp-hard-weight").value) || 4.0;
-      payload.rollout_trials = parseInt($("comp-rollout-trials").value, 10) || 144;
-      payload.rollout_truncate = parseInt($("comp-rollout-trunc").value, 10) || 8;
-      payload.rollout_vr_plies = parseInt($("comp-rollout-vr-plies").value, 10) || 0;
+      const number = (id) => Number($(id).value === "" ? $(id).defaultValue : $(id).value);
+      payload.hard_positions = number("comp-hard-pos");
+      payload.broad_positions = number("comp-broad-pos");
+      payload.hard_weight = number("comp-hard-weight");
+      payload.rollout_trials = number("comp-rollout-trials");
+      payload.rollout_truncate = number("comp-rollout-trunc");
+      payload.rollout_vr_plies = number("comp-rollout-vr-plies");
+      // Rust accepts all u64 seeds, including integers too large for a JS Number.
+      payload.seed = $("comp-label-seed").value.trim();
+      payload.explore_prob = number("comp-explore-prob");
+      payload.include_siblings = $("comp-include-siblings").checked;
+      payload.sibling_top_k = number("comp-sibling-top-k");
     } else if (tool === "average_checkpoints") {
       payload.ckpts = $("comp-swa-ckpts")
         .value.split(/\n+/)
@@ -1205,6 +1211,12 @@
     if (p.rollout_trials !== undefined) $("comp-rollout-trials").value = p.rollout_trials;
     if (p.rollout_truncate !== undefined) $("comp-rollout-trunc").value = p.rollout_truncate;
     if (p.rollout_vr_plies !== undefined) $("comp-rollout-vr-plies").value = p.rollout_vr_plies;
+    if (p.tool === "label_bank") {
+      $("comp-label-seed").value = String(p.seed ?? $("comp-label-seed").defaultValue);
+      $("comp-explore-prob").value = p.explore_prob ?? $("comp-explore-prob").defaultValue;
+      $("comp-include-siblings").checked = Boolean(p.include_siblings);
+      $("comp-sibling-top-k").value = p.sibling_top_k ?? $("comp-sibling-top-k").defaultValue;
+    }
     if (Array.isArray(p.ckpts)) $("comp-swa-ckpts").value = p.ckpts.join("\n");
     if (p.pairs !== undefined) $("comp-var-pairs").value = p.pairs;
     if (p.backend !== undefined) $("comp-var-backend").value = p.backend;
@@ -2187,6 +2199,10 @@
       "comp-rollout-trials",
       "comp-rollout-trunc",
       "comp-rollout-vr-plies",
+      "comp-label-seed",
+      "comp-explore-prob",
+      "comp-include-siblings",
+      "comp-sibling-top-k",
       "comp-swa-ckpts",
       "comp-var-side1",
       "comp-var-side2",
