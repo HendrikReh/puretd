@@ -1371,7 +1371,26 @@ fn unsupported_modes_and_streaming_cancellation() {
 
 #[test]
 fn m4_pro_10_pcore_match_2ply_latency() {
-    let model_path = export_path("cubeless_prob5_512_512_256_256.bin");
+    check_match_latency("cubeless_prob5_512_512_256_256.bin", &[]);
+}
+
+#[test]
+#[ignore = "requires an idle M4 Pro and python3 tools/export_bgnv_stdlib.py --all"]
+fn m4_pro_10_pcore_wide_match_2ply_latency() {
+    // Frozen NEON winners and exact MWC bits for the four slow pilot positions.
+    check_match_latency(
+        "experimental/cubeless_prob5_768_768_512_256_256.bin",
+        &[
+            (0, 21, 4601517094381818864),
+            (11, 6, 4599819384385313152),
+            (12, 20, 4600981130603304906),
+            (17, 2, 4598211586467386142),
+        ],
+    );
+}
+
+fn check_match_latency(name: &str, expected: &[(usize, usize, u64)]) {
+    let model_path = export_path(name);
     let bo_store = Arc::new(
         BearoffStore::open(export_path("bg_bearoff_c.bin")).expect("open bg_bearoff_c.bin"),
     );
@@ -1400,7 +1419,7 @@ fn m4_pro_10_pcore_match_2ply_latency() {
     let mut move_ms = Vec::with_capacity(20);
     let mut cube_ms = Vec::with_capacity(20);
 
-    for case in pool.iter().take(20) {
+    for (index, case) in pool.iter().take(20).enumerate() {
         // Cold-cache per position to measure realistic interactive latency.
         engine.clear_cache();
         let t0 = Instant::now();
@@ -1409,6 +1428,13 @@ fn m4_pro_10_pcore_match_2ply_latency() {
             .expect("2-ply match moves");
         move_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
         assert!(!moves.is_empty() || case.board.bar[case.board.turn as usize] > 0);
+        if let Some(&(_, best, bits)) = expected.iter().find(|&&(i, _, _)| i == index) {
+            assert_eq!(
+                (moves[0].index, moves[0].depth, moves[0].mwc.to_bits()),
+                (best, 2, bits),
+                "position {index}"
+            );
+        }
 
         engine.clear_cache();
         let t1 = Instant::now();

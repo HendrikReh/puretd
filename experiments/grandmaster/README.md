@@ -82,6 +82,19 @@ cargo test --offline --release --manifest-path rust/Cargo.toml -p puretd-search 
 
 Append a near-identity 256-unit ReLU layer with 1e-5 noise. Stop before updating if the mean absolute equity change exceeds 1 mEq on the first self-play pool. The depth arm uses the control arm's TD-only schedule. On an idle M4 Pro, measure 20 cold-cache 5-away/3-away decisions after warm-up with ten threads. The local phase 4 latency test requires both mean and maximum times within 200 ms for moves and 80 ms for the cube.
 
+### Checking 5L-Wide latency and move parity
+
+Use the exported 5L-Wide parent and bearoff file from the setup above. Run the timing check on an idle M4 Pro, separately from the training and profiling commands.
+
+```bash
+cargo test --offline --release --manifest-path rust/Cargo.toml -p puretd-search \
+  --test phase4_match_parity m4_pro_10_pcore_wide_match_2ply_latency \
+  -- --ignored --exact --nocapture
+"$bin/bench_match_scores" "$p5" --profile 100 >runs/gm/wide-profile.jsonl
+```
+
+The test uses the same 20 cold-cache positions and budgets as the production check. It also checks the winning legal-play index and exact match-winning chance on positions 0, 11, 12 and 17. The optional profile separates the 1-ply screen from the 2-ply search. To compare two builds, save a profile from each and compare each position’s `ranked` array. Every entry records the legal-play index, search depth and raw 64-bit score. Use an integer-preserving JSON reader such as Python’s `json` module.
+
 ## Playing-strength screen
 
 For each candidate, use the same fixed 4L luck reference. Compare each new treatment directly with the matched TD control as well. The candidate must gain at least 1.5 mEq/game against the frozen incumbent to advance. Reserve independent seeds for confirmation. A short training pilot cannot rule out gains from a longer run.

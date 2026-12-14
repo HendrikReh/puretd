@@ -72,6 +72,23 @@ The production `m4_pro_10_pcore_match_2ply_latency` test passed. The larger mode
 
 Both wider models passed the cube budget of 80 ms. Both exceeded the 200 ms move limit on pool indices 0, 12 and 17 in both passes. Index 11 also exceeded the limit in three of the four passes. This issue is present in the parent and cannot be attributed solely to the extra layer. A single historical latency number does not establish compliance with the maximum-time requirement.
 
+### 5L-Wide latency follow-up
+
+The [follow-up benchmark](README.md#checking-5l-wide-latency-and-move-parity) used the same frozen 5L-Wide weights, score, search filters, ten threads and 20 cold-cache positions. The baseline was `8ef7b45`. The table shows the maximum per position across two baseline runs and three optimized runs on the M4 Pro. We sampled CPU use during each run and repeated runs that overlapped heavy background work.
+
+| Pool index | Dice | Boards in 2-ply pass | Distinct boards | Original max (ms) | Optimized max (ms) | Winning move index |
+|---:|:---:|---:|---:|---:|---:|---:|
+| 0 | 5–4 | 422,314 | 348,802 | 330.60 | 175.68 | 21 |
+| 11 | 6–1 | 220,058 | 190,819 | 184.56 | 100.01 | 6 |
+| 12 | 4–1 | 256,653 | 146,780 | 200.86 | 86.50 | 20 |
+| 17 | 2–4 | 268,914 | 178,703 | 225.32 | 101.51 | 2 |
+
+Separate instrumentation counted boards before bearoff routing. macOS CPU sampling put the sparse hidden-layer multiply loop first. The optimized path computes 32 boards at once with Apple Silicon SME, keeping the input order for each neuron. Large 2-ply searches reuse identical boards’ network probabilities in a temporary 14 MiB table when caching is enabled. Match scores and cube decisions are still computed for each context. Macs without SME use the existing NEON kernel.
+
+All 1,362 ranked moves in the first 100 positions retained their legal-play index, depth and exact match-winning chance. An earlier kernel layout recorded a 220.30 ms outlier on position 0. The final layout averaged 46.43 ms per move across the 60 measurements above, with a 175.68 ms maximum and a 28.57 ms maximum cube time.
+
+Three additional runs of the 5L-Wide regression test peaked at 174.63, 175.73 and 175.89 ms for moves. The slowest cube decision took 29.06 ms. The production 4L test peaked at 151.40 ms for moves. These measurements cover an idle Mac and this fixed pool. We did not retest the 6L candidate.
+
 ## Next experiment
 
-Profile those four positions and test any search optimization on the same cold-cache workload while checking move parity. For training, use fresh self-play to mine difficult contact positions and reserve a separate rollout set that includes snake-like positions. A larger run needs evidence that the short training schedule can distinguish promising candidates. The current 80-step screens leave that question open.
+For training, use fresh self-play to mine difficult contact positions and reserve a separate rollout set that includes snake-like positions. A larger run needs evidence that the short training schedule can distinguish promising candidates. The current 80-step screens leave that question open.

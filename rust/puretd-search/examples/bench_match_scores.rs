@@ -1,5 +1,6 @@
 //! Score Prob5 match choices against a fixed, distinct rollout engine.
 //! bench_match_scores MODEL.bin --latency
+//! bench_match_scores MODEL.bin --profile [COUNT]
 //! bench_match_scores MODEL.bin REFEREE.bin PAIRS_PER_SCORE [X] [OFFSET]
 //! One pair consists of a contact decision and a race. Output is JSON Lines.
 use std::{env, fs, path::PathBuf, sync::Arc, time::Instant};
@@ -67,7 +68,7 @@ fn latency(engine: &Engine, pool: &[Position]) {
         let b = p.board();
         engine.clear_cache();
         let start = Instant::now();
-        engine
+        let moves = engine
             .analyze_match_moves(
                 &b,
                 (p.dice[0], p.dice[1]),
@@ -85,10 +86,48 @@ fn latency(engine: &Engine, pool: &[Position]) {
         if i > 0 {
             println!(
                 "{}",
-                json!({"index":i-1,"moves_ms":moves_ms,"cube_ms":cube_ms})
+                json!({"index":i-1,"moves_ms":moves_ms,"cube_ms":cube_ms,
+                    "best":moves.first().map(|m| m.index)})
             );
         }
     }
+}
+
+/// Time both screening passes and retain the complete ordered result for
+/// bitwise comparisons between builds. Serialization is outside the timer.
+fn profile(engine: &Engine, pool: &[Position]) -> Result<(), Box<dyn std::error::Error>> {
+    let score = MatchContext::new(5, 3, 1, MatchCubeOwner::Centered, false);
+    for (index, p) in pool.iter().enumerate() {
+        engine.clear_cache();
+        let mut first = None;
+        let start = Instant::now();
+        let moves = engine.analyze_match_moves_streaming(
+            &p.board(),
+            (p.dice[0], p.dice[1]),
+            score,
+            AnalysisPreset::Analysis2Ply,
+            &CancelToken::new(),
+            |update| {
+                if update.depth == 1 {
+                    first = Some(start.elapsed());
+                }
+            },
+        )?;
+        let elapsed = start.elapsed();
+        let screen = first.expect("1-ply progress");
+        let ranked: Vec<_> = moves
+            .iter()
+            .map(|m| (m.index, m.depth, m.mwc.to_bits()))
+            .collect();
+        println!(
+            "{}",
+            json!({"index":index, "dice":p.dice, "legal":moves.len(),
+            "deep":moves.iter().filter(|m| m.depth==2).count(),
+            "screen_ms":screen.as_secs_f64()*1000.0, "search_ms":(elapsed-screen).as_secs_f64()*1000.0,
+            "ranked":ranked})
+        );
+    }
+    Ok(())
 }
 
 fn losses(nd: f64, dt: f64, dp: f64, offer: bool, take: bool) -> (f64, Option<f64>) {
@@ -102,9 +141,11 @@ fn losses(nd: f64, dt: f64, dp: f64, offer: bool, take: bool) -> (f64, Option<f6
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = env::args().skip(1).collect();
-    if !(args.len() == 2 && args[1] == "--latency" || (3..=5).contains(&args.len())) {
+    if !(args.len() == 2 && matches!(args[1].as_str(), "--latency" | "--profile")
+        || (3..=5).contains(&args.len()))
+    {
         return Err(
-            "MODEL.bin --latency | MODEL.bin REFEREE.bin PAIRS_PER_SCORE [X] [OFFSET]".into(),
+            "MODEL.bin --latency | MODEL.bin --profile [COUNT] | MODEL.bin REFEREE.bin PAIRS_PER_SCORE [X] [OFFSET]".into(),
         );
     }
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -115,6 +156,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         root.join("experiments/benchmarks/fixedpool_positions.json"),
     )?)?;
     let baseline = open(&args[0], &store, None);
+    if args[1] == "--profile" {
+        let count = args
+            .get(2)
+            .map(|s| s.parse::<usize>())
+            .transpose()?
+            .unwrap_or(20);
+        if args.len() > 3 || !(1..=pool.positions.len()).contains(&count) {
+            return Err("expected --profile [COUNT] within the fixed pool".into());
+        }
+        return profile(&baseline, &pool.positions[..count]);
+    }
     if args[1] == "--latency" {
         latency(&baseline, &pool.positions);
         return Ok(());
