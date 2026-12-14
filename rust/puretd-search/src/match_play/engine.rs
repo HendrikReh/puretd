@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use puretd_nn::{flip_prob5_f64, EvalScratch, Model, BASE_FEATURES_196};
 use puretd_sys::{BoardState, Play};
@@ -20,7 +20,7 @@ use crate::bearoff::lookup::BearoffLookup;
 use crate::expectimax::cache::{CacheKey, CacheValue};
 use crate::expectimax::engine::{Engine, MAX_DEPTH};
 use crate::expectimax::expand::{
-    expand21_dedup, expand_roll_root, pack_board, ExpandScratch, DICE_WEIGHTS,
+    expand21_dedup, expand_roll_root, pack_board, pack_hash, ExpandScratch, DICE_WEIGHTS,
 };
 use crate::expectimax::leaves::{eval_prob5_net_single, prob5_postprocess_board};
 use crate::expectimax::types::{
@@ -86,7 +86,6 @@ pub(crate) struct MatchDepthScratch {
     compact_feats: Vec<f32>,
     compact_idx: Vec<usize>,
     probs5: Vec<[f64; 5]>,
-    handled_by_bo: Vec<bool>,
     leaf_mover_mwc: Vec<f64>,
     roll_scores: Vec<f64>,
     roll_term: Vec<bool>,
@@ -104,7 +103,6 @@ impl MatchDepthScratch {
             compact_feats: Vec::new(),
             compact_idx: Vec::new(),
             probs5: Vec::with_capacity(1024),
-            handled_by_bo: Vec::with_capacity(1024),
             leaf_mover_mwc: Vec::with_capacity(1024 * MAX_MATCH_CTXS),
             roll_scores: Vec::with_capacity(256),
             roll_term: Vec::with_capacity(256),
@@ -244,111 +242,72 @@ fn eval_match_prob5_single(
     ]
 }
 
-/// Evaluate a batch of non-terminal boards with ONE `Model::forward_batch` + match-safe bearoff
-/// routing (`ts_win_prob` / `exact_probs5` only — NEVER `race_equity` / `race_cube_values`).
-#[allow(clippy::too_many_arguments)]
+/// Shared only for the lifetime of a single wide, 2-ply search. Each slot
+/// publishes one immutable board and its five clamped network outputs.
+/// Hash collisions and races are misses. No match or cube value is cached.
+type LeafTable = [OnceLock<([u64; 4], [f32; 5])>];
+
+// Keep small searches allocation-free. The largest pilot positions have
+// 350–635 tasks. Cap temporary storage at 2^18 entries (14 MiB per search).
+const LEAF_TABLE_MIN_TASKS: usize = 256;
+const LEAF_TABLE_SIZE: usize = 1 << 18;
+
+/// Evaluate all unique non-terminal boards, resolving exact bearoffs first.
 fn eval_match_prob5_batch(
     model: &Model,
-    boards: &[BoardState],
-    feats196: &[f32],
     bearoff: Option<&dyn BearoffLookup>,
     board_sanity: bool,
     eval_scratch: &mut EvalScratch,
-    raw_out: &mut Vec<f32>,
-    compact_feats: &mut Vec<f32>,
-    compact_idx: &mut Vec<usize>,
-    probs_out: &mut Vec<[f64; 5]>,
-    handled_by_bo: &mut Vec<bool>,
+    cur: &mut MatchDepthScratch,
+    table: Option<&LeafTable>,
 ) {
+    let boards = &cur.expand.unique_boards;
+    let feats = &cur.expand.feats196;
     let n = boards.len();
-    probs_out.clear();
-    handled_by_bo.clear();
-    if n == 0 {
-        return;
-    }
-    probs_out.resize(n, [0.0; 5]);
-
-    let mut n_nn = n;
-    if let Some(bo) = bearoff {
-        handled_by_bo.resize(n, false);
-        n_nn = 0;
-        for (i, b) in boards.iter().enumerate() {
-            if let Some((p, _)) = bo.exact_prob5_with_ts(b) {
-                probs_out[i] = p;
-                handled_by_bo[i] = true;
-            } else {
-                n_nn += 1;
+    cur.probs5.resize(n, [0.0; 5]);
+    let slot = |i: usize| {
+        let t = table?;
+        let key = cur.expand.unique_keys[i];
+        Some((key, &t[pack_hash(&key) as usize & (t.len() - 1)]))
+    };
+    let pending = &mut cur.compact_idx;
+    pending.clear();
+    for (i, b) in boards.iter().enumerate() {
+        if let Some((p, _)) = bearoff.and_then(|bo| bo.exact_prob5_with_ts(b)) {
+            cur.probs5[i] = p;
+            continue;
+        }
+        if let Some((key, entry)) = slot(i) {
+            if let Some((stored, p)) = entry.get() {
+                if key == *stored {
+                    cur.probs5[i] = p.map(f64::from);
+                    continue;
+                }
             }
         }
+        pending.push(i);
     }
-
-    if n_nn == 0 {
+    if pending.is_empty() {
         return;
     }
-
-    if n_nn == n {
-        raw_out.resize(n * 5, 0.0);
-        model.forward_batch(feats196, BASE_FEATURES_196, n, raw_out, eval_scratch);
-
-        for i in 0..n {
-            let base = i * 5;
-            let raw = [
-                raw_out[base],
-                raw_out[base + 1],
-                raw_out[base + 2],
-                raw_out[base + 3],
-                raw_out[base + 4],
-            ];
-            let sanity = board_sanity.then_some(&boards[i]);
-            let (clamped, _) = prob5_postprocess_board(raw, sanity);
-            probs_out[i] = [
-                clamped[0] as f64,
-                clamped[1] as f64,
-                clamped[2] as f64,
-                clamped[3] as f64,
-                clamped[4] as f64,
-            ];
-        }
+    let inputs = if pending.len() == n {
+        feats
     } else {
-        compact_feats.clear();
-        compact_idx.clear();
-        compact_feats.reserve(n_nn * BASE_FEATURES_196);
-        compact_idx.reserve(n_nn);
-        for i in 0..n {
-            if !handled_by_bo[i] {
-                compact_feats.extend_from_slice(
-                    &feats196[i * BASE_FEATURES_196..(i + 1) * BASE_FEATURES_196],
-                );
-                compact_idx.push(i);
-            }
+        cur.compact_feats.clear();
+        for &i in pending.iter() {
+            cur.compact_feats
+                .extend_from_slice(&feats[i * BASE_FEATURES_196..(i + 1) * BASE_FEATURES_196]);
         }
-        raw_out.resize(n_nn * 5, 0.0);
-        model.forward_batch(
-            compact_feats,
-            BASE_FEATURES_196,
-            n_nn,
-            raw_out,
-            eval_scratch,
-        );
-
-        for (ci, &orig_i) in compact_idx.iter().enumerate() {
-            let base = ci * 5;
-            let raw = [
-                raw_out[base],
-                raw_out[base + 1],
-                raw_out[base + 2],
-                raw_out[base + 3],
-                raw_out[base + 4],
-            ];
-            let sanity = board_sanity.then_some(&boards[orig_i]);
-            let (clamped, _) = prob5_postprocess_board(raw, sanity);
-            probs_out[orig_i] = [
-                clamped[0] as f64,
-                clamped[1] as f64,
-                clamped[2] as f64,
-                clamped[3] as f64,
-                clamped[4] as f64,
-            ];
+        &cur.compact_feats
+    };
+    cur.raw_out.resize(pending.len() * 5, 0.0);
+    model.forward_match_batch(inputs, &mut cur.raw_out, eval_scratch);
+    for (&i, &raw) in pending.iter().zip(cur.raw_out.as_chunks::<5>().0) {
+        let sanity = board_sanity.then_some(&boards[i]);
+        let (p, _) = prob5_postprocess_board(raw, sanity);
+        cur.probs5[i] = p.map(f64::from);
+        if let Some((key, entry)) = slot(i) {
+            let _ = entry.set((key, p));
         }
     }
 }
@@ -1106,6 +1065,7 @@ impl Engine {
             cancel,
             &mut scratch.eval,
             &mut scratch.depths,
+            None,
         )
     }
 
@@ -1159,6 +1119,7 @@ impl Engine {
         cancel: Option<&CancelToken>,
         eval: &mut EvalScratch,
         depths: &mut [MatchDepthScratch],
+        table: Option<&LeafTable>,
     ) -> Result<[f64; MAX_MATCH_CTXS], SearchError> {
         check_cancel(cancel)?;
         let fold_cube = self.match_fold_enabled();
@@ -1199,6 +1160,7 @@ impl Engine {
             cancel,
             eval,
             depths,
+            table,
         )?;
 
         let mut out = [0.0; MAX_MATCH_CTXS];
@@ -1223,6 +1185,7 @@ impl Engine {
         cancel: Option<&CancelToken>,
         eval: &mut EvalScratch,
         depths: &mut [MatchDepthScratch],
+        table: Option<&LeafTable>,
     ) -> Result<[f64; MAX_MATCH_CTXS], SearchError> {
         check_cancel(cancel)?;
         let met = self.met();
@@ -1288,16 +1251,11 @@ impl Engine {
         // ONE single `prob5` batch forward over all unique non-terminal children!
         eval_match_prob5_batch(
             self.model(),
-            &cur.expand.unique_boards,
-            &cur.expand.feats196,
             self.bearoff_ref(),
             self.config().board_sanity,
             eval,
-            &mut cur.raw_out,
-            &mut cur.compact_feats,
-            &mut cur.compact_idx,
-            &mut cur.probs5,
-            &mut cur.handled_by_bo,
+            cur,
+            table,
         );
 
         let fold_leaf = self.match_fold_enabled();
@@ -1388,6 +1346,7 @@ impl Engine {
                             cancel,
                             eval,
                             lower_depths,
+                            None,
                         )?;
                         let mut flipped = [0.0f64; MAX_MATCH_CTXS];
                         for m in 0..n_miss {
@@ -1470,6 +1429,7 @@ impl Engine {
                     cancel,
                     eval,
                     lower_depths,
+                    None,
                 )?;
                 let mut mv = [0.0f64; MAX_MATCH_CTXS];
                 for s_i in 0..sub_n {
@@ -1591,16 +1551,11 @@ impl Engine {
         expand21_dedup(board, &mut cur.expand);
         eval_match_prob5_batch(
             self.model(),
-            &cur.expand.unique_boards,
-            &cur.expand.feats196,
             self.bearoff_ref(),
             self.config().board_sanity,
             eval,
-            &mut cur.raw_out,
-            &mut cur.compact_feats,
-            &mut cur.compact_idx,
-            &mut cur.probs5,
-            &mut cur.handled_by_bo,
+            cur,
+            None,
         );
 
         let fold_leaf = self.match_fold_enabled();
@@ -1833,6 +1788,15 @@ impl Engine {
 
         let n_dedup = dedup.len();
         let n_workers = self.threads().min(n_dedup);
+        let table = (n_dedup >= LEAF_TABLE_MIN_TASKS
+            && dedup[0].depth_child == 1
+            && self.model().is_wide_match_model()
+            && self.cache_ref().is_enabled())
+        .then(|| {
+            (0..LEAF_TABLE_SIZE)
+                .map(|_| OnceLock::new())
+                .collect::<Vec<_>>()
+        });
         let mut guard =
             MatchScratchGuard::checkout(self.match_scratch_pool(), self.model(), n_workers);
         let next_idx = AtomicUsize::new(0);
@@ -1861,6 +1825,7 @@ impl Engine {
                                 cancel,
                                 &mut scratch.eval,
                                 &mut scratch.depths,
+                                table.as_deref(),
                             )?;
                             let mut res = MatchFlatTaskResult::default();
                             for s_i in 0..sub_n {
@@ -2035,16 +2000,11 @@ impl Engine {
             let root_depth = &mut root_ws.depths[root_slot];
             eval_match_prob5_batch(
                 self.model(),
-                &root_depth.expand.unique_boards,
-                &root_depth.expand.feats196,
                 self.bearoff_ref(),
                 self.config().board_sanity,
                 &mut root_ws.eval,
-                &mut root_depth.raw_out,
-                &mut root_depth.compact_feats,
-                &mut root_depth.compact_idx,
-                &mut root_depth.probs5,
-                &mut root_depth.handled_by_bo,
+                root_depth,
+                None,
             );
             for i in 0..n {
                 let rep = root_depth.expand.replies[i];
@@ -2128,6 +2088,7 @@ impl Engine {
                             cancel,
                             &mut root_ws.eval,
                             lower_depths,
+                            None,
                         )?;
                         root_mwc[cand_i] = 1.0 - opp_vals[0];
                         root_probs[cand_i] = None;
@@ -2218,6 +2179,7 @@ impl Engine {
                             cancel,
                             &mut scratch.eval,
                             &mut scratch.depths,
+                            None,
                         )?;
                         local.push((idx, vals[0]));
                     }
@@ -2467,5 +2429,40 @@ impl Engine {
             v_dp_mwc,
             depth: plies,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use puretd_nn::{Activation, OutputMode};
+
+    #[test]
+    fn only_identical_boards_reuse_leaf_probabilities() {
+        let model = Model::from_parts(
+            "perspective196",
+            BASE_FEATURES_196,
+            Activation::Relu,
+            OutputMode::Prob5,
+            vec![1],
+            &[vec![0.0; BASE_FEATURES_196], vec![0.0; 5]],
+            &[vec![0.0], vec![0.0; 5]],
+        )
+        .unwrap();
+        let mut eval = EvalScratch::new(&model);
+        let mut cur = MatchDepthScratch::new();
+        expand21_dedup(&BoardState::initial(), &mut cur.expand);
+        eval_match_prob5_batch(&model, None, false, &mut eval, &mut cur, None);
+        let mut expected = cur.probs5.clone();
+        assert!(expected.len() > 2);
+        // All boards hash to the same bucket. A distinguishable value at
+        // index 1 must survive scattering the network results around it.
+        let table = [OnceLock::new()];
+        let marker = [0.25, 0.125, 0.0, 0.0, 0.0];
+        table[0].set((cur.expand.unique_keys[1], marker)).unwrap();
+        expected[1] = marker.map(f64::from);
+        cur.probs5.clear();
+        eval_match_prob5_batch(&model, None, false, &mut eval, &mut cur, Some(&table));
+        assert_eq!(cur.probs5, expected);
     }
 }

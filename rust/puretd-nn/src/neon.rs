@@ -210,7 +210,38 @@ fn make_non_pow2_stride(min_elems: usize) -> usize {
     }
 }
 
+#[cfg(puretd_sme)]
+mod wide;
+
 impl Model {
+    /// Shape of the 5L-Wide checker model, including its feature and output layouts.
+    pub fn is_wide_match_model(&self) -> bool {
+        self.input_size() == BASE_FEATURES_196
+            && self.output_mode() == OutputMode::Prob5
+            && self.activation() == Activation::Relu
+            && self.hidden_sizes() == [768, 768, 512, 256, 256]
+    }
+
+    /// Score contiguous match leaves. On SME-capable Macs, complete tiles of
+    /// the wide model use ordered outer products with the same per-row FMAs.
+    pub fn forward_match_batch(&self, inputs: &[f32], out: &mut [f32], scratch: &mut EvalScratch) {
+        let stride = self.input_size();
+        let n = inputs.len() / stride;
+        assert_eq!(inputs.len(), n * stride);
+        assert!(out.len() / self.output_dim() >= n);
+        #[cfg(puretd_sme)]
+        let start = wide::forward(self, inputs, out, scratch);
+        #[cfg(not(puretd_sme))]
+        let start = 0;
+        self.forward_batch(
+            &inputs[start * stride..],
+            stride,
+            n - start,
+            &mut out[start * self.output_dim()..],
+            scratch,
+        );
+    }
+
     /// Evaluate a single input row `input[..self.input_size()]` into `out[..self.output_dim()]`.
     ///
     /// Output activation is applied:
@@ -3194,6 +3225,34 @@ mod tests {
             }
         }
         buf
+    }
+
+    #[test]
+    fn wide_match_batch_matches_neon_bit_for_bit() {
+        let model = make_synthetic_model(
+            "perspective196",
+            196,
+            &[768, 768, 512, 256, 256],
+            Activation::Relu,
+            OutputMode::Prob5,
+            42,
+        );
+        let mut scratch = EvalScratch::with_capacity(32, 1);
+        let mut inputs = make_sparse_inputs(145, 196, 196, 123);
+        // A whole zero tile, then dense and sparse tiles, including the last four
+        // features in each row. Exercise chunk boundaries and reuse tiny scratch.
+        inputs[..32 * 196].fill(0.0);
+        inputs[32 * 196..64 * 196].fill(0.5);
+        for n in [0, 1, 31, 32, 33, 63, 64, 65, 95, 96, 128, 145] {
+            let rows = &inputs[..n * 196];
+            let mut reference = vec![0.0; n * 5];
+            let mut actual = vec![f32::NAN; n * 5];
+            model.forward_match_batch(rows, &mut actual, &mut scratch);
+            model.forward_batch(rows, 196, n, &mut reference, &mut scratch);
+            for (i, (a, b)) in actual.iter().zip(reference).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "batch {n}, output {i}");
+            }
+        }
     }
 
     #[test]

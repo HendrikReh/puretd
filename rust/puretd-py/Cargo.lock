@@ -109,6 +109,10 @@ dependencies = [
 [[package]]
 name = "puretd-nn"
 version = "0.1.5"
+dependencies = [
+ "cc",
+ "libc",
+]
 
 [[package]]
 name = "puretd-py"

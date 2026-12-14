@@ -5,9 +5,12 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+libc.workspace = true
+
+[build-dependencies]
+cc.workspace = true
 
 [dev-dependencies]
-libc.workspace = true
 puretd-sys = { path = "../puretd-sys", features = ["oracle"] }
 rayon.workspace = true
 serde.workspace = true
