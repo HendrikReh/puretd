@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.1.6] — 2026-12-14
+
+### Changed
+- The Rust engine and `puretd_rs` evaluate 5L-Wide Prob5 match positions in batches of 32 using Apple Silicon SME when available. Other Macs and partial batches use NEON. Large cached 2-ply searches reuse identical board evaluations in a temporary 14 MiB table (#57).
+- On an idle M4 Pro, the slowest move in the [20-position comparison](experiments/grandmaster/RESULTS.md#5l-wide-latency-follow-up) fell from 330.60 ms to 175.68 ms. All 1,362 ranked moves across 100 positions retained their move index, depth and exact match-winning chance. Production defaults, model weights and C ABI v7 are unchanged.
+
+### Added
+- The [Grandmaster pilot](experiments/grandmaster/README.md) includes paired training and evaluation tools, match-score benchmarks and results for the experimental models (#56).
+- A 5L-Wide regression test checks move decisions and cold-cache latency on the M4 Pro. The `bench_match_scores --profile` mode records both search passes and every ranked move for bitwise comparison (#57).
+
 ## [0.1.5] — 2026-12-13
 
 ### Fixed
