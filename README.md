@@ -163,7 +163,7 @@ See **[Developer & Architecture Guide](docs/developer-guide.md#2-repository-layo
 ## Roadmap Highlights
 
 - Extend direct self-play RL training to match play (work in progress on upstream branch `matchplay`)
-- Scale Super-Grandmaster ExIt cycles (2-ply / 3-ply cube / VR rollout banks distilled into `5L-wide` nets)
+- Use the [Grandmaster pilot results](experiments/grandmaster/RESULTS.md) and [matched training protocol](experiments/grandmaster/README.md) to screen changes before scaling training
 - Evaluate `--cube-plies 1` fused on-policy cube backups and optional unified-memory MLX GPU eval servers for `5L-wide` / `1024`-wide 1-ply inference
 
 ---

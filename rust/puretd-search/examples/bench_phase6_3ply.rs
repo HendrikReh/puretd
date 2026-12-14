@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -149,6 +149,7 @@ fn load_jsonl_suite(
     dir: &Path,
     files: &[(&str, usize, usize)], // (filename, max_checker, max_cube)
     stride: usize,
+    race_only: bool,
 ) -> Result<(Vec<CheckerCase>, Vec<CubeCase>), String> {
     let mut invalid = 0;
     let mut missing = 0;
@@ -188,7 +189,7 @@ fn load_jsonl_suite(
             if rec.away1 != 0 || rec.away2 != 0 {
                 continue;
             }
-            if !has_contact(&rec.board) {
+            if has_contact(&rec.board) == race_only {
                 continue;
             }
             let Some(cube) = parse_cube(rec.cube_value, &rec.cube_owner, true) else {
@@ -440,6 +441,13 @@ fn run_progressive_3ply_checker(
     (best, kept, t0.elapsed().as_secs_f64())
 }
 
+fn parse_x(s: &str) -> Result<f64, String> {
+    s.parse::<f64>()
+        .ok()
+        .filter(|x| (0.0..=1.0).contains(x))
+        .ok_or_else(|| "expected cube efficiency in [0, 1]".to_owned())
+}
+
 fn main() -> Result<(), String> {
     let args: Vec<String> = env::args().collect();
     let mut mode_str = "cubeful".to_string();
@@ -448,6 +456,10 @@ fn main() -> Result<(), String> {
     let mut exact_check = 0usize;
     let mut wide_check = 0usize;
     let mut reference_dir = None;
+    let mut model_override = None;
+    let mut decisions = None;
+    let mut janowski_x = None;
+    let mut race_only = false;
     let mut stride = 7usize;
     let mut threads = 10usize;
     let mut root_min_keep = 1usize;
@@ -457,6 +469,21 @@ fn main() -> Result<(), String> {
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
+            "--model" => {
+                i += 1;
+                model_override = Some(PathBuf::from(args.get(i).ok_or("missing --model path")?));
+            }
+            "--decisions" => {
+                i += 1;
+                decisions = Some(PathBuf::from(
+                    args.get(i).ok_or("missing --decisions path")?,
+                ));
+            }
+            "--janowski-x" => {
+                i += 1;
+                janowski_x = Some(parse_x(args.get(i).ok_or("missing --janowski-x")?)?);
+            }
+            "--race-only" => race_only = true,
             "--skip-3ply" => {
                 skip_3ply = true;
             }
@@ -550,7 +577,10 @@ fn main() -> Result<(), String> {
     if n_cube == 0 && n_checker == 0 {
         return Err("no positions requested for this mode".into());
     }
-    let model_path = exports_dir.join(model_name);
+    if janowski_x.is_some() && mode != EngineMode::Prob5Jan {
+        return Err("--janowski-x requires --mode prob5jan".into());
+    }
+    let model_path = model_override.unwrap_or_else(|| exports_dir.join(model_name));
     let bearoff_path = exports_dir.join("bg_bearoff_c.bin");
     println!("=== Phase 6 3-Ply Falsification Gate ({mode_str}, {threads} threads) ===");
     println!("Model:   {}", model_path.display());
@@ -569,13 +599,15 @@ fn main() -> Result<(), String> {
         ("42 backgame rollout.jsonl", bg_each, 8),
         ("53 backgame rollout.jsonl", bg_each, 8),
     ];
-    let (mut checkers, mut cubes) = load_jsonl_suite(&bgsage_bench_dir, &suite_files, stride)?;
+    let (mut checkers, mut cubes) =
+        load_jsonl_suite(&bgsage_bench_dir, &suite_files, stride, race_only)?;
     checkers.truncate(n_checker);
     cubes.truncate(n_cube);
     println!(
-        "Loaded {} contact checker cases + {} contact cube cases",
+        "Loaded {} checker cases + {} cube cases ({})",
         checkers.len(),
-        cubes.len()
+        cubes.len(),
+        if race_only { "race" } else { "contact" }
     );
 
     if n_checker > 0 && checkers.is_empty() || n_cube > 0 && cubes.is_empty() {
@@ -587,11 +619,18 @@ fn main() -> Result<(), String> {
         ));
     }
 
-    let model = std::sync::Arc::new(Model::load(&model_path).expect("load model"));
+    let model = std::sync::Arc::new(
+        Model::load(&model_path).map_err(|e| format!("{}: {e}", model_path.display()))?,
+    );
+    let mut output = decisions
+        .map(File::create_new)
+        .transpose()
+        .map_err(|e| format!("creating decisions file: {e}"))?;
     let bearoff = std::sync::Arc::new(BearoffStore::open(&bearoff_path).expect("open bearoff"));
 
     // ── Engines ──────────────────────────────────────────────────────
     let base_cfg = SearchConfig {
+        janowski_x: janowski_x.unwrap_or(SearchConfig::default_for_mode(mode).janowski_x),
         root_filter: MoveFilter::analysis_2ply_root(),
         level1_filter: MoveFilter::analysis_2ply_l1(),
         level2_filter: None,
@@ -607,12 +646,14 @@ fn main() -> Result<(), String> {
     // Exact PLAN.md Phase 6 spec:
     // L1: min 1, max 3, thresh 0.06; L2: min 1, max 2, thresh 0.04; clamped cubeful outputs.
     let proto_3ply_cfg = SearchConfig {
+        janowski_x: base_cfg.janowski_x,
         threads,
         cache_mb: 32,
         ..SearchConfig::analysis_3ply_cube(mode)
     };
     // Wide 3-ply reference for pruning-loss measurement (L1: 1..6 / 0.12, L2: 1..4 / 0.08)
     let wide_3ply_cfg = SearchConfig {
+        janowski_x: base_cfg.janowski_x,
         root_filter: MoveFilter::analysis_2ply_root(),
         level1_filter: MoveFilter {
             min_keep: 1,
@@ -760,6 +801,15 @@ fn main() -> Result<(), String> {
                 }
             }
         }
+        if let Some(file) = output.as_mut() {
+            for (tier, picked) in &picks {
+                writeln!(file, "{}", serde_json::json!({
+                    "suite": case.source, "board": board_to_bgsage_white(&case.board),
+                    "dice": case.dice, "value": case.cube.value, "owner": format!("{:?}", case.cube.owner),
+                    "tier": tier, "kind": "checker", "loss": checker_error(case, picked, is_cubeful_ref),
+                })).map_err(|e| e.to_string())?;
+            }
+        }
         if !score_checker_picks(&mut checker_scores, case, &picks, is_cubeful_ref) {
             checker_excluded += 1;
         }
@@ -786,6 +836,21 @@ fn main() -> Result<(), String> {
                 .analyze_cube(&case.board, case.cube, depth, &mut scratch)
                 .unwrap();
             cube_scores.time(label, start.elapsed().as_secs_f64());
+            if let Some(file) = output.as_mut() {
+                for (kind, loss) in ["offer", "take"]
+                    .into_iter()
+                    .zip(case.errors(ev.should_double, ev.should_take))
+                {
+                    if let Some(loss) = loss {
+                        writeln!(file, "{}", serde_json::json!({
+                            "suite": case.source, "board": board_to_bgsage_white(&case.board),
+                            "value": case.cube.value, "owner": format!("{:?}", case.cube.owner),
+                            "tier": label, "kind": kind, "loss": loss,
+                            "nd": ev.v_no_double, "dt": ev.v_double_take, "x": base_cfg.janowski_x,
+                        })).map_err(|e| e.to_string())?;
+                    }
+                }
+            }
             cube_scores.record_cube(
                 label,
                 case,
@@ -1054,7 +1119,9 @@ mod tests {
         });
         let path = dir.join(&name);
         std::fs::write(&path, format!("{record}\n")).unwrap();
-        let (cases, _) = load_jsonl_suite(&dir, &[(&name, 1, 0)], 1).unwrap();
+        let (cases, _) = load_jsonl_suite(&dir, &[(&name, 1, 0)], 1, false).unwrap();
+        let (races, _) = load_jsonl_suite(&dir, &[(&name, 1, 0)], 1, true).unwrap();
+        assert!(races.is_empty());
         std::fs::remove_file(path).unwrap();
         let case = &cases[0];
         let best = bgsage_to_board_white(&next);
@@ -1067,6 +1134,16 @@ mod tests {
             true
         ));
         assert!(scores.tiers.is_empty());
+    }
+
+    #[test]
+    fn efficiency_is_finite_and_bounded() {
+        for x in ["0", "0.68", "0.76", "1"] {
+            assert!(parse_x(x).is_ok());
+        }
+        for x in ["-0.1", "1.1", "NaN", "inf", ""] {
+            assert!(parse_x(x).is_err());
+        }
     }
 
     #[test]
