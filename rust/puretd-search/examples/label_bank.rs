@@ -142,6 +142,7 @@ struct CliArgs {
     rollout_truncate: u16,
     rollout_vr_plies: u16,
     explore_prob: f64,
+    trapped_contact: bool,
     include_siblings: bool,
     sibling_top_k: usize,
     threads: usize,
@@ -172,6 +173,9 @@ struct CheckpointConfig {
     rollout_truncate: u16,
     rollout_vr_plies: u16,
     explore_prob_bits: u64,
+    // Preserve the serialized configuration of existing default banks.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    trapped_contact: bool,
     include_siblings: bool,
     sibling_top_k: usize,
 }
@@ -213,6 +217,7 @@ impl CheckpointConfig {
             rollout_truncate: args.rollout_truncate,
             rollout_vr_plies: args.rollout_vr_plies,
             explore_prob_bits: args.explore_prob.to_bits(),
+            trapped_contact: args.trapped_contact,
             include_siblings: args.include_siblings,
             sibling_top_k: args.sibling_top_k,
         })
@@ -221,14 +226,22 @@ impl CheckpointConfig {
     fn validate(&self, saved: Value) -> Result<(), String> {
         let expected = json!(self);
         if saved != expected {
-            let keys = expected
+            let mut keys = expected
                 .as_object()
                 .unwrap()
                 .keys()
                 .filter(|k| saved.get(*k) != expected.get(*k))
                 .cloned()
-                .collect::<Vec<_>>()
-                .join(", ");
+                .collect::<Vec<_>>();
+            if let Some(fields) = saved.as_object() {
+                keys.extend(
+                    fields
+                        .keys()
+                        .filter(|k| expected.get(*k).is_none())
+                        .cloned(),
+                );
+            }
+            let keys = keys.join(", ");
             return Err(format!(
                 "incompatible checkpoint ({keys}): restore original inputs or use a new --out"
             ));
@@ -278,6 +291,7 @@ fn print_usage() {
            --rollout-truncate P     Rollout truncation plies (0 = full game, default: 12)\n\
            --rollout-vr-plies V     Number of opening VR plies (default: 6)\n\
            --explore-prob F         Root top-3 exploration probability (default: 0.12)\n\
+           --trapped-contact       Prob5 hard roots after 12 plies with a blockade and close top two. Roll out both choices\n\
            --include-siblings       On each broad checker turn, label top-K legal moves at 2-ply and anchor remaining siblings at 0-ply\n\
            --sibling-top-k K        Top legal moves per turn labeled at 2-ply with --include-siblings (default: 3)\n\
            --threads N              Worker threads (default: 14)\n\
@@ -305,6 +319,7 @@ fn parse_argv(raw_argv: Vec<String>) -> Result<CliArgs, String> {
     let mut rollout_truncate: u16 = 12;
     let mut rollout_vr_plies: u16 = 6;
     let mut explore_prob: f64 = 0.12;
+    let mut trapped_contact = false;
     let mut include_siblings = false;
     let mut sibling_top_k: usize = 3;
     let mut threads: usize = 14;
@@ -393,6 +408,7 @@ fn parse_argv(raw_argv: Vec<String>) -> Result<CliArgs, String> {
                     return Err(format!("--explore-prob must be in [0, 1], got {v}"));
                 }
             }
+            "--trapped-contact" => trapped_contact = true,
             "--include-siblings" => include_siblings = true,
             "--sibling-top-k" => {
                 let v = next_val(&mut i, "--sibling-top-k")?;
@@ -439,6 +455,9 @@ fn parse_argv(raw_argv: Vec<String>) -> Result<CliArgs, String> {
     let model = model.ok_or_else(|| "--model PATH is required".to_string())?;
     let mode = mode.ok_or_else(|| "--mode {cubeful,prob5} is required".to_string())?;
     let out = out.ok_or_else(|| "--out PATH is required".to_string())?;
+    if trapped_contact && (mode != BankMode::Prob5 || hard_positions == 0) {
+        return Err("--trapped-contact requires --mode prob5 and positive --hard-positions".into());
+    }
     if broad_positions == 0 && hard_positions == 0 {
         return Err(
             "at least one of --broad-positions or --hard-positions must be > 0".to_string(),
@@ -461,6 +480,7 @@ fn parse_argv(raw_argv: Vec<String>) -> Result<CliArgs, String> {
         rollout_truncate,
         rollout_vr_plies,
         explore_prob,
+        trapped_contact,
         include_siblings,
         sibling_top_k,
         threads,
@@ -743,6 +763,17 @@ fn classify_board_difficulty(board: &BoardState) -> (bool, bool, bool) {
     (true, is_backgame, is_hard)
 }
 
+/// At least four made points in a six-point window ahead of a trapped
+/// opposing checker. A checker on the bar starts outside the board.
+fn has_blockade(b: &BoardState) -> bool {
+    b.points.windows(6).enumerate().any(|(i, window)| {
+        (window.iter().filter(|&&p| p >= 2).count() >= 4
+            && (b.bar[1] > 0 || b.points[..i].iter().any(|&p| p < 0)))
+            || (window.iter().filter(|&&p| p <= -2).count() >= 4
+                && (b.bar[0] > 0 || b.points[i + 6..].iter().any(|&p| p > 0)))
+    })
+}
+
 #[inline]
 fn encode_item_features(
     board: &BoardState,
@@ -803,6 +834,7 @@ fn mine_single_game(
     scratch: &mut SearchScratch,
     mode: BankMode,
     explore_prob: f64,
+    trapped_contact: bool,
     include_siblings: bool,
     sibling_top_k: usize,
     seed: u64,
@@ -831,7 +863,7 @@ fn mine_single_game(
     };
 
     let max_broad_per_game = 10usize;
-    let max_hard_per_game = 4usize;
+    let max_hard_per_game = if trapped_contact { 1 } else { 4 };
     let mut broad_this_game = 0usize;
     let mut hard_this_game = 0usize;
 
@@ -919,10 +951,14 @@ fn mine_single_game(
         // Classify difficulty & collect checker-phase positions.
         let (has_contact, is_backgame, is_hard_board) = classify_board_difficulty(&board);
         let close_decision = moves.len() >= 2 && (moves[0].score - moves[1].score).abs() < 0.06;
-        let is_hard_contact = has_contact
-            && (is_backgame
-                || (is_hard_board && close_decision)
-                || (need.relaxed && close_decision));
+        let is_hard_contact = if trapped_contact {
+            ply >= 12 && close_decision && has_blockade(&board)
+        } else {
+            has_contact
+                && (is_backgame
+                    || (is_hard_board && close_decision)
+                    || (need.relaxed && close_decision))
+        };
 
         if ply >= 2
             && is_hard_contact
@@ -933,7 +969,14 @@ fn mine_single_game(
             if !seen_game.contains(&key) {
                 seen_game.push(key);
                 let mut item_rivals: Vec<(DedupKey, MinedItem)> = Vec::with_capacity(2);
-                for m in moves.iter().skip(1) {
+                // Include the best move in the targeted sample, so both sides
+                // of a close decision receive the same rollout budget.
+                let choices = if trapped_contact {
+                    &moves[..2]
+                } else {
+                    &moves[1..]
+                };
+                for m in choices {
                     if item_rivals.len() >= 2 {
                         break;
                     }
@@ -957,18 +1000,23 @@ fn mine_single_game(
                         ));
                     }
                 }
-                hard.push((
-                    key,
-                    MinedItem {
-                        board,
-                        cube,
-                        kind: LabelKind::HardContact,
-                        is_cube_action: false,
-                        weight: 1.0,
-                    },
-                    item_rivals,
-                ));
-                hard_this_game += 1;
+                if !trapped_contact || item_rivals.len() == 2 {
+                    hard.push((
+                        key,
+                        MinedItem {
+                            board,
+                            cube,
+                            kind: LabelKind::HardContact,
+                            is_cube_action: false,
+                            weight: 1.0,
+                        },
+                        item_rivals,
+                    ));
+                    hard_this_game += 1;
+                    if trapped_contact && !need.need_broad_checker {
+                        break;
+                    }
+                }
             }
         } else if ply >= 1
             && need.need_broad_checker
@@ -1077,6 +1125,7 @@ fn mine_positions(
     broad_target: usize,
     hard_target: usize,
     explore_prob: f64,
+    trapped_contact: bool,
     include_siblings: bool,
     sibling_top_k: usize,
     seed: u64,
@@ -1227,6 +1276,7 @@ fn mine_positions(
                                 scratch,
                                 mode,
                                 explore_prob,
+                                trapped_contact,
                                 include_siblings,
                                 sibling_top_k,
                                 seed,
@@ -1301,6 +1351,9 @@ fn mine_positions(
                     LabelKind::HardCube => hard_cube_count < hard_cube_target || relaxed,
                     _ => false,
                 };
+                if trapped_contact && item_rivals.iter().any(|(key, _)| seen.contains(key)) {
+                    continue;
+                }
                 if ok_quota && seen.insert(key) {
                     match item.kind {
                         LabelKind::HardContact => hard_contact_count += 1,
@@ -2370,7 +2423,8 @@ fn load_partial_resume(
             .get("include_siblings")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        if siblings != config.include_siblings
+        if config.trapped_contact
+            || siblings != config.include_siblings
             || (siblings && meta["sibling_top_k"].as_u64() != Some(config.sibling_top_k as u64))
             || meta["planned_broad"].as_u64() != Some(max_broad as u64)
             || meta["planned_hard"]
@@ -2898,6 +2952,7 @@ fn save_bank_npz(
             "stratified": true,
         },
         "explore_prob": args.explore_prob,
+        "trapped_contact": args.trapped_contact,
         "games_played": games_played,
         "threads": args.threads,
         "seed": args.seed,
@@ -3356,6 +3411,7 @@ fn run_with_args(args: CliArgs) -> Result<(), String> {
             "rollout_truncate": args.rollout_truncate,
             "rollout_vr_plies": args.rollout_vr_plies,
             "explore_prob": args.explore_prob,
+        "trapped_contact": args.trapped_contact,
             "include_siblings": args.include_siblings,
             "sibling_top_k": args.sibling_top_k,
             "seed": args.seed,
@@ -3400,6 +3456,7 @@ fn run_with_args(args: CliArgs) -> Result<(), String> {
         args.broad_positions,
         args.hard_positions,
         args.explore_prob,
+        args.trapped_contact,
         args.include_siblings,
         args.sibling_top_k,
         args.seed,
@@ -4057,6 +4114,26 @@ fn main() {
 mod tests {
     use super::*;
 
+    #[test]
+    fn blockade_requires_an_opponent_behind_the_window() {
+        let mut b = BoardState::initial();
+        b.points = [0; 24];
+        b.points[6..12].copy_from_slice(&[2, 0, 2, 2, 0, 2]);
+        b.points[20] = -1;
+        assert!(!has_blockade(&b));
+        b.points[4] = -1;
+        assert!(has_blockade(&b));
+        b.points.reverse();
+        b.points.iter_mut().for_each(|p| *p = -*p);
+        assert!(has_blockade(&b));
+        b.points[19] = 0;
+        assert!(!has_blockade(&b));
+        b.bar[0] = 1;
+        assert!(has_blockade(&b));
+        b.points[12] = -1;
+        assert!(!has_blockade(&b));
+    }
+
     fn test_cubeful_model_path() -> Option<PathBuf> {
         let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../local-exports/cubeful_money_512_512_256_256.bin");
@@ -4098,6 +4175,7 @@ mod tests {
             16,
             0.12,
             false,
+            false,
             3,
             20261206,
             Instant::now(),
@@ -4112,6 +4190,7 @@ mod tests {
             64,
             16,
             0.12,
+            false,
             false,
             3,
             20261206,
@@ -4246,6 +4325,7 @@ mod tests {
             rollout_truncate: 12,
             rollout_vr_plies: 6,
             explore_prob: 0.12,
+            trapped_contact: false,
             include_siblings: false,
             sibling_top_k: 3,
             threads: 2,
@@ -4566,6 +4646,10 @@ mod tests {
                 ..args.clone()
             },
             CliArgs {
+                trapped_contact: true,
+                ..args.clone()
+            },
+            CliArgs {
                 explore_prob: 0.0,
                 ..args.clone()
             },
@@ -4667,6 +4751,57 @@ mod tests {
     }
 
     #[test]
+    fn trapped_contacts_keep_two_choices_and_preserve_order_across_threads() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../local-exports/cubeless_prob5_512_512_256_256.bin");
+        if !path.is_file() {
+            eprintln!("skipping: export the default Prob5 model first");
+            return;
+        }
+        let engine = Engine::from_model(Arc::new(Model::load(&path).unwrap()), EngineMode::Prob5)
+            .unwrap()
+            .with_threads(1);
+        let mine = |threads| {
+            mine_positions(
+                &build_all_core_pool(threads).unwrap(),
+                &engine,
+                BankMode::Prob5,
+                0,
+                12,
+                0.12,
+                true,
+                false,
+                3,
+                20261215,
+                Instant::now(),
+                &MetricsLogger::new(None).unwrap(),
+            )
+            .unwrap()
+        };
+        let single = mine(1);
+        let parallel = mine(4);
+        assert!(single.broad.is_empty());
+        assert_eq!(single.hard.len(), 12);
+        assert_eq!(single.rivals.len(), 24);
+        assert!(single.games_played >= single.hard.len());
+        assert!(single.hard.iter().all(|item| has_blockade(&item.board)));
+        let keys = |bank: &MinedBank| {
+            bank.hard
+                .iter()
+                .chain(&bank.rivals)
+                .map(|r| CacheKey::pack_board(&r.board))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(keys(&single), keys(&parallel));
+        assert_eq!(keys(&single).into_iter().collect::<HashSet<_>>().len(), 36);
+        for (root, choices) in single.hard.iter().zip(single.rivals.chunks_exact(2)) {
+            assert!(choices
+                .iter()
+                .all(|r| r.board.turn != root.board.turn && !r.board.is_game_over()));
+        }
+    }
+
+    #[test]
     fn include_siblings_mines_and_labels_prob5_deterministically() {
         let model_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../local-exports/cubeless_prob5_512_512_256_256.bin");
@@ -4692,6 +4827,7 @@ mod tests {
             24,
             0,
             0.12,
+            false,
             true,
             3,
             20261213,
@@ -4706,6 +4842,7 @@ mod tests {
             24,
             0,
             0.12,
+            false,
             true,
             3,
             20261213,

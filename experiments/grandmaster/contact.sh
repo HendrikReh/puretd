@@ -1,0 +1,88 @@
+#!/bin/bash
+# Run from a prepared PureTD checkout. See CONTACT.md for inputs and analysis.
+set -euo pipefail
+export VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+out=${2:?use contact.sh PHASE RUN_DIRECTORY [REFERENCE_DIRECTORY]}
+ex=rust/target/release/examples
+wide=local-exports/experimental/cubeless_prob5_768_768_512_256_256.bin
+base=local-exports/cubeless_prob5_512_512_256_256.bin
+parent=best_models/experimental/cubeless_prob5_768_768_512_256_256.pt
+ref=best_models/cubeless_prob5_512_512_256_256.pt
+seeds=(20261217 20261218)
+mkdir -p "$out"/{a,b,c,d,log}
+
+contact() {
+    .venv/bin/python tools/grandmaster_contact.py "$@"
+}
+
+grade() {
+    local phase=$1 name=$2 weights=$3 suite=$4 n=$5 cubes=$6 stride=$7
+    local log="$out/log/$phase-$name"
+    "$ex/bench_phase6_3ply" --reference-dir "$suite" --model "$weights" \
+        --mode prob5jan --n-checker "$n" --n-cube "$cubes" --stride "$stride" \
+        --threads 10 --skip-3ply --decisions "$out/$phase/$name.jsonl" \
+        >"$log" 2>&1 || { tail -15 "$log"; return 1; }
+    grep -E "Loaded|Reference input" "$log"
+}
+
+duel() {
+    local name=$1 first=$2 second=$3 seed=$4
+    .venv/bin/python experiments/head_to_head/variance.py --backend neon \
+        --single-pass --game-mode cubeless-money --workers 10 --chunk-pairs 50 \
+        --pairs 5000 --seed "$seed" --side1 "$first" --side2 "$second" \
+        --reference "$ref" --out "$out/d/$name.npz" \
+        --metrics-log "$out/d/$name.metrics.jsonl" >"$out/log/$name" 2>&1 \
+        || { tail -15 "$out/log/$name"; return 1; }
+    tail -4 "$out/log/$name"
+}
+
+case "$1" in
+a)
+    suite=${3:?provide reference directory}
+    grade a pilot "$wide" "$suite" 240 94 7
+    grade a cubes "$wide" "$suite" 0 450 1
+    contact split "$suite" "$out" "$out/a/pilot.jsonl" "$out/a/cubes.jsonl"
+    grade a 4l "$base" "$out/a/refs" 960 400 1
+    grade a wide "$wide" "$out/a/refs" 960 400 1
+    contact score "$out/a/4l.jsonl" "$out/a/wide.jsonl" >"$out/a/score.json"
+    ;;
+b)
+    test -s "$out/a/score.json"
+    if [[ ! -e "$out/b/hard.npz" ]]; then
+        flags=()
+        if [[ -e "$out/b/hard.npz.partial.npz" || -e "$out/b/hard.npz.partial.shards" ]]; then
+            flags+=(--resume)
+        fi
+        "$ex/label_bank" --mode prob5 --model "$wide" --bearoff local-exports/bg_bearoff_c.bin \
+            --out "$out/b/hard.npz" --broad-positions 0 --hard-positions 1088 \
+            --trapped-contact --hard-weight 1 --rollout-trials 324 --rollout-truncate 16 \
+            --rollout-vr-plies 8 --threads 10 --seed 20261216 --checkpoint-every 36 \
+            --metrics-log "$out/b/mining.jsonl" ${flags[@]+"${flags[@]}"} \
+            >"$out/log/bank" 2>&1 || { tail -15 "$out/log/bank"; exit 1; }
+    fi
+    contact audit "$out"
+    ;;
+c)
+    for seed in "${seeds[@]}"; do
+        contact train "$out" "$seed"
+    done
+    ;;
+d)
+    for seed in "${seeds[@]}"; do
+        dir="$out/c/$seed"
+        duel "$seed-expert-parent" "$dir/expert.pt" "$parent" "$((seed + 100))"
+        duel "$seed-control-parent" "$dir/control.pt" "$parent" "$((seed + 200))"
+        duel "$seed-expert-control" "$dir/expert.pt" "$dir/control.pt" "$((seed + 300))"
+    done
+    grade d wide "$wide" "$out/d/refs" 960 400 1
+    files=("$out/d/wide.jsonl")
+    for seed in "${seeds[@]}"; do
+        for arm in control expert; do
+            grade d "$seed-$arm" "$out/c/$seed/$arm.bin" "$out/d/refs" 960 400 1
+            files+=("$out/d/$seed-$arm.jsonl")
+        done
+    done
+    contact score "${files[@]}" >"$out/d/score.json"
+    ;;
+*) echo "Select a, b, c or d" >&2; exit 2 ;;
+esac

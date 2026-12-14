@@ -2,7 +2,7 @@
 
 This experiment asks whether deeper labels, a cube policy change or a sixth hidden layer improve PureTD's current 5L-Wide Prob5 model. The reference models stay fixed throughout. See the [promotion criteria](../../docs/evaluation-and-gates.md) for what it takes to ship a new model.
 
-The [14 December 2026 pilot results](RESULTS.md) cover the paired screens, held-out calibration and timing checks.
+The [14 December 2026 pilot results](RESULTS.md) cover the paired screens, held-out calibration and timing checks. The [contact follow-up](CONTACT.md) evaluates targeted rollout training on new samples.
 
 ## Reproducing the experiment
 
