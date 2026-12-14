@@ -13,7 +13,7 @@ exclude = [
 [workspace.package]
 edition = "2021"
 license = "MIT"
-version = "0.1.4"
+version = "0.1.5"
 
 [workspace.dependencies]
 cc = "1.12.0"

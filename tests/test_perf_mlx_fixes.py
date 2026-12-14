@@ -825,10 +825,10 @@ def test_threaded_collector_stack_size_and_topology_recommendation(monkeypatch):
 
 
 def test_threaded_collector_reload_version_and_shared_counter_hooks(monkeypatch):
-    """Verify optional reload_version and collect_shared_counter hooks work
-    seamlessly via hasattr feature detection."""
+    """Every reused worker must pick up the new version before collecting."""
+    workers = 3
+    ready = threading.Barrier(workers, timeout=10)
     reload_ver_calls = []
-    shared_counter_calls = []
     lock = threading.Lock()
 
     class _FakeV6Engine:
@@ -854,6 +854,9 @@ def test_threaded_collector_reload_version_and_shared_counter_hooks(monkeypatch)
             self, opts=None, seed=0, total_episodes=1, batch_games=32,
             shared_next_ep=None, out=None, shared_out_n=None, **kw,
         ):
+            # Engines are thread-local. Make every thread enter both rounds
+            # before a fast worker can finish and take another worker's task.
+            ready.wait()
             rows_written = 0
             eps_done = 0
             while True:
@@ -868,8 +871,6 @@ def test_threaded_collector_reload_version_and_shared_counter_hooks(monkeypatch)
                 out[1][pos:pos + 4] = float(seed + ep)
                 rows_written += 4
                 eps_done += 1
-            with lock:
-                shared_counter_calls.append((eps_done, rows_written))
             return rows_written, eps_done, 0
 
         def close(self):
@@ -879,7 +880,7 @@ def test_threaded_collector_reload_version_and_shared_counter_hooks(monkeypatch)
     monkeypatch.setattr(threaded_collect, "load_lib", lambda backend: None)
 
     net = TDNetwork(hidden_sizes=[16], input_size=200, output_mode="equity", encoder_name="cubeful_perspective196")
-    tc = threaded_collect.ThreadedCollector(workers=3, backend="neon", arena_slots=1)
+    tc = threaded_collect.ThreadedCollector(workers=workers, backend="neon", arena_slots=1)
     try:
         mw1 = mlx_trainer.get_weights_memory(net)
         h1 = tc.submit_round(
@@ -900,7 +901,7 @@ def test_threaded_collector_reload_version_and_shared_counter_hooks(monkeypatch)
         e2, t2, d2, _ = h2.get_assembled()
         assert d2 == 0 and e2.shape == (24, 200)
         assert np.all(e2 == float(mw2.version_id))
-        assert mw2.version_id in reload_ver_calls
+        assert reload_ver_calls == [mw2.version_id] * workers
     finally:
         tc.close()
 

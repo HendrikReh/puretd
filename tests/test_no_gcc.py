@@ -12,7 +12,7 @@ import sys
 import pytest
 
 _REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-_DIRS = ("c_engine", "c_api", "c_inference", "third_party_opponents",
+_DIRS = ("puretd", "c_engine", "c_api", "c_inference", "third_party_opponents",
          "experiments", "tools")
 _IGNORE = shutil.ignore_patterns("*.so", "*.o", "__pycache__", "results",
                                  "*.npz", "puretd_selfplay_*", ".build.lock")

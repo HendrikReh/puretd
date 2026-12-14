@@ -6,7 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.1.5] — 2026-12-13
+
+### Fixed
+- The Rust `label_bank` tool rejects incompatible checkpoints before reusing labels. New partial banks and v2 shard journals record the mining and rollout settings plus checksums for the teacher and bearoff files. The labeler also checks each restored board, tag and weight against the re-mined positions. For v1 journals, keep the original teacher, bearoff tables and rollout settings because the header cannot verify them (#54).
+- The dashboard can resume partial NPZ banks and shard-only saves from dashboard and command-line runs. It recovers the original labeling options, including the full 64-bit seed, sibling settings and explicit zero values. A new launch in the same log clears the previous interruption status (#54).
+
+### Changed
+- The Rust workspace crates and the `puretd_rs` Python package now use version `0.1.5`.
+
 ### Added
+- The Rust labeler supports `--include-siblings` and `--sibling-top-k`. It evaluates the highest-ranked moves at 2-ply and uses 0-ply targets for the remaining legal alternatives. The dashboard exposes these settings alongside the seed and exploration probability.
 - **Experimental 5L-Wide `cubeless_prob5` match-play checkpoint (`best_models/experimental/cubeless_prob5_768_768_512_256_256.pt`, md5 `3084f468`):** Net2WiderNet width expansion of `b8d4306c` (`[768,768,512,256,256]`, 1,334k params, `5.34 MB` BGNV v2 — L2-resident on M4 Pro) trained 3.5M 1-ply BCE episodes (`lr 6e-5 → 4e-6`) + 500k low-LR tail (`4e-6 → 1.2e-6`) and float64 tail-5 SWA. Tier-3 certified: **+0.29 mEq** `[+0.07, +0.50]` vs `b8d4306c` over 100k independent pairs (**+0.36 mEq** `[+0.17, +0.56]` pooled across 125k pairs / 250k games, `z = +3.69`), **-0.04 mEq** `[-0.75, +0.66]` at 2-ply (3k pairs / 6k games pooled, Rust VR), and **+54.85 mEq** `[+53.87, +55.84]` vs `gnubg-ext` 0-ply (25k pairs, Rust VR), with `5.66e-7` PyTorch-vs-Rust BGNV parity, 0-ULP 1T-vs-10T determinism, and M4 Pro latencies of `188 ms` match 2-ply moves, `28 ms` match 2-ply cube, `0.97 s` match 3-ply cube, and `3.05 s` match `rollout-fast`.
 
 ## [0.1.4] — 2026-12-12
