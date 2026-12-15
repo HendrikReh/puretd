@@ -222,7 +222,7 @@ impl Model {
             && self.hidden_sizes() == [768, 768, 512, 256, 256]
     }
 
-    /// Score contiguous match leaves. On SME-capable Macs, complete tiles of
+    /// Score contiguous Prob5 leaves for match or money play. On SME-capable Macs, complete tiles of
     /// the wide model use ordered outer products with the same per-row FMAs.
     pub fn forward_match_batch(&self, inputs: &[f32], out: &mut [f32], scratch: &mut EvalScratch) {
         let stride = self.input_size();

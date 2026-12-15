@@ -24,9 +24,10 @@ use crate::expectimax::expand::{
 };
 use crate::expectimax::leaves::{
     clamp_cubeful_leaf_board, eval_prob5_net_single, flip_scalar, jan_pick_better_mover,
-    jan_pick_better_opp, jan_terminal_leaf, leaf_jan_batch, leaf_post_cube_single,
-    leaf_pre_cube_single, leaf_scalar_batch, prob5_postprocess_board, terminal_mover_value,
-    terminal_opp_value, JanBranch, JanLeaf, LeafScratch, MAX_MONEY_CTXS,
+    jan_pick_better_opp, jan_terminal_leaf, leaf_jan_batch, leaf_jan_batch_cached,
+    leaf_post_cube_single, leaf_pre_cube_single, leaf_scalar_batch, prob5_postprocess_board,
+    terminal_mover_value, terminal_opp_value, JanBranch, JanLeaf, LeafScratch, Prob5Table,
+    MAX_MONEY_CTXS,
 };
 use crate::expectimax::types::{
     filter_hash, fold_money_cube, persp_to_c, AnalysisPreset, CubeEval, CubeLevels, CubeState,
@@ -1199,6 +1200,7 @@ impl Engine {
             &mut scratch.bearoff,
             &mut scratch.depths,
             scratch.local_cache.as_mut(),
+            None,
         )
     }
 
@@ -1379,6 +1381,7 @@ impl Engine {
         bo_scratch: &mut BearoffScratch,
         depths: &mut [DepthScratch],
         local_cache: Option<&mut LocalTranspositionCache>,
+        leaf_table: Option<&Prob5Table>,
     ) -> Result<([f64; MAX_MONEY_CTXS], [f64; MAX_MONEY_CTXS]), SearchError> {
         check_cancel(cancel)?;
         if plies == 0 {
@@ -1427,6 +1430,7 @@ impl Engine {
                 bo_scratch,
                 depths,
                 local_cache,
+                leaf_table,
             );
         }
 
@@ -1445,6 +1449,7 @@ impl Engine {
             bo_scratch,
             depths,
             local_cache,
+            leaf_table,
         )?;
 
         let mut out_vals = [0.0; MAX_MONEY_CTXS];
@@ -1487,6 +1492,7 @@ impl Engine {
         bo_scratch: &mut BearoffScratch,
         depths: &mut [DepthScratch],
         mut local_cache: Option<&mut LocalTranspositionCache>,
+        leaf_table: Option<&Prob5Table>,
     ) -> Result<([f64; MAX_MONEY_CTXS], [f64; MAX_MONEY_CTXS]), SearchError> {
         check_cancel(cancel)?;
         if plies == 0 {
@@ -1568,7 +1574,7 @@ impl Engine {
                 for m in 1..n_miss {
                     branches[m] = JanBranch::from_cube(miss_cubes[m], leaf_player);
                 }
-                leaf_jan_batch(
+                leaf_jan_batch_cached(
                     &self.model,
                     &cur.expand.unique_boards,
                     &cur.expand.feats196,
@@ -1580,6 +1586,7 @@ impl Engine {
                     eval,
                     bo_scratch,
                     &mut cur.leaves,
+                    leaf_table.map(|t| (t, cur.expand.unique_keys.as_slice())),
                 );
 
                 let mut acc = [0.0f64; MAX_MONEY_CTXS];
@@ -1840,6 +1847,7 @@ impl Engine {
                 bo_scratch,
                 lower_depths,
                 local_cache.as_deref_mut(),
+                leaf_table,
             )?;
             let mut mv = [0.0f64; MAX_MONEY_CTXS];
             let mut ms = [0.0f64; MAX_MONEY_CTXS];
@@ -2325,6 +2333,14 @@ impl Engine {
 
         let n_dedup = dedup.len();
         let n_workers = self.threads().min(n_dedup);
+        // High-mobility money positions can have over 400k leaves spread
+        // over just 117 tasks. Share probabilities only for large 2-ply jobs.
+        let table = (self.mode == EngineMode::Prob5Jan
+            && n_dedup >= 96
+            && dedup[0].depth_child == 1
+            && self.model.is_wide_match_model()
+            && self.cache_ref().is_enabled())
+        .then(|| Prob5Table::new(1 << 18));
         let mut guard = ScratchGuard::checkout(&self.scratch_pool, &self.model, n_workers);
         let next_idx = AtomicUsize::new(0);
 
@@ -2361,6 +2377,7 @@ impl Engine {
                                 &mut scratch.bearoff,
                                 &mut scratch.depths,
                                 None,
+                                table.as_ref(),
                             )?;
                             let mut res = FlatTaskResult::default();
                             for s_i in 0..sub_n {
@@ -4102,6 +4119,7 @@ impl Engine {
                             &mut scratch.bearoff,
                             &mut scratch.depths,
                             None,
+                            None,
                         )?;
                         local.push((idx, (vals[0], secs[0])));
                     }
@@ -4779,6 +4797,69 @@ mod tests {
             )
             .unwrap(),
         )
+    }
+
+    #[test]
+    fn jan_leaf_cache_keeps_colliding_boards_and_cube_contexts_separate() {
+        use crate::CubeOwner;
+        let model = make_synthetic_prob5_model(31);
+        let mut expand = ExpandScratch::new();
+        expand21_with_dedup(&BoardState::initial(), &mut expand, true);
+        let mut eval = EvalScratch::new(&model);
+        let mut bo = BearoffScratch::new();
+        let mut scratch = LeafScratch::new();
+        let branches = [CubeOwner::Centered, CubeOwner::White, CubeOwner::Black].map(|owner| {
+            JanBranch::from_cube(
+                CubeState {
+                    owner,
+                    value: if owner == CubeOwner::Centered { 1 } else { 2 },
+                    jacoby: true,
+                },
+                puretd_sys::WHITE,
+            )
+        });
+        let config = SearchConfig::default_for_mode(EngineMode::Prob5Jan);
+        let mut run = |cache: Option<&Prob5Table>, fold| {
+            leaf_jan_batch_cached(
+                &model,
+                &expand.unique_boards,
+                &expand.feats196,
+                &branches,
+                fold,
+                true,
+                None,
+                &config,
+                &mut eval,
+                &mut bo,
+                &mut scratch,
+                cache.map(|table| (table, expand.unique_keys.as_slice())),
+            );
+            scratch.jan_leaves.clone()
+        };
+
+        // Force every key into one bucket. The marker must be used for
+        // exactly one row. Other rows must scatter back in their old order.
+        let table = Prob5Table::new(1);
+        let marker = [0.75, 0.125, 0.0, 0.25, 0.0];
+        let key = expand.unique_keys[1];
+        table.insert(key, marker);
+        for fold in [false, true] {
+            let expected = run(None, fold);
+            let actual = run(Some(&table), fold);
+            assert_eq!(actual.len(), expected.len());
+            for (i, (a, e)) in actual.iter().zip(&expected).enumerate() {
+                if i == 1 {
+                    assert_eq!(a.p, marker.map(f64::from));
+                    assert_ne!(a.p, e.p);
+                    assert_ne!(a.v[1], a.v[2]);
+                } else {
+                    assert_eq!(a.p, e.p);
+                    assert_eq!(a.v.map(f64::to_bits), e.v.map(f64::to_bits));
+                    assert_eq!(a.sec.to_bits(), e.sec.to_bits());
+                }
+            }
+        }
+        assert_eq!(table.get(&key), Some(marker));
     }
 
     fn assert_valid_prob5(p: [f64; 5]) {
