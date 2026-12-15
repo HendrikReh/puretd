@@ -143,6 +143,7 @@ struct CliArgs {
     rollout_vr_plies: u16,
     explore_prob: f64,
     trapped_contact: bool,
+    extreme_contact: bool,
     include_siblings: bool,
     sibling_top_k: usize,
     threads: usize,
@@ -176,6 +177,8 @@ struct CheckpointConfig {
     // Preserve the serialized configuration of existing default banks.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     trapped_contact: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    extreme_sample: Option<(u32, [usize; 4])>,
     include_siblings: bool,
     sibling_top_k: usize,
 }
@@ -218,6 +221,9 @@ impl CheckpointConfig {
             rollout_vr_plies: args.rollout_vr_plies,
             explore_prob_bits: args.explore_prob.to_bits(),
             trapped_contact: args.trapped_contact,
+            extreme_sample: args
+                .extreme_contact
+                .then(|| (EXTREME_MIN_GAP, extreme_quotas(args.hard_positions))),
             include_siblings: args.include_siblings,
             sibling_top_k: args.sibling_top_k,
         })
@@ -262,6 +268,34 @@ fn partial_shards_path(out: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+const EXTREME_MIN_GAP: u32 = 140;
+
+/// Order: trailing/leading on roll with clear bars, then trailing/leading
+/// with an occupied bar. The trailing clear-bar group receives the remainder.
+fn extreme_quotas(total: usize) -> [usize; 4] {
+    let ahead = total / 4;
+    let behind_bar = total / 10;
+    let ahead_bar = total / 20;
+    [
+        total - ahead - behind_bar - ahead_bar,
+        ahead,
+        behind_bar,
+        ahead_bar,
+    ]
+}
+
+fn extreme_stratum(board: &BoardState) -> Option<usize> {
+    let mut gap = (board.bar[0] - board.bar[1]) * 25;
+    for (i, &v) in board.points.iter().enumerate() {
+        gap += v * if v > 0 { i as i32 + 1 } else { 24 - i as i32 };
+    }
+    if gap.unsigned_abs() < EXTREME_MIN_GAP {
+        return None;
+    }
+    let ahead = (gap < 0) == (board.turn == WHITE);
+    Some(usize::from(ahead) + 2 * usize::from(board.bar != [0, 0]))
+}
+
 /// Combined pip count for both players (higher pip count = longer contact / rollout / search).
 #[inline]
 fn estimated_pip_count(board: &BoardState) -> u32 {
@@ -291,6 +325,7 @@ fn print_usage() {
            --rollout-truncate P     Rollout truncation plies (0 = full game, default: 12)\n\
            --rollout-vr-plies V     Number of opening VR plies (default: 6)\n\
            --explore-prob F         Root top-3 exploration probability (default: 0.12)\n\
+           --extreme-contact       Trapped Prob5 contacts with a 140+ pip gap, stratified by side and bar\n\
            --trapped-contact       Prob5 hard roots after 12 plies with a blockade and close top two. Roll out both choices\n\
            --include-siblings       On each broad checker turn, label top-K legal moves at 2-ply and anchor remaining siblings at 0-ply\n\
            --sibling-top-k K        Top legal moves per turn labeled at 2-ply with --include-siblings (default: 3)\n\
@@ -320,6 +355,7 @@ fn parse_argv(raw_argv: Vec<String>) -> Result<CliArgs, String> {
     let mut rollout_vr_plies: u16 = 6;
     let mut explore_prob: f64 = 0.12;
     let mut trapped_contact = false;
+    let mut extreme_contact = false;
     let mut include_siblings = false;
     let mut sibling_top_k: usize = 3;
     let mut threads: usize = 14;
@@ -409,6 +445,10 @@ fn parse_argv(raw_argv: Vec<String>) -> Result<CliArgs, String> {
                 }
             }
             "--trapped-contact" => trapped_contact = true,
+            "--extreme-contact" => {
+                trapped_contact = true;
+                extreme_contact = true;
+            }
             "--include-siblings" => include_siblings = true,
             "--sibling-top-k" => {
                 let v = next_val(&mut i, "--sibling-top-k")?;
@@ -481,6 +521,7 @@ fn parse_argv(raw_argv: Vec<String>) -> Result<CliArgs, String> {
         rollout_vr_plies,
         explore_prob,
         trapped_contact,
+        extreme_contact,
         include_siblings,
         sibling_top_k,
         threads,
@@ -819,6 +860,7 @@ struct MineBatchNeed {
     need_hard_contact: bool,
     need_hard_cube: bool,
     relaxed: bool,
+    open_strata: Option<[bool; 4]>,
 }
 
 type MinedHardEntry = (DedupKey, MinedItem, Vec<(DedupKey, MinedItem)>);
@@ -952,7 +994,12 @@ fn mine_single_game(
         let (has_contact, is_backgame, is_hard_board) = classify_board_difficulty(&board);
         let close_decision = moves.len() >= 2 && (moves[0].score - moves[1].score).abs() < 0.06;
         let is_hard_contact = if trapped_contact {
-            ply >= 12 && close_decision && has_blockade(&board)
+            ply >= 12
+                && close_decision
+                && has_blockade(&board)
+                && need
+                    .open_strata
+                    .is_none_or(|open| extreme_stratum(&board).is_some_and(|i| open[i]))
         } else {
             has_contact
                 && (is_backgame
@@ -1129,6 +1176,7 @@ fn mine_positions(
     include_siblings: bool,
     sibling_top_k: usize,
     seed: u64,
+    extreme_contact: bool,
     t_run_start: Instant,
     logger: &MetricsLogger,
 ) -> Result<MinedBank, String> {
@@ -1157,7 +1205,8 @@ fn mine_positions(
     let mut seen: HashSet<DedupKey> =
         HashSet::with_capacity((broad_target + hard_target * 3).max(256));
 
-    let max_games = (broad_target + hard_target).max(64) * 50;
+    let mut remaining = extreme_contact.then(|| extreme_quotas(hard_target));
+    let max_games = (broad_target + hard_target).max(64) * if extreme_contact { 500 } else { 50 };
     let relax_after_games = (broad_target + hard_target).max(32) * 15;
     // Fixed batch size independent of thread count so 1-thread and 14-thread runs
     // merge in identical ascending game_idx order and produce bit-identical banks.
@@ -1256,6 +1305,7 @@ fn mine_positions(
                 && hard.len() < hard_target
                 && (hard_cube_count < hard_cube_target || relaxed_batch),
             relaxed: relaxed_batch,
+            open_strata: remaining.map(|counts| counts.map(|n| n > 0)),
         };
 
         let next_off = AtomicUsize::new(0);
@@ -1354,6 +1404,15 @@ fn mine_positions(
                 if trapped_contact && item_rivals.iter().any(|(key, _)| seen.contains(key)) {
                     continue;
                 }
+                // Workers see a snapshot at batch start. Allocate the last
+                // slots only here, in game order, after deduplication.
+                if let Some(counts) = &mut remaining {
+                    let i = extreme_stratum(&item.board).ok_or("unexpected non-extreme root")?;
+                    if !ok_quota || seen.contains(&key) || counts[i] == 0 {
+                        continue;
+                    }
+                    counts[i] -= 1;
+                }
                 if ok_quota && seen.insert(key) {
                     match item.kind {
                         LabelKind::HardContact => hard_contact_count += 1,
@@ -1401,6 +1460,11 @@ fn mine_positions(
         &mut last_stderr_log,
     );
 
+    if let Some(counts) = remaining.filter(|c| !interrupted && *c != [0; 4]) {
+        return Err(format!(
+            "insufficient extreme contacts after {games_played} games, missing {counts:?}"
+        ));
+    }
     Ok(MinedBank {
         broad,
         hard,
@@ -2953,6 +3017,7 @@ fn save_bank_npz(
         },
         "explore_prob": args.explore_prob,
         "trapped_contact": args.trapped_contact,
+        "extreme_sample": config.extreme_sample,
         "games_played": games_played,
         "threads": args.threads,
         "seed": args.seed,
@@ -3411,7 +3476,8 @@ fn run_with_args(args: CliArgs) -> Result<(), String> {
             "rollout_truncate": args.rollout_truncate,
             "rollout_vr_plies": args.rollout_vr_plies,
             "explore_prob": args.explore_prob,
-        "trapped_contact": args.trapped_contact,
+            "trapped_contact": args.trapped_contact,
+            "extreme_sample": config.extreme_sample,
             "include_siblings": args.include_siblings,
             "sibling_top_k": args.sibling_top_k,
             "seed": args.seed,
@@ -3460,6 +3526,7 @@ fn run_with_args(args: CliArgs) -> Result<(), String> {
         args.include_siblings,
         args.sibling_top_k,
         args.seed,
+        args.extreme_contact,
         t_start,
         &logger,
     )?;
@@ -4115,6 +4182,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn extreme_gap_is_inclusive_and_tracks_the_side_on_roll() {
+        let mut b = BoardState::initial();
+        b.points = [0; 24];
+        b.points[9] = 15;
+        b.points[23] = -11;
+        b.off = [0, 4];
+        b.turn = WHITE;
+        assert_eq!(extreme_stratum(&b), None);
+        b.points[23] = -10;
+        b.off[1] = 5;
+        assert_eq!(extreme_stratum(&b), Some(0));
+        b.turn = 1 - WHITE;
+        assert_eq!(extreme_stratum(&b), Some(1));
+        b.points[9] -= 1;
+        b.bar[0] = 1;
+        assert_eq!(extreme_stratum(&b), Some(3));
+        b.turn = WHITE;
+        assert_eq!(extreme_stratum(&b), Some(2));
+        b.points.reverse();
+        for v in &mut b.points {
+            *v = -*v;
+        }
+        b.bar.reverse();
+        b.off.reverse();
+        assert_eq!(extreme_stratum(&b), Some(3));
+        assert_eq!(extreme_quotas(100), [60, 25, 10, 5]);
+        assert_eq!(extreme_quotas(1088).iter().sum::<usize>(), 1088);
+    }
+
+    #[test]
     fn blockade_requires_an_opponent_behind_the_window() {
         let mut b = BoardState::initial();
         b.points = [0; 24];
@@ -4178,6 +4275,7 @@ mod tests {
             false,
             3,
             20261206,
+            false,
             Instant::now(),
             &logger_noop,
         )
@@ -4194,6 +4292,7 @@ mod tests {
             false,
             3,
             20261206,
+            false,
             Instant::now(),
             &logger_file,
         )
@@ -4326,6 +4425,7 @@ mod tests {
             rollout_vr_plies: 6,
             explore_prob: 0.12,
             trapped_contact: false,
+            extreme_contact: false,
             include_siblings: false,
             sibling_top_k: 3,
             threads: 2,
@@ -4647,6 +4747,11 @@ mod tests {
             },
             CliArgs {
                 trapped_contact: true,
+                extreme_contact: true,
+                ..args.clone()
+            },
+            CliArgs {
+                trapped_contact: true,
                 ..args.clone()
             },
             CliArgs {
@@ -4773,6 +4878,7 @@ mod tests {
                 false,
                 3,
                 20261215,
+                false,
                 Instant::now(),
                 &MetricsLogger::new(None).unwrap(),
             )
@@ -4831,6 +4937,7 @@ mod tests {
             true,
             3,
             20261213,
+            false,
             Instant::now(),
             &logger,
         )
@@ -4846,6 +4953,7 @@ mod tests {
             true,
             3,
             20261213,
+            false,
             Instant::now(),
             &logger,
         )

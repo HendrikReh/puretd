@@ -126,3 +126,66 @@ def test_encoded_pip_gaps_agree_with_game_engine(turn):
     white, black = pip_count(pos)
     x = Perspective196Encoder().encode(pos)
     assert gc.pip_gaps(x[None, :]).item() == abs(white - black)
+
+
+def test_extreme_contact_checks_pip_direction_bar_quota_and_boundary():
+    b = [0] * 26
+    b[10] = 15
+    b[24] = -10
+    on_bar = b.copy()
+    on_bar[10] -= 1
+    on_bar[25] += 1
+    encoder = Perspective196Encoder()
+    vectors = []
+    for board in (b, on_bar):
+        for turn in (0, 1):
+            pos = gc.state(board)
+            pos.turn = turn
+            vectors.append(encoder.encode(pos))
+    assert gc.pip_deficits(np.stack(vectors)).tolist() == [140, -140, 155, -155]
+    quotas = [654, 272, 108, 54]
+    meta = {"seed": 731020, "extreme_sample": [140, quotas]}
+    x = np.repeat(np.stack(vectors), quotas, axis=0)
+    gc.verify_extreme(x, meta)
+    x[0] = vectors[1]
+    with pytest.raises(ValueError, match="quotas"):
+        gc.verify_extreme(x, meta)
+    b[24] -= 1
+    x[0] = encoder.encode(gc.state(b))
+    with pytest.raises(ValueError, match="gaps"):
+        gc.verify_extreme(x, meta)
+    with pytest.raises(ValueError, match="configuration"):
+        gc.verify_extreme(x, {**meta, "seed": 731021})
+
+
+def test_extreme_decision_score_keeps_both_directions_and_general_sample(tmp_path):
+    paths = [tmp_path / f"model{i}.jsonl" for i in range(2)]
+    for i, path in enumerate(paths):
+        with path.open("w") as file:
+            for tier in ("0-ply", gc.BASE):
+                for points, loss in (
+                    ((10, 24), 0.02),
+                    ((15, 1), 0.04),
+                    ((8, 24), 0.06),
+                ):
+                    board = [0] * 26
+                    if points == (15, 1):
+                        board[points[0]], board[points[1]] = 10, -15
+                    else:
+                        board[points[0]], board[points[1]] = 15, -10
+                    row = {
+                        "board": board,
+                        "value": 1,
+                        "owner": "White",
+                        "kind": "checker",
+                        "dice": [3, 2],
+                        "tier": tier,
+                        "suite": "test",
+                        "loss": loss * (1 - i),
+                    }
+                    print(json.dumps(row), file=file)
+    result = gc.score(paths, extreme=True)[gc.BASE]
+    assert result["checker"]["graded"] == 3
+    assert result["checker/extreme"]["graded"] == 2
+    assert result["checker/trailing"]["model0_vs_model1"]["gain"] == pytest.approx(10)
+    assert result["checker/leading"]["model0_vs_model1"]["gain"] == pytest.approx(20)

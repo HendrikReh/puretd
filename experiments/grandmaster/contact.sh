@@ -2,13 +2,25 @@
 # Run from a prepared PureTD checkout. See CONTACT.md for inputs and analysis.
 set -euo pipefail
 export VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
-out=${2:?use contact.sh PHASE RUN_DIRECTORY [REFERENCE_DIRECTORY]}
+mode=()
+if [[ ${1:-} == --extreme ]]; then
+    mode=(--extreme)
+    shift
+fi
+out=${2:?use contact.sh [--extreme] PHASE RUN_DIRECTORY [REFERENCE_DIRECTORY] [PRIOR_RUN]}
 ex=rust/target/release/examples
 wide=local-exports/experimental/cubeless_prob5_768_768_512_256_256.bin
 base=local-exports/cubeless_prob5_512_512_256_256.bin
 parent=best_models/experimental/cubeless_prob5_768_768_512_256_256.pt
 ref=best_models/cubeless_prob5_512_512_256_256.pt
 seeds=(20261217 20261218)
+selection=--trapped-contact
+mining_seed=20261216
+if [[ ${#mode[@]} -gt 0 ]]; then
+    seeds=(731021 731022)
+    selection=--extreme-contact
+    mining_seed=731020
+fi
 mkdir -p "$out"/{a,b,c,d,log}
 
 contact() {
@@ -39,6 +51,13 @@ duel() {
 case "$1" in
 a)
     suite=${3:?provide reference directory}
+    if [[ ${#mode[@]} -gt 0 ]]; then
+        prior=${4:?provide the previous contact run directory}
+        contact split "$suite" "$out" "$prior/a/pilot.jsonl" "$prior/a/cubes.jsonl" \
+            "$prior"/{a,d}/refs/*.jsonl
+        grade d wide "$wide" "$out/d/refs" 960 400 1
+        exit 0
+    fi
     grade a pilot "$wide" "$suite" 240 94 7
     grade a cubes "$wide" "$suite" 0 450 1
     contact split "$suite" "$out" "$out/a/pilot.jsonl" "$out/a/cubes.jsonl"
@@ -47,7 +66,11 @@ a)
     contact score "$out/a/4l.jsonl" "$out/a/wide.jsonl" >"$out/a/score.json"
     ;;
 b)
-    test -s "$out/a/score.json"
+    if [[ ${#mode[@]} -gt 0 ]]; then
+        test -s "$out/d/wide.jsonl"
+    else
+        test -s "$out/a/score.json"
+    fi
     if [[ ! -e "$out/b/hard.npz" ]]; then
         flags=()
         if [[ -e "$out/b/hard.npz.partial.npz" || -e "$out/b/hard.npz.partial.shards" ]]; then
@@ -55,16 +78,16 @@ b)
         fi
         "$ex/label_bank" --mode prob5 --model "$wide" --bearoff local-exports/bg_bearoff_c.bin \
             --out "$out/b/hard.npz" --broad-positions 0 --hard-positions 1088 \
-            --trapped-contact --hard-weight 1 --rollout-trials 324 --rollout-truncate 16 \
-            --rollout-vr-plies 8 --threads 10 --seed 20261216 --checkpoint-every 36 \
+            "$selection" --hard-weight 1 --rollout-trials 324 --rollout-truncate 16 \
+            --rollout-vr-plies 8 --threads 10 --seed "$mining_seed" --checkpoint-every 36 \
             --metrics-log "$out/b/mining.jsonl" ${flags[@]+"${flags[@]}"} \
             >"$out/log/bank" 2>&1 || { tail -15 "$out/log/bank"; exit 1; }
     fi
-    contact audit "$out"
+    contact audit "$out" ${mode[@]+"${mode[@]}"}
     ;;
 c)
     for seed in "${seeds[@]}"; do
-        contact train "$out" "$seed"
+        contact train "$out" "$seed" ${mode[@]+"${mode[@]}"}
     done
     ;;
 d)
@@ -74,7 +97,9 @@ d)
         duel "$seed-control-parent" "$dir/control.pt" "$parent" "$((seed + 200))"
         duel "$seed-expert-control" "$dir/expert.pt" "$dir/control.pt" "$((seed + 300))"
     done
-    grade d wide "$wide" "$out/d/refs" 960 400 1
+    if [[ ${#mode[@]} -eq 0 ]]; then
+        grade d wide "$wide" "$out/d/refs" 960 400 1
+    fi
     files=("$out/d/wide.jsonl")
     for seed in "${seeds[@]}"; do
         for arm in control expert; do
@@ -82,7 +107,7 @@ d)
             files+=("$out/d/$seed-$arm.jsonl")
         done
     done
-    contact score "${files[@]}" >"$out/d/score.json"
+    contact score "${files[@]}" ${mode[@]+"${mode[@]}"} >"$out/d/score.json"
     ;;
 *) echo "Select a, b, c or d" >&2; exit 2 ;;
 esac

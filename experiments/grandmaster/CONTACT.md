@@ -65,6 +65,8 @@ A post-hoc check, `.venv/bin/python tools/grandmaster_contact.py describe runs/c
 
 The blockade filter found few extreme racing deficits. This mismatch may help explain the weak transfer. A follow-up should first measure how often self-play produces large deficits behind a blockade and stratify sampling by pip difference and bar occupancy. Reserve fresh evaluation boards before fitting any new selection rule. The observed 60-pip split is descriptive and needs independent validation.
 
+The [extreme pip difference study](PIP_GAP.md) tests this sampling change on a fresh set of boards.
+
 ## Reproduce the run
 
 Use the [Apple Silicon training environment](../../docs/training-guide.md). The reference directory must contain the seven rollout JSONL files used in the pilot plus `snake broad rollout.jsonl`. No rollout reference files are used as training targets.
