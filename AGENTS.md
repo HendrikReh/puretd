@@ -11,6 +11,12 @@ Self-play reinforcement learning backgammon engine (Python/PyTorch + MLX trainin
 - **Gitignore & checkpoint boundaries:** Put scratch runs, exports, logs, and raw `.npz` banks in gitignored `working_models/`, `models/`, `local-exports/`, `logs/`, `runs/`, and `runlogs/`. Treat tracked `best_models/**/*.pt` checkpoints as curated baselines.
 - **Git worktrees:** Run every read, edit, build, and test against the active worktree path so `.so` libraries and `rust/target/` stay local to that worktree.
 
+## NeonGammon Stage 12 in NeonDojo
+
+- Train the shared Prob5 and cubeful money networks here. On the shared Mac mini, prioritize one training run at a time and measure latency separately. Keep NeonGammon’s Snake routing, 4-ply checker search, special cube rules and difficulty presets in [NeonDojo](https://github.com/HendrikReh/neondojo/blob/main/docs/neongammon-native.md#experimental-stage-12). PureTD’s native ply limits still apply to its own engine.
+- Run the [PureTD evaluation gates](docs/evaluation-and-gates.md) for candidates. For the [Stage 12 comparison](https://github.com/HendrikReh/neondojo/blob/main/docs/neongammon-native.md#reproduce-the-stage-12-comparison), reserve independent games and report raw checker PR with uncertainty. The 0.6–0.8 target uses native 0-ply without cube or bearoff lookup. Report cubeful performance separately.
+- Follow the [export steps](README.md#puretd-in-neondojo-and-neongammon-stage-12) for the pinned 5L-Wide pair. Record candidate checkpoint, training revision and export digests separately. Stage 12 checks [pinned hashes](https://github.com/HendrikReh/neondojo/blob/main/tools/puretd/assets.sha256). Adopting a candidate requires explicit validation and a pin update in NeonDojo. Preserve the shared assets during experiments.
+
 ## Build, Export & Test
 
 ### Apple Silicon Setup & C / C-API Builds

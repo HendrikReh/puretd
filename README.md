@@ -90,6 +90,24 @@ python play_models.py --model1 best_models/cubeful_money_512_512_256_256.pt \
 
 ---
 
+## PureTD in NeonDojo and NeonGammon Stage 12
+
+[NeonDojo](https://github.com/HendrikReh/neondojo) uses PureTD in two ways. Selecting **PureTD** runs its Rust search and rollouts. Selecting **NeonGammon** uses Stage 11R by default. Its [experimental Stage 12 evaluator](https://github.com/HendrikReh/neondojo/blob/main/docs/neongammon-native.md#experimental-stage-12) reuses PureTD’s 5L-Wide Prob5 and cubeful money networks and the two-sided bearoff table. NeonGammon retains its Snake specialist, checker search through 4-ply, cube rules, rollouts and difficulty presets.
+
+Use PureTD’s [training pipeline](docs/training-guide.md) for new Stage 12 networks. To reproduce the pinned exports from the PureTD repository root, use the [revision selected by NeonDojo](https://github.com/HendrikReh/neondojo/blob/main/tools/puretd/revision). The following commands place both networks, the table and the license in one directory for packaging. The Quick Start’s `--all` export puts both networks under `local-exports/experimental/`.
+
+```sh
+out=local-exports/stage12
+python3 tools/export_bgnv_stdlib.py best_models/experimental/cubeless_prob5_768_768_512_256_256.pt --out-dir "$out"
+python3 tools/export_bgnv_stdlib.py best_models/experimental/cubeful_money_768_768_512_256_256.pt --out-dir "$out"
+cargo run --locked --release --manifest-path rust/Cargo.toml -p puretd-search --example build_bearoff -- "$out/bg_bearoff_c.bin"
+cp LICENSE "$out/"
+```
+
+Check the four files against [NeonDojo’s SHA-256 manifest](https://github.com/HendrikReh/neondojo/blob/main/tools/puretd/assets.sha256). Set `NEONDOJO_PURETD_HOME` to the absolute path of this directory when building NeonDojo. Stage 12 also needs the NeonGammon 5.0.0 assets.
+
+The [Stage 12 target](https://github.com/HendrikReh/neondojo/blob/main/docs/neongammon-native.md#reproduce-the-stage-12-comparison) is **0.6–0.8 PR** on independent raw checker decisions. That is PureTD **0-ply** and NeonDojo **1-ply**. The 4L cubeful XG++ result above uses a different model and protocol.
+
 ## Capabilities at a Glance
 
 ### 1. Rust Analysis Engine (`rust/`) — Apple Silicon
