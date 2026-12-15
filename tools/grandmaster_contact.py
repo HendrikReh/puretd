@@ -12,8 +12,8 @@ import numpy as np
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from backgammon_engine import BoardState, get_legal_plays
-from encoding import Perspective196Encoder
+from backgammon_engine import BoardState, get_legal_plays, pip_count
+from encoding import MY_OFF_INDEX, OPP_OFF_INDEX, Perspective196Encoder
 from tools.grandmaster_scores import BASE, paired_pr, read
 
 SUITES = (
@@ -156,7 +156,7 @@ def split(source, dest, exclusions):
     return meta
 
 
-def score(paths):
+def score(paths, extreme=False):
     """Each depth has its own common support across all the requested networks."""
     files = [read(p) for p in paths]
     if len(files) < 2 or any(f.keys() != files[0].keys() for f in files[1:]):
@@ -169,7 +169,15 @@ def score(paths):
             rows = [f[key][tier] for f in files]
             if any(row["suite"] != suite for row in rows):
                 raise ValueError("inconsistent decision sources")
-            for name in (key[-1], key[-1] + "/" + suite):
+            names = [key[-1], key[-1] + "/" + suite]
+            if extreme and key[-1] == "checker":
+                white, black = pip_count(state(key[0]))
+                if abs(white - black) >= 140:
+                    names += [
+                        "checker/extreme",
+                        "checker/trailing" if white > black else "checker/leading",
+                    ]
+            for name in names:
                 groups[name].append((key[0], [r["loss"] for r in rows]))
         report[tier] = {}
         for name, entries in groups.items():
@@ -245,9 +253,13 @@ def bank_data(dest, blocked):
     return x, y, clean_triples(x, tags, blocked), meta
 
 
-def audit(dest):
+def audit(dest, extreme=False):
     blocked = load_blocked(dest)
     x, _y, triples, meta = bank_data(dest, blocked)
+    if extreme != (meta.get("extreme_sample") is not None):
+        raise ValueError("the bank and the experiment use different sampling rules")
+    if extreme:
+        verify_extreme(x[: len(x) // 3], meta)
     summary = {
         "eligible_triples": len(triples),
         "raw_rows": len(x),
@@ -261,7 +273,7 @@ def audit(dest):
     return summary
 
 
-def train(dest, seed):
+def train(dest, seed, extreme=False):
     """A fixed shared TD sample isolates the effect of replacing anchor labels."""
     import random
 
@@ -282,13 +294,15 @@ def train(dest, seed):
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
     folder = dest / "c" / str(seed)
-    folder.mkdir(exist_ok=False)
     blocked = load_blocked(dest)
     bank = dest / "b/hard.npz"
     audit_record = json.loads((dest / "b/audit.json").read_text())
     if digest(bank) != audit_record["bank_sha256"]:
         raise ValueError("bank changed after audit")
     bx, by, triples, meta = bank_data(dest, blocked)
+    if extreme != (meta.get("extreme_sample") is not None):
+        raise ValueError("the bank and training use different sampling rules")
+    folder.mkdir(exist_ok=False)
     indices = triples[rng.choice(len(triples), 1024, replace=False)].ravel()
     hard_x, hard_y = bx[indices], by[indices]
     parent = ProbNetwork.load(DEFAULT)
@@ -335,6 +349,7 @@ def train(dest, seed):
         "parent_sha256": digest(DEFAULT),
         "bank_sha256": audit_record["bank_sha256"],
         "mining_seed": meta["seed"],
+        "extreme_sample": meta.get("extreme_sample"),
         "games": 3000,
         "collected": len(x),
         "excluded": len(x) - len(allowed),
@@ -378,15 +393,32 @@ def train(dest, seed):
     return summary
 
 
-def pip_gaps(rows):
-    """Absolute pip differences for perspective196, invariant to whose turn it is."""
+def pip_deficits(rows):
+    """Positive when the player on roll is behind in the race."""
     sides = rows.reshape(-1, 2, 98)
     points = sides[:, :, :96].reshape(-1, 2, 24, 4)
     checkers = points[:, :, :, :3].sum(axis=3) + 2 * points[:, :, :, 3]
     # The bar feature is half the count. A checker on the bar travels 25 pips.
     own = checkers[:, 0] @ np.arange(1, 25) + 50 * sides[:, 0, 96]
     other = checkers[:, 1] @ np.arange(24, 0, -1) + 50 * sides[:, 1, 96]
-    return np.abs(own - other)
+    return own - other
+
+
+def pip_gaps(rows):
+    return np.abs(pip_deficits(rows))
+
+
+def verify_extreme(roots, meta):
+    """Check all four quotas directly from the features, independently of Rust."""
+    gap = pip_deficits(roots)
+    bar = (roots[:, 96] + roots[:, 194]) > 0
+    quotas = np.bincount((gap < 0) + 2 * bar, minlength=4).tolist()
+    n = len(roots)
+    expected = [n - n // 4 - n // 10 - n // 20, n // 4, n // 10, n // 20]
+    if n != 1088 or meta["seed"] != 731020 or meta["extreme_sample"] != [140, expected]:
+        raise ValueError("unexpected extreme sample configuration")
+    if (np.abs(gap) < 140).any() or quotas != expected:
+        raise ValueError("extreme contact gaps or quotas do not match")
 
 
 def describe(dest):
@@ -409,8 +441,13 @@ def describe(dest):
         return {
             "roots": len(rows),
             "bar": int(np.count_nonzero(rows[:, 96] + rows[:, 194])),
+            "any_borne_off": int(
+                np.count_nonzero(rows[:, MY_OFF_INDEX] + rows[:, OPP_OFF_INDEX])
+            ),
             "median_gap": float(np.median(gaps)),
             "gap_ge_60": int(np.count_nonzero(gaps >= 60)),
+            "gap_ge_140": int(np.count_nonzero(gaps >= 140)),
+            "trailing": int(np.count_nonzero(pip_deficits(rows) > 0)),
         }
 
     result = {"mined": profile(roots), "snake": profile(snake)}
@@ -428,12 +465,15 @@ def main():
     s.add_argument("dest", type=Path)
     s.add_argument("exclusions", nargs="+", type=Path)
     s = sub.add_parser("score")
+    s.add_argument("--extreme", action="store_true")
     s.add_argument("paths", nargs="+", type=Path)
     s = sub.add_parser("describe")
     s.add_argument("dest", type=Path)
     s = sub.add_parser("audit")
+    s.add_argument("--extreme", action="store_true")
     s.add_argument("dest", type=Path)
     s = sub.add_parser("train")
+    s.add_argument("--extreme", action="store_true")
     s.add_argument("dest", type=Path)
     s.add_argument("seed", type=int)
     args = vars(parser.parse_args())
