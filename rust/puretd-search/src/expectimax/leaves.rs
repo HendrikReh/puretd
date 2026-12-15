@@ -10,6 +10,8 @@
 //! 3. **Exact tie-breaking:** [`jan_pick_better_opp`] reproduces `puretd_janowski.c:720-726`
 //!    (`(v as f32, sec as f32)` lexicographic comparison).
 
+use std::sync::OnceLock;
+
 use puretd_nn::{
     equity5, prob5_clamp, prob5_impossible_mask, prob5_impossible_mask_board,
     prob5_sanity_zero_mask, CubeContext, CubePerspective, EvalScratch, Model, BASE_FEATURES_196,
@@ -20,11 +22,41 @@ use puretd_sys::{
 };
 
 use crate::bearoff::lookup::{BearoffJanEval, BearoffLookup, BearoffScratch};
-use crate::expectimax::expand::encode_board_196;
+use crate::expectimax::expand::{encode_board_196, pack_hash};
 use crate::expectimax::types::{persp_to_c, CubeLevels, CubeState, EngineMode, SearchConfig};
 
 /// Maximum simultaneous money-game cube contexts (`Centered`, `Mine`, `Theirs`).
 pub const MAX_MONEY_CTXS: usize = 3;
+
+/// A single search shares one model and board-sanity policy across workers.
+/// Publish only its clamped probabilities, never cube or match equities.
+/// The full board key includes the turn. Collisions and races cost extra
+/// network evaluations but cannot change a score.
+pub(crate) struct Prob5Table {
+    entries: Vec<OnceLock<([u64; 4], [f32; 5])>>,
+}
+
+impl Prob5Table {
+    pub(crate) fn new(size: usize) -> Self {
+        assert!(size.is_power_of_two());
+        Self {
+            entries: (0..size).map(|_| OnceLock::new()).collect(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, key: &[u64; 4]) -> Option<[f32; 5]> {
+        let i = pack_hash(key) as usize & (self.entries.len() - 1);
+        let (stored, p) = self.entries[i].get()?;
+        (stored == key).then_some(*p)
+    }
+
+    #[inline]
+    pub(crate) fn insert(&self, key: [u64; 4], p: [f32; 5]) {
+        let i = pack_hash(&key) as usize & (self.entries.len() - 1);
+        let _ = self.entries[i].set((key, p));
+    }
+}
 
 /// Reusable scratch buffers for batched leaf evaluation (zero allocations after warm-up).
 pub struct LeafScratch {
@@ -796,6 +828,37 @@ pub fn leaf_jan_batch(
     bo_scratch: &mut BearoffScratch,
     leaf_scratch: &mut LeafScratch,
 ) {
+    leaf_jan_batch_cached(
+        model,
+        boards,
+        feats196,
+        branches,
+        fold,
+        exact_fold,
+        bearoff,
+        config,
+        eval_scratch,
+        bo_scratch,
+        leaf_scratch,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn leaf_jan_batch_cached(
+    model: &Model,
+    boards: &[BoardState],
+    feats196: &[f32],
+    branches: &[JanBranch],
+    fold: bool,
+    exact_fold: bool,
+    bearoff: Option<&dyn BearoffLookup>,
+    config: &SearchConfig,
+    eval_scratch: &mut EvalScratch,
+    bo_scratch: &mut BearoffScratch,
+    leaf_scratch: &mut LeafScratch,
+    cache: Option<(&Prob5Table, &[[u64; 4]])>,
+) {
     let n = boards.len();
     let nb = branches.len();
     assert!(
@@ -810,158 +873,80 @@ pub fn leaf_jan_batch(
     }
     leaf_scratch.jan_leaves.resize(n, JanLeaf::default());
 
-    // First pass: check bearoff routing in a single lookup per board if attached.
-    let mut n_nn = n;
-    if let Some(bo) = bearoff {
-        leaf_scratch.is_exact.clear();
-        leaf_scratch.is_exact.resize(n, false);
-        let single_persp = if nb == 1 {
-            Some(branches[0].persp)
-        } else {
-            None
-        };
-        n_nn = 0;
-        for (i, b) in boards.iter().enumerate() {
-            match bo.jan_leaf_eval(
+    let from_probs = |p: [f64; 5]| {
+        let mut v = [0.0; MAX_MONEY_CTXS];
+        for (k, br) in branches.iter().enumerate() {
+            v[k] = jan_eval_probs(&p, br.persp, config.janowski_x, br.jacoby, fold);
+        }
+        JanLeaf {
+            v,
+            sec: bgc_jan_cubeless_equity(&p),
+            p,
+            exact_tier: false,
+        }
+    };
+
+    // Bearoff routing always takes precedence, including for a cached board.
+    let pending = &mut leaf_scratch.compact_idx;
+    pending.clear();
+    leaf_scratch.is_exact.clear();
+    leaf_scratch.is_exact.resize(n, false);
+    let single_persp = (nb == 1).then_some(branches[0].persp);
+    for (i, b) in boards.iter().enumerate() {
+        if let Some(result) = bearoff.and_then(|bo| {
+            bo.jan_leaf_eval(
                 b,
                 single_persp,
                 exact_fold,
                 config.bearoff_hazard,
                 bo_scratch,
-            ) {
-                Some(BearoffJanEval::Exact { eqs, win_prob, .. }) => {
+            )
+        }) {
+            leaf_scratch.jan_leaves[i] = match result {
+                BearoffJanEval::Exact { eqs, win_prob, .. } => {
                     let mut v = [0.0; MAX_MONEY_CTXS];
                     for (k, br) in branches.iter().enumerate() {
                         v[k] = eqs[br.persp as usize];
                     }
                     let p = [win_prob, 0.0, 0.0, 0.0, 0.0];
-                    let sec = bgc_jan_cubeless_equity(&p);
-                    leaf_scratch.jan_leaves[i] = JanLeaf {
+                    JanLeaf {
                         v,
-                        sec,
+                        sec: bgc_jan_cubeless_equity(&p),
                         p,
                         exact_tier: true,
-                    };
-                    leaf_scratch.is_exact[i] = true;
-                }
-                Some(BearoffJanEval::Probs5(p)) => {
-                    // Gammon-possible bearoff: exact probabilities through Janowski, NOT exact_tier.
-                    let mut v = [0.0; MAX_MONEY_CTXS];
-                    for (k, br) in branches.iter().enumerate() {
-                        v[k] = jan_eval_probs(&p, br.persp, config.janowski_x, br.jacoby, fold);
                     }
-                    let sec = bgc_jan_cubeless_equity(&p);
-                    leaf_scratch.jan_leaves[i] = JanLeaf {
-                        v,
-                        sec,
-                        p,
-                        exact_tier: false,
-                    };
-                    leaf_scratch.is_exact[i] = true;
                 }
-                None => {
-                    n_nn += 1;
-                }
-            }
+                BearoffJanEval::Probs5(p) => from_probs(p),
+            };
+            leaf_scratch.is_exact[i] = true;
+        } else if let Some(p) = cache.and_then(|(table, keys)| table.get(&keys[i])) {
+            leaf_scratch.jan_leaves[i] = from_probs(p.map(f64::from));
+        } else {
+            pending.push(i);
         }
     }
-
-    if n_nn == 0 {
+    if pending.is_empty() {
         return;
     }
-
-    // Forward NN for remaining boards (0-ULP batch invariant; compact mixed bearoff/NN batches).
-    if n_nn == n {
-        leaf_scratch.raw_out.resize(n * 5, 0.0);
-        model.forward_batch(
-            feats196,
-            BASE_FEATURES_196,
-            n,
-            &mut leaf_scratch.raw_out,
-            eval_scratch,
-        );
-
-        for i in 0..n {
-            let base = i * 5;
-            let raw = [
-                leaf_scratch.raw_out[base],
-                leaf_scratch.raw_out[base + 1],
-                leaf_scratch.raw_out[base + 2],
-                leaf_scratch.raw_out[base + 3],
-                leaf_scratch.raw_out[base + 4],
-            ];
-            let sanity = config.board_sanity.then_some(&boards[i]);
-            let (clamped, _) = prob5_postprocess_board(raw, sanity);
-            let p = [
-                clamped[0] as f64,
-                clamped[1] as f64,
-                clamped[2] as f64,
-                clamped[3] as f64,
-                clamped[4] as f64,
-            ];
-            let mut v = [0.0; MAX_MONEY_CTXS];
-            for (k, br) in branches.iter().enumerate() {
-                v[k] = jan_eval_probs(&p, br.persp, config.janowski_x, br.jacoby, fold);
-            }
-            let sec = bgc_jan_cubeless_equity(&p);
-            leaf_scratch.jan_leaves[i] = JanLeaf {
-                v,
-                sec,
-                p,
-                exact_tier: false,
-            };
-        }
+    let inputs = if pending.len() == n {
+        &feats196[..n * BASE_FEATURES_196]
     } else {
         leaf_scratch.compact_feats.clear();
-        leaf_scratch.compact_idx.clear();
-        leaf_scratch.compact_feats.reserve(n_nn * BASE_FEATURES_196);
-        leaf_scratch.compact_idx.reserve(n_nn);
-        for i in 0..n {
-            if !leaf_scratch.is_exact[i] {
-                leaf_scratch.compact_feats.extend_from_slice(
-                    &feats196[i * BASE_FEATURES_196..(i + 1) * BASE_FEATURES_196],
-                );
-                leaf_scratch.compact_idx.push(i);
-            }
+        for &i in pending.iter() {
+            leaf_scratch
+                .compact_feats
+                .extend_from_slice(&feats196[i * BASE_FEATURES_196..(i + 1) * BASE_FEATURES_196]);
         }
-        leaf_scratch.raw_out.resize(n_nn * 5, 0.0);
-        model.forward_batch(
-            &leaf_scratch.compact_feats,
-            BASE_FEATURES_196,
-            n_nn,
-            &mut leaf_scratch.raw_out,
-            eval_scratch,
-        );
-
-        for (ci, &orig_i) in leaf_scratch.compact_idx.iter().enumerate() {
-            let base = ci * 5;
-            let raw = [
-                leaf_scratch.raw_out[base],
-                leaf_scratch.raw_out[base + 1],
-                leaf_scratch.raw_out[base + 2],
-                leaf_scratch.raw_out[base + 3],
-                leaf_scratch.raw_out[base + 4],
-            ];
-            let sanity = config.board_sanity.then_some(&boards[orig_i]);
-            let (clamped, _) = prob5_postprocess_board(raw, sanity);
-            let p = [
-                clamped[0] as f64,
-                clamped[1] as f64,
-                clamped[2] as f64,
-                clamped[3] as f64,
-                clamped[4] as f64,
-            ];
-            let mut v = [0.0; MAX_MONEY_CTXS];
-            for (k, br) in branches.iter().enumerate() {
-                v[k] = jan_eval_probs(&p, br.persp, config.janowski_x, br.jacoby, fold);
-            }
-            let sec = bgc_jan_cubeless_equity(&p);
-            leaf_scratch.jan_leaves[orig_i] = JanLeaf {
-                v,
-                sec,
-                p,
-                exact_tier: false,
-            };
+        &leaf_scratch.compact_feats
+    };
+    leaf_scratch.raw_out.resize(pending.len() * 5, 0.0);
+    model.forward_match_batch(inputs, &mut leaf_scratch.raw_out, eval_scratch);
+    for (&i, &raw) in pending.iter().zip(leaf_scratch.raw_out.as_chunks::<5>().0) {
+        let sanity = config.board_sanity.then_some(&boards[i]);
+        let (p, _) = prob5_postprocess_board(raw, sanity);
+        leaf_scratch.jan_leaves[i] = from_probs(p.map(f64::from));
+        if let Some((table, keys)) = cache {
+            table.insert(keys[i], p);
         }
     }
 }

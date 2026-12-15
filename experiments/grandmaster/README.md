@@ -95,6 +95,8 @@ cargo test --offline --release --manifest-path rust/Cargo.toml -p puretd-search 
 
 The test uses the same 20 cold-cache positions and budgets as the production check. It also checks the winning legal-play index and exact match-winning chance on positions 0, 11, 12 and 17. The optional profile separates the 1-ply screen from the 2-ply search. To compare two builds, save a profile from each and compare each position’s `ranked` array. Every entry records the legal-play index, search depth and raw 64-bit score. Use an integer-preserving JSON reader such as Python’s `json` module.
 
+See the [money search measurements](MONEY_LATENCY.md) for the 21 pre-bearoff positions, the exact-score comparison and the independent 5L-Wide money latency test.
+
 ## Playing-strength screen
 
 For each candidate, use the same fixed 4L luck reference. Compare each new treatment directly with the matched TD control as well. The candidate must gain at least 1.5 mEq/game against the frozen incumbent to advance. Reserve independent seeds for confirmation. A short training pilot cannot rule out gains from a longer run.

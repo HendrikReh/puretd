@@ -379,6 +379,58 @@ fn checker_2ply(engine: &Engine, case: &CheckerCase, cube: Option<CubeState>) ->
         .expect("2-ply checker analysis failed")
 }
 
+/// Cold-cache analysis only. Keep the entire ordering and both score bit
+/// patterns so even non-winning moves can be compared across builds.
+fn profile_2ply(
+    engine: &Engine,
+    mode: EngineMode,
+    cases: &[CheckerCase],
+    mut output: File,
+) -> Result<(), String> {
+    for case in cases {
+        engine.clear_cache();
+        let mut first_ms = None;
+        let start = Instant::now();
+        let moves = engine
+            .analyze_moves_streaming(
+                &case.board,
+                case.dice,
+                mode.is_cubeful().then_some(case.cube),
+                AnalysisPreset::Analysis2Ply,
+                &CancelToken::new(),
+                |update| {
+                    if update.depth == 1 {
+                        first_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
+                    }
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        let ranked: Vec<_> = moves
+            .iter()
+            .map(|m| {
+                (
+                    m.index,
+                    m.evaluated,
+                    m.score.to_bits(),
+                    m.secondary.to_bits(),
+                )
+            })
+            .collect();
+        writeln!(
+            output,
+            "{}",
+            serde_json::json!({
+                "board": board_to_bgsage_white(&case.board), "dice":case.dice,
+                "value": case.cube.value, "owner": format!("{:?}", case.cube.owner),
+                "first_ms": first_ms, "ms": ms, "ranked":ranked,
+            })
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 fn screen_3ply_moves(mut moves: Vec<ScoredMove>, filter: MoveFilter) -> Vec<ScoredMove> {
     moves.retain(|m| m.evaluated || m.play.resulting_state.is_game_over());
     let scores: Vec<_> = moves.iter().map(|m| m.score).collect();
@@ -465,6 +517,7 @@ fn main() -> Result<(), String> {
     let mut root_min_keep = 1usize;
     let mut skip_3ply = false;
     let mut rollout_cube = false;
+    let mut profile = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -483,6 +536,7 @@ fn main() -> Result<(), String> {
                 i += 1;
                 janowski_x = Some(parse_x(args.get(i).ok_or("missing --janowski-x")?)?);
             }
+            "--profile-2ply" => profile = true,
             "--race-only" => race_only = true,
             "--skip-3ply" => {
                 skip_3ply = true;
@@ -726,6 +780,15 @@ fn main() -> Result<(), String> {
         "wide 3-ply"
     };
     let mut checker_excluded = 0;
+    if profile {
+        return profile_2ply(
+            &eng_2base,
+            mode,
+            &checkers,
+            output.ok_or("--profile-2ply needs --decisions PATH")?,
+        );
+    }
+
     let mut pruning_excluded = 0;
     let mut single_survivors = 0;
     let mut checker_candidates = 0;

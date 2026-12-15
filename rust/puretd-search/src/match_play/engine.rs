@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use puretd_nn::{flip_prob5_f64, EvalScratch, Model, BASE_FEATURES_196};
 use puretd_sys::{BoardState, Play};
@@ -20,9 +20,9 @@ use crate::bearoff::lookup::BearoffLookup;
 use crate::expectimax::cache::{CacheKey, CacheValue};
 use crate::expectimax::engine::{Engine, MAX_DEPTH};
 use crate::expectimax::expand::{
-    expand21_dedup, expand_roll_root, pack_board, pack_hash, ExpandScratch, DICE_WEIGHTS,
+    expand21_dedup, expand_roll_root, pack_board, ExpandScratch, DICE_WEIGHTS,
 };
-use crate::expectimax::leaves::{eval_prob5_net_single, prob5_postprocess_board};
+use crate::expectimax::leaves::{eval_prob5_net_single, prob5_postprocess_board, Prob5Table};
 use crate::expectimax::types::{
     filter_hash, AnalysisPreset, CubeLevels, EngineMode, MoveFilter, SearchError,
 };
@@ -242,11 +242,6 @@ fn eval_match_prob5_single(
     ]
 }
 
-/// Shared only for the lifetime of a single wide, 2-ply search. Each slot
-/// publishes one immutable board and its five clamped network outputs.
-/// Hash collisions and races are misses. No match or cube value is cached.
-type LeafTable = [OnceLock<([u64; 4], [f32; 5])>];
-
 // Keep small searches allocation-free. The largest pilot positions have
 // 350–635 tasks. Cap temporary storage at 2^18 entries (14 MiB per search).
 const LEAF_TABLE_MIN_TASKS: usize = 256;
@@ -259,17 +254,12 @@ fn eval_match_prob5_batch(
     board_sanity: bool,
     eval_scratch: &mut EvalScratch,
     cur: &mut MatchDepthScratch,
-    table: Option<&LeafTable>,
+    table: Option<&Prob5Table>,
 ) {
     let boards = &cur.expand.unique_boards;
     let feats = &cur.expand.feats196;
     let n = boards.len();
     cur.probs5.resize(n, [0.0; 5]);
-    let slot = |i: usize| {
-        let t = table?;
-        let key = cur.expand.unique_keys[i];
-        Some((key, &t[pack_hash(&key) as usize & (t.len() - 1)]))
-    };
     let pending = &mut cur.compact_idx;
     pending.clear();
     for (i, b) in boards.iter().enumerate() {
@@ -277,13 +267,9 @@ fn eval_match_prob5_batch(
             cur.probs5[i] = p;
             continue;
         }
-        if let Some((key, entry)) = slot(i) {
-            if let Some((stored, p)) = entry.get() {
-                if key == *stored {
-                    cur.probs5[i] = p.map(f64::from);
-                    continue;
-                }
-            }
+        if let Some(p) = table.and_then(|t| t.get(&cur.expand.unique_keys[i])) {
+            cur.probs5[i] = p.map(f64::from);
+            continue;
         }
         pending.push(i);
     }
@@ -306,8 +292,8 @@ fn eval_match_prob5_batch(
         let sanity = board_sanity.then_some(&boards[i]);
         let (p, _) = prob5_postprocess_board(raw, sanity);
         cur.probs5[i] = p.map(f64::from);
-        if let Some((key, entry)) = slot(i) {
-            let _ = entry.set((key, p));
+        if let Some(t) = table {
+            t.insert(cur.expand.unique_keys[i], p);
         }
     }
 }
@@ -1119,7 +1105,7 @@ impl Engine {
         cancel: Option<&CancelToken>,
         eval: &mut EvalScratch,
         depths: &mut [MatchDepthScratch],
-        table: Option<&LeafTable>,
+        table: Option<&Prob5Table>,
     ) -> Result<[f64; MAX_MATCH_CTXS], SearchError> {
         check_cancel(cancel)?;
         let fold_cube = self.match_fold_enabled();
@@ -1185,7 +1171,7 @@ impl Engine {
         cancel: Option<&CancelToken>,
         eval: &mut EvalScratch,
         depths: &mut [MatchDepthScratch],
-        table: Option<&LeafTable>,
+        table: Option<&Prob5Table>,
     ) -> Result<[f64; MAX_MATCH_CTXS], SearchError> {
         check_cancel(cancel)?;
         let met = self.met();
@@ -1792,11 +1778,7 @@ impl Engine {
             && dedup[0].depth_child == 1
             && self.model().is_wide_match_model()
             && self.cache_ref().is_enabled())
-        .then(|| {
-            (0..LEAF_TABLE_SIZE)
-                .map(|_| OnceLock::new())
-                .collect::<Vec<_>>()
-        });
+        .then(|| Prob5Table::new(LEAF_TABLE_SIZE));
         let mut guard =
             MatchScratchGuard::checkout(self.match_scratch_pool(), self.model(), n_workers);
         let next_idx = AtomicUsize::new(0);
@@ -1825,7 +1807,7 @@ impl Engine {
                                 cancel,
                                 &mut scratch.eval,
                                 &mut scratch.depths,
-                                table.as_deref(),
+                                table.as_ref(),
                             )?;
                             let mut res = MatchFlatTaskResult::default();
                             for s_i in 0..sub_n {
@@ -2457,9 +2439,9 @@ mod tests {
         assert!(expected.len() > 2);
         // All boards hash to the same bucket. A distinguishable value at
         // index 1 must survive scattering the network results around it.
-        let table = [OnceLock::new()];
+        let table = Prob5Table::new(1);
         let marker = [0.25, 0.125, 0.0, 0.0, 0.0];
-        table[0].set((cur.expand.unique_keys[1], marker)).unwrap();
+        table.insert(cur.expand.unique_keys[1], marker);
         expected[1] = marker.map(f64::from);
         cur.probs5.clear();
         eval_match_prob5_batch(&model, None, false, &mut eval, &mut cur, Some(&table));

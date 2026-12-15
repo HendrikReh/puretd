@@ -1323,3 +1323,89 @@ fn streaming_iterative_deepening_and_cancellation() {
     );
     eprintln!("[cancel] pre-cancel, callback-cancel, and mid-search cancel ({elapsed:?}) PASS");
 }
+
+#[test]
+#[ignore = "requires an idle M4 Pro and python3 tools/export_bgnv_stdlib.py --all"]
+fn m4_pro_10_pcore_wide_money_2ply_latency() {
+    // Pre-bearoff cases 6 and 19. Freeze the original NEON winner and
+    // both f64 scores. Check the entire ranking against a cache-free run.
+    let model = export_path("experimental/cubeless_prob5_768_768_512_256_256.bin");
+    let store = Arc::new(BearoffStore::open(export_path("bg_bearoff_c.bin")).unwrap());
+    let engine = Engine::open_janowski(model)
+        .unwrap()
+        .with_bearoff(store)
+        .with_threads(10);
+    let uncached = Engine::from_model(engine.model().clone(), EngineMode::Prob5Jan)
+        .unwrap()
+        .with_bearoff(engine.bearoff().unwrap().clone())
+        .with_threads(10)
+        .with_cache_mb(0);
+    for (points, dice, owner, value, winner) in [
+        (
+            [
+                0, 0, 0, 0, 0, -1, 0, 0, 0, 0, 0, 2, 2, 0, 0, 0, 3, 3, 2, 2, 1, -6, -4, -4,
+            ],
+            (6, 1),
+            CubeOwner::White,
+            2,
+            (24, 13822225406547949657, 13825444070641620713),
+        ),
+        (
+            [
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, -1, 1, 0, 0, 0, 2, 3, 2, 2, 1, 2, -6, -8,
+            ],
+            (5, 2),
+            CubeOwner::Centered,
+            1,
+            (20, 13809926087653982424, 13816832999857683264),
+        ),
+    ] {
+        let board = BoardState {
+            points,
+            bar: [0; 2],
+            off: [0; 2],
+            turn: puretd_sys::WHITE,
+        };
+        let cube = CubeState {
+            owner,
+            value,
+            jacoby: true,
+        };
+        let analyze = |engine: &Engine| {
+            engine
+                .analyze_moves_streaming(
+                    &board,
+                    dice,
+                    Some(cube),
+                    AnalysisPreset::Analysis2Ply,
+                    &CancelToken::new(),
+                    |_| {},
+                )
+                .unwrap()
+        };
+        let reference = analyze(&uncached);
+        engine.clear_cache();
+        let start = Instant::now();
+        let moves = analyze(&engine);
+        let elapsed = start.elapsed();
+        let best = &moves[0];
+        assert_eq!(
+            (best.index, best.score.to_bits(), best.secondary.to_bits()),
+            winner
+        );
+        let rank = |m: &puretd_search::ScoredMove| {
+            (
+                m.index,
+                m.evaluated,
+                m.score.to_bits(),
+                m.secondary.to_bits(),
+            )
+        };
+        assert!(reference.iter().map(rank).eq(moves.iter().map(rank)));
+        println!("money {dice:?} {} moves in {elapsed:?}", moves.len());
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "money {dice:?} took {elapsed:?}"
+        );
+    }
+}
