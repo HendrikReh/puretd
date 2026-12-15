@@ -189,3 +189,109 @@ def test_extreme_decision_score_keeps_both_directions_and_general_sample(tmp_pat
     assert result["checker/extreme"]["graded"] == 2
     assert result["checker/trailing"]["model0_vs_model1"]["gain"] == pytest.approx(10)
     assert result["checker/leading"]["model0_vs_model1"]["gain"] == pytest.approx(20)
+
+
+def pre_board(deficit):
+    # All fifteen opposing checkers on the ace point have fifteen pips left.
+    b = [0] * 26
+    n, remainder = divmod(deficit + 15, 15)
+    b[24] = -15
+    b[n] = 15 - remainder
+    b[n + 1] = remainder
+    return b
+
+
+def test_pre_bearoff_bands_check_eligible_count_seed_and_off_features():
+    encoder = Perspective196Encoder()
+    vectors = np.stack([encoder.encode(gc.state(pre_board(d))) for d in (170, 200)])
+    x = np.tile(np.repeat(vectors, 80, axis=0), (3, 1))
+    triples = np.array([[i, 160 + 2 * i, 161 + 2 * i] for i in range(160)])
+    cfg = {"seed": 840100, "pre_bearoff": "single-runner-170-200-v1"}
+    low, high = gc.pre_bearoff_groups(x, triples, cfg)
+    np.testing.assert_array_equal(low, triples[:80])
+    np.testing.assert_array_equal(high, triples[80:])
+    with pytest.raises(ValueError, match="fewer than"):
+        gc.pre_bearoff_groups(x, triples[17:], cfg)
+    with pytest.raises(ValueError, match="seed"):
+        gc.pre_bearoff_groups(x, triples, {**cfg, "seed": 44})
+    x[-1, 195] = 1 / 15
+    with pytest.raises(ValueError, match="borne off"):
+        gc.pre_bearoff_groups(x, triples, cfg)
+    x[-1, 195] = 0
+    x[0] = encoder.encode(gc.state(pre_board(169)))
+    with pytest.raises(ValueError, match="quotas"):
+        gc.pre_bearoff_groups(x, triples, cfg)
+
+
+def test_pre_bearoff_score_requires_trailing_and_all_checkers(tmp_path):
+    paths = [tmp_path / f"model{i}.jsonl" for i in range(2)]
+    off = pre_board(201)
+    off[24] += 1
+    ahead = [-v for v in reversed(pre_board(201))]
+    boards = [pre_board(d) for d in (169, 170, 199, 200)] + [off, ahead]
+    for i, p in enumerate(paths):
+        with p.open("w") as f:
+            for tier in ("0-ply", gc.BASE):
+                for b in boards:
+                    print(
+                        json.dumps(
+                            {
+                                "board": b,
+                                "value": 1,
+                                "owner": "White",
+                                "kind": "checker",
+                                "dice": [4, 3],
+                                "suite": "test",
+                                "tier": tier,
+                                "loss": 0.01 * i,
+                            }
+                        ),
+                        file=f,
+                    )
+    s = gc.score(paths, pre_bearoff=True)[gc.BASE]
+    assert s["checker"]["graded"] == 6
+    assert s["checker/pre"]["graded"] == 3
+    assert s["checker/pre170"]["graded"] == 2
+    assert s["checker/pre200"]["graded"] == 1
+
+
+def test_trace_separates_screening_from_ranking_and_missing_grades():
+    from tools.grandmaster_pre_bearoff import summarize
+
+    rows = []
+    baseline = {}
+    for i, (kept, loss) in enumerate([(True, 0.01), (False, None)]):
+        board = pre_board(200 + i)
+        baseline[(tuple(board), (1, 3))] = 0.1
+        rows.append(
+            {
+                "board": board,
+                "dice": [1, 3],
+                "candidates": [
+                    {"rank0": 2, "loss": loss, "picked": False, "kept": False},
+                    {"rank0": 1, "loss": 0.1, "picked": True, "kept": True},
+                    {"rank0": 7, "loss": 0.0, "picked": False, "kept": kept},
+                ],
+            }
+        )
+    s = summarize(rows, baseline)
+    assert s["misses_screened_out"] == s["misses_evaluated"] == 1
+    assert s["misses_outside_top_two"] == 2
+    assert s["shared_grades"] == 1 and s["better"] == 1
+    assert s["base_pr"] == 50 and s["all_roots_pr"] == 5
+    with pytest.raises(ValueError, match="duplicate"):
+        summarize(rows + [rows[0]], baseline)
+    rows[0]["candidates"][1]["loss"] = 0.2
+    with pytest.raises(ValueError, match="baseline"):
+        summarize(rows, baseline)
+
+
+def test_pair_stats_uses_opponent_perspective_and_counts_strict_preferences():
+    from tools.grandmaster_pre_bearoff import pair_stats
+
+    target = np.array([[0, 0.4, 0.1], [0, -0.2, 0.5], [0, 0.2, 0.2]])
+    model = np.array([[0, 0.2, 0.1], [0, 0.4, -0.1], [0, 0.2, 0.2]])
+    s = pair_stats(model, target)
+    assert s["rollout_prefers_rival"] == s["both_prefer_rival"] == 1
+    assert s["model_prefers_rival"] == 2
+    assert s["gap_mae_meq"] == pytest.approx(1400 / 3)

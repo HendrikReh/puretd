@@ -156,7 +156,7 @@ def split(source, dest, exclusions):
     return meta
 
 
-def score(paths, extreme=False):
+def score(paths, extreme=False, pre_bearoff=False):
     """Each depth has its own common support across all the requested networks."""
     files = [read(p) for p in paths]
     if len(files) < 2 or any(f.keys() != files[0].keys() for f in files[1:]):
@@ -170,8 +170,14 @@ def score(paths, extreme=False):
             if any(row["suite"] != suite for row in rows):
                 raise ValueError("inconsistent decision sources")
             names = [key[-1], key[-1] + "/" + suite]
-            if extreme and key[-1] == "checker":
-                white, black = pip_count(state(key[0]))
+            if (extreme or pre_bearoff) and key[-1] == "checker":
+                pos = state(key[0])
+                white, black = pip_count(pos)
+                if pre_bearoff and not any(pos.off) and white - black >= 170:
+                    names += [
+                        "checker/pre",
+                        "checker/pre200" if white - black >= 200 else "checker/pre170",
+                    ]
                 if abs(white - black) >= 140:
                     names += [
                         "checker/extreme",
@@ -234,7 +240,26 @@ def clean_triples(x, tags, blocked):
     return np.asarray(triples, dtype=np.int64).reshape(-1, 3)
 
 
-def bank_data(dest, blocked):
+def pre_bearoff_groups(x, triples, meta):
+    """Independently verify the full bank and split only eligible triples by deficit."""
+    if (
+        meta.get("pre_bearoff") != "single-runner-170-200-v1"
+        or meta.get("seed") != 840100
+    ):
+        raise ValueError("unexpected pre-bearoff generator or seed")
+    if len(x) != 480 or np.any(x[:, [MY_OFF_INDEX, OPP_OFF_INDEX]]):
+        raise ValueError("unexpected bank size or checker already borne off")
+    gaps = pip_deficits(x[:160])
+    if (gaps < 170).any() or np.count_nonzero(gaps >= 200) != 80:
+        raise ValueError("pre-bearoff gap quotas do not match")
+    high = gaps[triples[:, 0]] >= 200
+    groups = triples[~high], triples[high]
+    if min(map(len, groups)) < 64:
+        raise ValueError("fewer than 64 eligible triples in a pip band")
+    return groups
+
+
+def bank_data(dest, blocked, *, extreme=False, pre_bearoff=False):
     from tools.grandmaster_prob5 import check_rows
 
     with np.load(dest / "b/hard.npz", allow_pickle=False) as data:
@@ -242,22 +267,29 @@ def bank_data(dest, blocked):
         x, y, tags = data["x"], data["tgt"], data["tag"]
     check_rows(x, y)
     if (
+        extreme
+        and pre_bearoff
+        or extreme != (meta.get("extreme_sample") is not None)
+        or pre_bearoff != (meta.get("pre_bearoff") is not None)
+    ):
+        raise ValueError("the bank and experiment use different sampling rules")
+    if (
         meta["mode"] != "prob5"
         or meta["partial"]
         or not meta["trapped_contact"]
         or meta["rollout"]["trials"] < 324
         or meta["rollout"]["vr_plies"] < 8
-        or meta["rollout"]["truncate_plies"] != 16
+        or meta["rollout"]["truncate_plies"] != (32 if pre_bearoff else 16)
     ):
         raise ValueError("incompatible hard bank")
     return x, y, clean_triples(x, tags, blocked), meta
 
 
-def audit(dest, extreme=False):
+def audit(dest, extreme=False, pre_bearoff=False):
     blocked = load_blocked(dest)
-    x, _y, triples, meta = bank_data(dest, blocked)
-    if extreme != (meta.get("extreme_sample") is not None):
-        raise ValueError("the bank and the experiment use different sampling rules")
+    x, _y, triples, meta = bank_data(
+        dest, blocked, extreme=extreme, pre_bearoff=pre_bearoff
+    )
     if extreme:
         verify_extreme(x[: len(x) // 3], meta)
     summary = {
@@ -266,14 +298,17 @@ def audit(dest, extreme=False):
         "mining": meta,
         "bank_sha256": digest(dest / "b/hard.npz"),
     }
-    if len(triples) < 1024:
+    if pre_bearoff:
+        groups = pre_bearoff_groups(x, triples, meta)
+        summary["eligible_by_band"] = list(map(len, groups))
+    elif len(triples) < 1024:
         raise ValueError(f"insufficient independent targets: {len(triples)}")
     with (dest / "b/audit.json").open("x") as f:
         json.dump(summary, f, indent=2)
     return summary
 
 
-def train(dest, seed, extreme=False):
+def train(dest, seed, extreme=False, pre_bearoff=False):
     """A fixed shared TD sample isolates the effect of replacing anchor labels."""
     import random
 
@@ -299,11 +334,19 @@ def train(dest, seed, extreme=False):
     audit_record = json.loads((dest / "b/audit.json").read_text())
     if digest(bank) != audit_record["bank_sha256"]:
         raise ValueError("bank changed after audit")
-    bx, by, triples, meta = bank_data(dest, blocked)
-    if extreme != (meta.get("extreme_sample") is not None):
-        raise ValueError("the bank and training use different sampling rules")
+    bx, by, triples, meta = bank_data(
+        dest, blocked, extreme=extreme, pre_bearoff=pre_bearoff
+    )
+    if pre_bearoff:
+        groups = pre_bearoff_groups(bx, triples, meta)
+        indices = np.concatenate(
+            [g[rng.choice(len(g), 64, replace=False)] for g in groups]
+        ).ravel()
+        games, steps, repeats = 1500, 256, 16
+    else:
+        indices = triples[rng.choice(len(triples), 1024, replace=False)].ravel()
+        games, steps, repeats = 3000, 512, 4
     folder.mkdir(exist_ok=False)
-    indices = triples[rng.choice(len(triples), 1024, replace=False)].ravel()
     hard_x, hard_y = bx[indices], by[indices]
     parent = ProbNetwork.load(DEFAULT)
     with torch.no_grad():
@@ -321,7 +364,7 @@ def train(dest, seed, extreme=False):
         frozen = new_trainer(parent)
         handle = collector.submit_round(
             frozen.export_weights_memory(),
-            3000,
+            games,
             random.Random(seed),
             oneply=True,
             jacoby=False,
@@ -340,9 +383,9 @@ def train(dest, seed, extreme=False):
     # No evaluated position or labeled root or successor can enter the TD pool.
     excluded = blocked | {feature_key(row) for row in bx}
     allowed = np.flatnonzero([feature_key(row) not in excluded for row in x])
-    count = 512 * 256 - len(hard_x) * 4
+    count = steps * 256 - len(hard_x) * repeats
     idx = rng.choice(allowed, count, replace=False)
-    inputs = np.concatenate([x[idx]] + [hard_x] * 4)
+    inputs = np.concatenate([x[idx]] + [hard_x] * repeats)
     order = rng.permutation(len(inputs)).astype(np.int32)
     config = {
         "seed": seed,
@@ -350,13 +393,14 @@ def train(dest, seed, extreme=False):
         "bank_sha256": audit_record["bank_sha256"],
         "mining_seed": meta["seed"],
         "extreme_sample": meta.get("extreme_sample"),
-        "games": 3000,
+        "games": games,
+        "pre_bearoff": meta.get("pre_bearoff"),
         "collected": len(x),
         "excluded": len(x) - len(allowed),
         "td": count,
         "hard_unique": len(hard_x),
-        "repeats": 4,
-        "steps": 512,
+        "repeats": repeats,
+        "steps": steps,
         "batch": 256,
         "lr": 4e-6,
         "anchor_mae": float(np.abs(anchors - hard_y).mean()),
@@ -368,7 +412,7 @@ def train(dest, seed, extreme=False):
     for arm, labels in (("control", anchors), ("expert", hard_y)):
         net = ProbNetwork.load(DEFAULT)
         trainer = new_trainer(net)
-        targets = np.concatenate([y[idx]] + [labels] * 4)
+        targets = np.concatenate([y[idx]] + [labels] * repeats)
         check_rows(inputs, targets)
         loss, _ = trainer.train_round(
             inputs, targets, order, 256, return_batch_losses=False
@@ -437,7 +481,9 @@ def describe(dest):
     )
 
     def profile(rows):
-        gaps = pip_gaps(rows)
+        deficits = pip_deficits(rows)
+        gaps = np.abs(deficits)
+        pre = (rows[:, MY_OFF_INDEX] + rows[:, OPP_OFF_INDEX]) == 0
         return {
             "roots": len(rows),
             "bar": int(np.count_nonzero(rows[:, 96] + rows[:, 194])),
@@ -446,8 +492,12 @@ def describe(dest):
             ),
             "median_gap": float(np.median(gaps)),
             "gap_ge_60": int(np.count_nonzero(gaps >= 60)),
+            "trailing_170_199_pre": int(
+                np.count_nonzero((deficits >= 170) & (deficits < 200) & pre)
+            ),
+            "trailing_200_pre": int(np.count_nonzero((deficits >= 200) & pre)),
             "gap_ge_140": int(np.count_nonzero(gaps >= 140)),
-            "trailing": int(np.count_nonzero(pip_deficits(rows) > 0)),
+            "trailing": int(np.count_nonzero(deficits > 0)),
         }
 
     result = {"mined": profile(roots), "snake": profile(snake)}
@@ -464,18 +514,18 @@ def main():
     s.add_argument("source", type=Path)
     s.add_argument("dest", type=Path)
     s.add_argument("exclusions", nargs="+", type=Path)
-    s = sub.add_parser("score")
-    s.add_argument("--extreme", action="store_true")
-    s.add_argument("paths", nargs="+", type=Path)
-    s = sub.add_parser("describe")
-    s.add_argument("dest", type=Path)
-    s = sub.add_parser("audit")
-    s.add_argument("--extreme", action="store_true")
-    s.add_argument("dest", type=Path)
-    s = sub.add_parser("train")
-    s.add_argument("--extreme", action="store_true")
-    s.add_argument("dest", type=Path)
-    s.add_argument("seed", type=int)
+    score_parser = sub.add_parser("score")
+    score_parser.add_argument("paths", nargs="+", type=Path)
+    sub.add_parser("describe").add_argument("dest", type=Path)
+    audit_parser = sub.add_parser("audit")
+    audit_parser.add_argument("dest", type=Path)
+    train_parser = sub.add_parser("train")
+    train_parser.add_argument("dest", type=Path)
+    train_parser.add_argument("seed", type=int)
+    for command in (score_parser, audit_parser, train_parser):
+        mode = command.add_mutually_exclusive_group()
+        mode.add_argument("--extreme", action="store_true")
+        mode.add_argument("--pre-bearoff", action="store_true")
     args = vars(parser.parse_args())
     run = {
         "split": split,

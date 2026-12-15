@@ -41,6 +41,8 @@ The previous miner produced a median absolute gap of 22 pips. The new `--extreme
 
 The new median gap is closer to the Snake median. However, 56% of training roots already have at least one checker off compared with 5% of Snake boards. This post-hoc observation suggests testing the yield of large deficits **before either side bears off** in a small self-play sample. A new experiment would need a fresh evaluation set. The current data cannot establish why transfer failed.
 
+The [pre-bearoff study](PRE_BEAROFF.md) traces the largest misses and tests two deficit bands using the reserved boards.
+
 ## Protocol and reproduction
 
 - **A** excluded all 2,628 unique starting boards from the pilot and previous contact study. We froze disjoint sets of 700 boards each, kept A in reserve and scored the frozen parent on D. The exclusion list protected 105,320 encoded inputs across both sets, including legal checker successors in both perspectives.

@@ -458,6 +458,7 @@ fn main() -> Result<(), String> {
     let mut reference_dir = None;
     let mut model_override = None;
     let mut decisions = None;
+    let mut trace = None;
     let mut janowski_x = None;
     let mut race_only = false;
     let mut stride = 7usize;
@@ -472,6 +473,13 @@ fn main() -> Result<(), String> {
             "--model" => {
                 i += 1;
                 model_override = Some(PathBuf::from(args.get(i).ok_or("missing --model path")?));
+            }
+            "--checker-trace" => {
+                i += 1;
+                trace = Some(
+                    File::create_new(args.get(i).ok_or("missing --checker-trace path")?)
+                        .map_err(|e| format!("creating checker trace: {e}"))?,
+                );
             }
             "--decisions" => {
                 i += 1;
@@ -687,6 +695,21 @@ fn main() -> Result<(), String> {
         .with_bearoff(bearoff.clone())
         .with_config(base_cfg)
         .unwrap();
+    // Change only root screening for the diagnostic. Keep replies and the evaluator fixed.
+    let all_roots = if trace.is_some() {
+        Some(
+            Engine::from_model(model.clone(), mode)
+                .unwrap()
+                .with_bearoff(bearoff.clone())
+                .with_config(SearchConfig {
+                    root_filter: MoveFilter::ALL,
+                    ..base_cfg
+                })
+                .unwrap(),
+        )
+    } else {
+        None
+    };
     let eng_2clamp = Engine::from_model(model.clone(), mode)
         .unwrap()
         .with_bearoff(bearoff.clone())
@@ -745,6 +768,45 @@ fn main() -> Result<(), String> {
             let start = Instant::now();
             let moves = checker_2ply(engine, case, cube);
             checker_scores.time(label, start.elapsed().as_secs_f64());
+            if label == BASE {
+                if let (Some(file), Some(full)) = (&mut trace, &all_roots) {
+                    full.clear_cache();
+                    let all = full
+                        .analyze_moves(&case.board, case.dice, cube, 2, &mut scratch)
+                        .map_err(|e| format!("all root candidates: {e:?}"))?;
+                    let zero = full
+                        .analyze_moves(&case.board, case.dice, cube, 0, &mut scratch)
+                        .map_err(|e| format!("zero ply: {e:?}"))?;
+                    let mut candidates = Vec::new();
+                    for m in &all {
+                        let after = &m.play.resulting_state;
+                        let base = moves
+                            .iter()
+                            .find(|p| p.index == m.index)
+                            .ok_or("missing base candidate")?;
+                        let rank = zero
+                            .iter()
+                            .position(|p| p.index == m.index)
+                            .ok_or("missing 0-ply candidate")?;
+                        candidates.push(serde_json::json!({
+                            "after": board_to_bgsage_white(after),
+                            "rank0": rank+1, "score0": zero[rank].score,
+                            "kept": base.evaluated, "picked": m.index == moves[0].index,
+                            "score2_all_roots": m.score,
+                            "loss": checker_error(case, after, is_cubeful_ref),
+                        }));
+                    }
+                    writeln!(
+                        file,
+                        "{}",
+                        serde_json::json!({
+                            "board": board_to_bgsage_white(&case.board), "dice":case.dice,
+                            "candidates": candidates,
+                        })
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            }
             picks.push((label, moves[0].play.resulting_state));
         }
 
