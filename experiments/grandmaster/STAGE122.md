@@ -51,3 +51,32 @@ The trainer used 20,492 training decisions and 3,302 validation decisions. The b
 On 33,218 independent decisions the five-category candidate scored 0.657 PR against 0.661 for the parent. The paired change was −0.0047 (95% interval −0.0113 to +0.0017). Among the 11,784 targeted decisions the change was −0.0133 (−0.0316 to +0.0046). Both intervals include zero.
 
 The separate all-turn PureTD screen gave **+0.859 mEq per game** adjusted for dice luck (95% interval +0.002 to +1.717), raw −5.600 (−16.897 to +5.697). The paired luck z-score was −1.124 and no absolute payoff exceeded 128. The adjusted mean falls short of the +1.5 mEq screening threshold for Prob5. **Keep the parent.**
+
+## Stage 12.3 priming specialist
+
+Use the [Stage 12.3 protocol in NeonDojo](https://github.com/HendrikReh/neondojo/blob/main/docs/neongammon-native.md#stage-123-selective-checker-experiment) to prepare a new development directory. The same trainer dispatches on the protocol and the exact slot list in `training.json`. Stage 12.2 keeps its original schedule and unique-root requirement.
+
+For `stage12.3` the only eligible slot is 10, with the player on roll priming against an attacking opponent. Slot 7 is the reverse matchup. Repeated boards are allowed only for distinct unordered dice within the same game, turn and orientation. Even a reversed legal successor in the validation set disqualifies a training example. The held-out test files are outside the development directory.
+
+From the training checkout with the same environment as above, set `DATA` to the new experiment directory.
+
+```sh
+.venv/bin/python tools/stage122_contact.py "$DATA/development" runs/stage123
+```
+
+Start both schedules independently from the verified original Prob5 export. Use seed `1236719`, eight head-only epochs at 0.00004 and six tail-plus-head epochs at 0.000005. Keep the ranking loss, drift penalty and validation criterion above. The first three hidden layers stay frozen. Training produces a new trial checkpoint and BGNV export. Pass this run to the native scorer with `--fit` and the earlier Stage 12.2 run with `--broad`.
+
+The optional all-turn Tier 1 screen uses the command above with `runs/stage123/selected.pt`, seed `12387903` and output `runs/stage123/h2h.npz`. Only the native NeonDojo evaluator combines selective Snake routing with slot 10. Keep the candidate separate from the pinned assets.
+
+### Stage 12.3 results on December 15, 2026
+
+The training split contained 3,680 original boards and 8,542 additional rolls, for 12,222 decisions and 316,348 alternatives. Validation used 664 other boards and 1,518 additional rolls (2,182 decisions across 171 games). The first head-only epoch won selection at 0.609 validation PR. The best tail epoch scored 0.642, the broad 12.2 candidate 0.688 and the parent 0.704. The Torch and native parent choices agreed throughout validation. Repeating the fit produced identical exports and `fit.json`.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Priming checkpoint | `fe5eef93acb99ea26e7838a4720083f92232bd64d4aad166224fac9aeef452f3` |
+| Priming export | `b9858282db54aba1a2824410ea7a64d79a8de053a9255fd5266ba617c399c6f2` |
+
+On 3,914 priming decisions in 1,061 fresh games, the specialist scored 0.698 PR against 0.705 for the parent and 0.681 for the broad candidate. The paired difference vs the parent was −0.0071 (95% interval −0.0514 to +0.0353). The native 3-ply referee also gave an interval containing zero.
+
+Using the priming weights on every turn in a separate 5,000-pair screen yielded **−0.330 mEq per game** adjusted for dice luck (−1.241 to +0.581), raw +1.400 (−10.190 to +12.990). The luck z-score was +0.294 and no absolute payoff exceeded 128. Keep the existing Prob5 weights. This screen does not use Snake routing.

@@ -1,4 +1,4 @@
-"""Fit a contact-only Stage 12.2 Prob5 candidate on a sealed development split."""
+"""Fit a Stage 12.2 contact or Stage 12.3 priming Prob5 candidate on a sealed development split."""
 
 import argparse
 import copy
@@ -33,6 +33,16 @@ ARMS = (("head", 0.00015, 12), ("tail", 0.000012, 8))
 BATCH = 256
 
 
+def schedule(protocol, targets):
+    if protocol == "stage12.2" and targets == [1, 8, 10, 13, 14]:
+        return SEED, ARMS
+    if protocol == "stage12.3" and targets == [10]:
+        # A separate, smaller correction to the original parent for a single
+        # direction of play. Never initialize from the broad contact trial.
+        return 1236719, (("head", 0.00004, 8), ("tail", 0.000005, 6))
+    raise ValueError("Unexpected Stage 12 protocol or contact groups")
+
+
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -44,10 +54,10 @@ def encode(board):
     return Perspective196Encoder().encode(pos)
 
 
-def rows(path, expected, split, targets, protected):
+def rows(path, expected, split, targets, protected, *, augmented=False):
     if digest(path) != expected or split not in ("train", "valid"):
         raise ValueError("Invalid development bank")
-    seen, keys = set(), set()
+    seen, keys, origins = set(), set(), {}
     with path.open() as stream:
         for line in stream:
             row = json.loads(line)
@@ -55,11 +65,20 @@ def rows(path, expected, split, targets, protected):
             eligible = 850 <= g < 1100 if split == "valid" else 1100 <= g < 2600
             boards, labels = row["candidates"], row["eq"]
             root = board_key(row["board"])
+            identity = root
+            if augmented:
+                dice = row["dice"]
+                if len(dice) != 2 or not all(type(d) is int and 1 <= d <= 6 for d in dice):
+                    raise ValueError("Invalid training dice")
+                origin = (g, row["turn"], tuple(row["board"]))
+                if origins.setdefault(root, origin) != origin:
+                    raise ValueError("Repeated root outside the original turn")
+                identity = root, tuple(sorted(dice))
             states = {root, *(board_key(b) for b in boards)}
             if (
                 not eligible
                 or row["slot"] not in targets
-                or root in seen
+                or identity in seen
                 or not states.isdisjoint(protected)
                 or len(boards) < 2
                 or len(boards) != len(labels)
@@ -70,7 +89,7 @@ def rows(path, expected, split, targets, protected):
             ):
                 raise ValueError(f"Invalid or overlapping {split} row in game {g}")
             keys.update(states)
-            seen.add(root)
+            seen.add(identity)
             yield row
     if not seen:
         raise ValueError(f"Empty {split} split")
@@ -200,11 +219,11 @@ def validate(model, bank):
     )
 
 
-def train(parent, train_bank, valid_bank):
+def train(parent, train_bank, valid_bank, *, seed=SEED, arms=None):
     ids, gaps, weights = pairs(train_bank)
     best = None
     curve = []
-    for arm, lr, epochs in ARMS:
+    for arm, lr, epochs in ARMS if arms is None else arms:
         model = copy.deepcopy(parent)
         model.requires_grad_(False)
         model.head.requires_grad_(True)
@@ -212,7 +231,7 @@ def train(parent, train_bank, valid_bank):
             model.trunk[6:].requires_grad_(True)
         params = [p for p in model.parameters() if p.requires_grad]
         optimizer = torch.optim.AdamW(params, lr=lr, weight_decay=0)
-        rng = torch.Generator().manual_seed(SEED)
+        rng = torch.Generator().manual_seed(seed)
         for epoch in range(1, epochs + 1):
             for batch in torch.randperm(len(ids), generator=rng).split(BATCH):
                 idx = ids[batch]
@@ -241,13 +260,12 @@ def train(parent, train_bank, valid_bank):
 def run(dev, out):
     if out.exists():
         raise FileExistsError(out)
-    torch.manual_seed(SEED)
     torch.set_num_threads(3)
     version = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     spec = dev / "training.json"
     cfg = json.loads(spec.read_bytes())
-    if cfg["protocol"] != "stage12.2" or cfg["targets"] != [1, 8, 10, 13, 14]:
-        raise ValueError("Unexpected Stage 12.2 contact groups")
+    seed, arms = schedule(cfg["protocol"], cfg["targets"])
+    torch.manual_seed(seed)
     parent = ProbNetwork.load(DEFAULT).eval()
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
@@ -266,7 +284,14 @@ def run(dev, out):
         def load(name):
             bank = cache(
                 parent,
-                rows(dev / f"{name}.jsonl", cfg[name], name, cfg["targets"], protected),
+                rows(
+                    dev / f"{name}.jsonl",
+                    cfg[name],
+                    name,
+                    cfg["targets"],
+                    protected,
+                    augmented=cfg["protocol"] == "stage12.3",
+                ),
             )
             print(
                 name,
@@ -285,23 +310,23 @@ def run(dev, out):
         if parity["changed"] > max(1, len(valid.parent) // 1000):
             raise ValueError("Check next-roller perspective and parent parity")
         print("Parent", baseline, "Python parity", parity, flush=True)
-        selected, stats, curve = train(parent, training, valid)
+        selected, stats, curve = train(parent, training, valid, seed=seed, arms=arms)
         dest = Path(tmp) / "results"
         dest.mkdir()
         pt, binary = dest / "selected.pt", dest / "selected.bin"
-        selected.save(str(pt), train_params=dict(protocol=cfg["protocol"], seed=SEED, **stats))
+        selected.save(str(pt), train_params=dict(protocol=cfg["protocol"], seed=seed, **stats))
         export_live(ProbNetwork.load(str(pt)), str(binary))
         summary = {
             "protocol": cfg["protocol"],
             "targets": cfg["targets"],
-            "seed": SEED,
+            "seed": seed,
             "batch": BATCH,
             "revision": version,
             "python": sys.version.split()[0],
             "torch": str(torch.__version__),
             "numpy": np.__version__,
             "threads": torch.get_num_threads(),
-            "arms": ARMS,
+            "arms": arms,
             "trainer": digest(Path(__file__)),
             "development": digest(spec),
             "parent": cfg["parent"],
