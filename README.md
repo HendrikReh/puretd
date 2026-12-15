@@ -108,6 +108,8 @@ Check the four files against [NeonDojo’s SHA-256 manifest](https://github.com/
 
 The [Stage 12 target](https://github.com/HendrikReh/neondojo/blob/main/docs/neongammon-native.md#reproduce-the-stage-12-comparison) is **0.6–0.8 PR** on independent raw checker decisions. That is PureTD **0-ply** and NeonDojo **1-ply**. The 4L cubeful XG++ result above uses a different model and protocol.
 
+The [Stage 12.2 contact experiment](experiments/grandmaster/STAGE122.md) trains a separate candidate for five frequent contact categories. It uses a development split from NeonDojo and keeps the independent test games outside the trainer.
+
 ## Capabilities at a Glance
 
 ### 1. Rust Analysis Engine (`rust/`) — Apple Silicon
