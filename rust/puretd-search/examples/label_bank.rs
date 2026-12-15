@@ -16,6 +16,9 @@
 //! zero extra crates) containing `x.npy`, `tgt.npy`, `w.npy`, `tag.npy`, and `meta.npy`, plus
 //! optional structured JSONL telemetry (`--metrics-log` or `BG_METRICS_LOG`).
 
+#[path = "label_bank/pre_bearoff.rs"]
+mod pre_bearoff;
+
 use std::cell::UnsafeCell;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -144,6 +147,7 @@ struct CliArgs {
     explore_prob: f64,
     trapped_contact: bool,
     extreme_contact: bool,
+    pre_bearoff: bool,
     include_siblings: bool,
     sibling_top_k: usize,
     threads: usize,
@@ -179,6 +183,8 @@ struct CheckpointConfig {
     trapped_contact: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     extreme_sample: Option<(u32, [usize; 4])>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pre_bearoff: Option<&'static str>,
     include_siblings: bool,
     sibling_top_k: usize,
 }
@@ -221,6 +227,7 @@ impl CheckpointConfig {
             rollout_vr_plies: args.rollout_vr_plies,
             explore_prob_bits: args.explore_prob.to_bits(),
             trapped_contact: args.trapped_contact,
+            pre_bearoff: args.pre_bearoff.then_some(pre_bearoff::VERSION),
             extreme_sample: args
                 .extreme_contact
                 .then(|| (EXTREME_MIN_GAP, extreme_quotas(args.hard_positions))),
@@ -284,11 +291,16 @@ fn extreme_quotas(total: usize) -> [usize; 4] {
     ]
 }
 
-fn extreme_stratum(board: &BoardState) -> Option<usize> {
+fn white_pip_gap(board: &BoardState) -> i32 {
     let mut gap = (board.bar[0] - board.bar[1]) * 25;
     for (i, &v) in board.points.iter().enumerate() {
         gap += v * if v > 0 { i as i32 + 1 } else { 24 - i as i32 };
     }
+    gap
+}
+
+fn extreme_stratum(board: &BoardState) -> Option<usize> {
+    let gap = white_pip_gap(board);
     if gap.unsigned_abs() < EXTREME_MIN_GAP {
         return None;
     }
@@ -325,6 +337,7 @@ fn print_usage() {
            --rollout-truncate P     Rollout truncation plies (0 = full game, default: 12)\n\
            --rollout-vr-plies V     Number of opening VR plies (default: 6)\n\
            --explore-prob F         Root top-3 exploration probability (default: 0.12)\n\
+           --pre-bearoff           Construct Prob5 roots at 170-199 and 200+ pips behind (hard only)\n\
            --extreme-contact       Trapped Prob5 contacts with a 140+ pip gap, stratified by side and bar\n\
            --trapped-contact       Prob5 hard roots after 12 plies with a blockade and close top two. Roll out both choices\n\
            --include-siblings       On each broad checker turn, label top-K legal moves at 2-ply and anchor remaining siblings at 0-ply\n\
@@ -356,6 +369,7 @@ fn parse_argv(raw_argv: Vec<String>) -> Result<CliArgs, String> {
     let mut explore_prob: f64 = 0.12;
     let mut trapped_contact = false;
     let mut extreme_contact = false;
+    let mut pre_bearoff = false;
     let mut include_siblings = false;
     let mut sibling_top_k: usize = 3;
     let mut threads: usize = 14;
@@ -445,6 +459,7 @@ fn parse_argv(raw_argv: Vec<String>) -> Result<CliArgs, String> {
                 }
             }
             "--trapped-contact" => trapped_contact = true,
+            "--pre-bearoff" => pre_bearoff = true,
             "--extreme-contact" => {
                 trapped_contact = true;
                 extreme_contact = true;
@@ -495,6 +510,20 @@ fn parse_argv(raw_argv: Vec<String>) -> Result<CliArgs, String> {
     let model = model.ok_or_else(|| "--model PATH is required".to_string())?;
     let mode = mode.ok_or_else(|| "--mode {cubeful,prob5} is required".to_string())?;
     let out = out.ok_or_else(|| "--out PATH is required".to_string())?;
+    if pre_bearoff {
+        if trapped_contact
+            || include_siblings
+            || broad_positions != 0
+            || mode != BankMode::Prob5
+            || hard_positions == 0
+        {
+            return Err(
+                "--pre-bearoff requires Prob5 hard positions only, without other mining flags"
+                    .into(),
+            );
+        }
+        trapped_contact = true;
+    }
     if trapped_contact && (mode != BankMode::Prob5 || hard_positions == 0) {
         return Err("--trapped-contact requires --mode prob5 and positive --hard-positions".into());
     }
@@ -522,6 +551,7 @@ fn parse_argv(raw_argv: Vec<String>) -> Result<CliArgs, String> {
         explore_prob,
         trapped_contact,
         extreme_contact,
+        pre_bearoff,
         include_siblings,
         sibling_top_k,
         threads,
@@ -3018,6 +3048,7 @@ fn save_bank_npz(
         "explore_prob": args.explore_prob,
         "trapped_contact": args.trapped_contact,
         "extreme_sample": config.extreme_sample,
+        "pre_bearoff": config.pre_bearoff,
         "games_played": games_played,
         "threads": args.threads,
         "seed": args.seed,
@@ -3478,6 +3509,7 @@ fn run_with_args(args: CliArgs) -> Result<(), String> {
             "explore_prob": args.explore_prob,
             "trapped_contact": args.trapped_contact,
             "extreme_sample": config.extreme_sample,
+            "pre_bearoff": config.pre_bearoff,
             "include_siblings": args.include_siblings,
             "sibling_top_k": args.sibling_top_k,
             "seed": args.seed,
@@ -3513,23 +3545,27 @@ fn run_with_args(args: CliArgs) -> Result<(), String> {
     let pool = build_all_core_pool(args.threads)
         .map_err(|e| format!("build thread pool ({} threads): {e}", args.threads))?;
 
-    // 5. Mine positions via deterministic parallel self-play (14-core on M4 Pro).
+    // 5. Mine from self-play or an explicitly requested synthetic start distribution.
     let t_mine = Instant::now();
-    let mined = mine_positions(
-        &pool,
-        &engine,
-        args.mode,
-        args.broad_positions,
-        args.hard_positions,
-        args.explore_prob,
-        args.trapped_contact,
-        args.include_siblings,
-        args.sibling_top_k,
-        args.seed,
-        args.extreme_contact,
-        t_start,
-        &logger,
-    )?;
+    let mined = if args.pre_bearoff {
+        pre_bearoff::mine(&engine, args.hard_positions, args.seed)?
+    } else {
+        mine_positions(
+            &pool,
+            &engine,
+            args.mode,
+            args.broad_positions,
+            args.hard_positions,
+            args.explore_prob,
+            args.trapped_contact,
+            args.include_siblings,
+            args.sibling_top_k,
+            args.seed,
+            args.extreme_contact,
+            t_start,
+            &logger,
+        )?
+    };
     let mine_s = t_mine.elapsed().as_secs_f64();
 
     if mined.interrupted {
@@ -4426,6 +4462,7 @@ mod tests {
             explore_prob: 0.12,
             trapped_contact: false,
             extreme_contact: false,
+            pre_bearoff: false,
             include_siblings: false,
             sibling_top_k: 3,
             threads: 2,
@@ -4742,6 +4779,14 @@ mod tests {
                 ..args.clone()
             },
             CliArgs {
+                include_siblings: false,
+                ..args.clone()
+            },
+            CliArgs {
+                trapped_contact: true,
+                pre_bearoff: true,
+                broad_positions: 0,
+                hard_positions: 2,
                 include_siblings: false,
                 ..args.clone()
             },
