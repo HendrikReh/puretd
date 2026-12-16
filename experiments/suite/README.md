@@ -8,7 +8,7 @@ PureTD, [NeonGammon](https://github.com/HendrikReh/neongammon) and [NeonDojo](ht
 
 | ID | Lead | Decision and next step |
 | --- | --- | --- |
-| P0 centered-cube | NeonDojo with PureTD | **First.** The [offer pilot](#centered-cube-pilot) matched PureTD and improved paired rollout PR. Validate on games with actual cube histories before changing play or analysis. |
+| P0 centered-cube | NeonDojo with PureTD | **First.** The [live cube study](#live-cube-histories) supports the 1-ply correction. Test consistent bot and analysis recommendations offline before changing play or scoring. |
 | P0 scoring | NeonDojo | Throughout the work, check eligibility, played and best move depth, PR convention and aggregation. Keep standalone play and analysis working without GNUbg. |
 | P0 latency | NeonDojo | **Next.** Profile 4-ply checker search on the idle Mac. Reproduce the slow double threes and verify move and equity parity after optimization. |
 | P1 data | PureTD with both consumers | Register split manifests and exclusions before generating labels. Keep independent games sealed until the policy and exports are frozen. |
@@ -36,9 +36,17 @@ With the same pinned weights, Stage 12 returned 74 centered no-double values abo
 
 Independent TachiAI 1-ply cubeful rollouts used 1,296 pairs of full games per changed root. Cash scored better on 43, tied on 28 and worse on three. Including the other 438 agreements at zero, paired offer PR changed by **−2.7496 [−3.9711, −1.6856]**. This changes the referee while reusing the hypothetical roots. Keep the three regressions and report the paired difference only. No app, profile, search or weight change is approved by this result.
 
+### Live cube histories
+
+**December 16, 2026. Continue offline.** Run `centered-cube-126-02` generated 512 new GNUbg native cubeful 1-ply money games with Jacoby and no beavers. The replay checked ownership and eligibility on 21,162 turns. After excluding overlaps with known boards and checking successors across all possible rolls, 4,289 centered ordinary contact offers remained in 474 games.
+
+The frozen correction changed 40 missed doubles. All 4,289 decisions then matched both standalone and pinned PureTD at native 0-ply. None of the 674 played responses or 6,908 owned offers changed. TachiAI 1-ply played 1,296 pairs of full cubeful games on every one of 134 offer disagreements. Including agreements, corrected minus original Stage 12 offer PR was **−0.429 [−0.607, −0.265]**, and corrected minus Stage 11R was **−0.292 [−0.468, −0.124]**. The intervals resample games at fixed rollout means. Of 40 changes, 36 improved, one tied and three scored worse. The separate `centered-cube-126-03` repeat used 25,920 fresh pairs per adverse root. Two reversed direction. One remained uncertain at +14.70 mEq [−7.25, +36.34]. Keep it for regression checks.
+
+At 1-ply, bounding the no-double estimate leaves all 40 cases tied at one and the current analysis still recommends holding. Original Stage 12 doubled on 38 of the selected roots at 2-ply and 37 at 3-ply. Keep the 1-ply result separate from the deeper search question. The [NeonDojo study](https://github.com/HendrikReh/neondojo/blob/19a4dab476890926c9d74e641020e8451b2c51d4/docs/development/stage12-centered.md#games-with-live-doubling) gives the full comparison and reproduction steps. This authorizes no release, training or profile change.
+
 ### Experiments to run
 
-**Centered cube.** NeonDojo owns the next check. Freeze new games with doubling enabled from the opening. Replay actual pre-roll ownership, value and offer eligibility. Keep offers, responses and owned redoubles separate. Compare the frozen rule with Stage 12 and Stage 11R on common dice, preserving agreements and clustering by game. Review the three regressions. Check no-double, double/take and double/pass from the doubler's perspective in current-cube units. Verify bot play and analysis agree at ties and higher depths. Require evidence on those histories and unchanged controls for matches, beavers, caps, non-Jacoby play, Snake, races and bearoffs before adoption.
+**Centered cube.** NeonDojo owns the next check. Test a shared action rule for play and analysis on disposable data, including the +1 tie, response ties and the unresolved adverse root. Preserve the three raw equities in current-cube units and validate saved scoring separately. Test deeper search on an unselected sample. Require unchanged controls for matches, beavers, caps, non-Jacoby play, Snake, races and bearoffs before adoption.
 
 **Contact.** Use new development games. The three target categories are attacking vs anchoring, anchoring vs racing, and racing vs racing with contact, mover first. Together they contributed about 27% of the parent's measured loss under each referee on the 12,288 matched 12.4 and 12.5 decisions. This is a prioritization signal. Keep those games out of the trainer. Compare a broad contact mix with the same mix upweighting mistakes confirmed by paired internal rollouts. Match starting weights, teacher, seeds, updates and compute budget. Report the three categories, remaining decisions and overall results. Check both trained arms against the parent and each other.
 
@@ -92,6 +100,8 @@ Reserve entire games for training, validation or final testing. Keep all rolls o
 | 12.6 archive | NeonDojo `local-data/stage12.6-2026-12-16/` with `games-test/results.json`, `screen/results.json`, `special/results.json`, `special/rollout.jsonl`, `xg.json` and `timings.jsonl` | Historical comparisons and exclusions. Keep natural games, frequency, synthetic stress, XG and timing samples separate. |
 | 12.6 cube data | Same archive, `cube-test/results.json`, `money-holdout/cases.json`, `money-holdout-deep/results.json`, `cube-audit.json` | Frozen hypothetical roots. Exclude all source games from new validation and training. |
 | Centered cube pilot | NeonDojo `local-data/centered-cube-126-01/` with `plan.md`, `report.md` and `study/results.json` | Regression and reproducibility only. The 74 paired rollout roots are part of the 512-game sample. |
+| Live cube histories | NeonDojo `local-data/centered-cube-126-02/` with `histories/manifest.json`, `frozen/manifest.json`, `results.json` and `report.md` | Seal all 512 games, both orientations and legal successors. Game manifest SHA-256 `44f41dac889fc94e6131c4bbc0271e8b6fc42ec9834f449be5acac6289977d24`. Never use for training or model selection. |
+| Live cube repeats | NeonDojo `local-data/centered-cube-126-03/` with `report.md`, `blocks.jsonl` and `results.json` | Three selected roots from 02. Do not pool the repeats with the original sample. |
 | Snake studies | Frozen 6,000 primary roots and 1,200 additional roots, `freeze.json` | Specialist regression and exclusions |
 | Private matches and disputed cube cases | Local NeonDojo regression library | Scoring and integration checks only |
 
