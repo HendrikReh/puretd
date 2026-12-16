@@ -54,15 +54,17 @@ def encode(board):
     return Perspective196Encoder().encode(pos)
 
 
-def rows(path, expected, split, targets, protected, *, augmented=False):
+def rows(path, expected, split, targets, protected, *, augmented=False, games=None):
     if digest(path) != expected or split not in ("train", "valid"):
         raise ValueError("Invalid development bank")
+    if games is None:
+        games = range(850, 1100) if split == "valid" else range(1100, 2600)
     seen, keys, origins = set(), set(), {}
     with path.open() as stream:
         for line in stream:
             row = json.loads(line)
             g = row["game"]
-            eligible = 850 <= g < 1100 if split == "valid" else 1100 <= g < 2600
+            eligible = g in games
             boards, labels = row["candidates"], row["eq"]
             root = board_key(row["board"])
             identity = root
