@@ -8,7 +8,7 @@ PureTD, [NeonGammon](https://github.com/HendrikReh/neongammon) and [NeonDojo](ht
 
 | ID | Lead | Decision and next step |
 | --- | --- | --- |
-| P0 centered-cube | NeonDojo with PureTD | Keep `stage12-cash` opt-in at 1 ply. [Whole-game results](#whole-game-strength) support the rule against the tested mix. Check another opponent family before wider use. |
+| P0 centered-cube | NeonDojo with PureTD | Keep `stage12-cash` opt-in at 1 ply. [Whole-game results](#whole-game-strength) show a gain against 1-ply TachiAI. The combined 2-ply result remains uncertain. |
 | P0 scoring | NeonDojo | Throughout the work, check eligibility, played and best move depth, PR convention and aggregation. Keep standalone play and analysis working without GNUbg. |
 | P0 latency | NeonDojo | **Next.** Profile 4-ply checker search on the idle Mac. Reproduce the slow double threes and verify move and equity parity after optimization. |
 | P1 data | PureTD with both consumers | Register split manifests and exclusions before generating labels. Keep independent games sealed until the policy and exports are frozen. |
@@ -52,11 +52,21 @@ Bounding the no-double estimate alone left 40 ties at +1. Original Stage 12 doub
 - The separate fixed confirmation `centered-cube-126-06` used 65,536 new pairs with identical profiles. The 1-ply correction gained **+4.21 [+1.56, +6.99]** against the same mix. It gained +6.65 [+2.38, +10.96] against Stage 11R and +1.77 [−1.59, +5.16] against original Stage 12 alone. Keep both runs separate.
 - On 64 affected offers in 05, independent TachiAI full games favored doubling on 54, tied on two and favored waiting on eight. Just one of 64 offers sampled independently of the action changed. Both app profiles returned identical actions and equities at 2 and 3 ply on those 128 positions plus three regressions, and at 4 ply on a subset of 24 plus the three regressions. All 32 paired 2-ply control games had identical histories.
 
-NeonDojo stores the plans, reports and frozen test data in `local-data/centered-cube-126-05/` and `local-data/centered-cube-126-06/`. Exclude those games and successors from training and selection. These game points measure a policy change with fixed weights. Continue to score raw checker PR, cube offer PR and network promotion gates separately.
+Run `centered-cube-126-07` played 78,080 fresh pairs. Both profiles stayed at 1 ply. TachiAI v6_192_nf previously served as a rollout referee and now played the opposing side. The primary comparison gained **+8.44 [+5.51, +11.38]** against TachiAI at 1 ply in 65,536 pairs.
+
+| Deeper opponent | Pairs | Extra doubles | Takes | Gain per 1,000 games | 95% interval |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| TachiAI at 2 ply | 8,192 | 422 | 61 | +10.74 | +2.20 to +19.65 |
+| Stage 12 at 2 ply | 4,096 | 209 | 1 | −4.64 | −16.11 to +6.84 |
+| TachiAI at 3 ply | 256 | 12 | 0 | +23.44 | −11.72 to +78.12 |
+
+Equal weighting of the two 2-ply opponents gave **+3.05 [−4.15, +10.25]**. Against 2-ply Stage 12, cashing recovered 72 points on avoided losses and surrendered 91 on larger wins. The correction won 19 more games but earned 19 fewer points. Treat the deeper comparisons as descriptive. Only four pairs at 3 ply changed score.
+
+NeonDojo stores the plans, reports and frozen test data in `local-data/centered-cube-126-05/`, `local-data/centered-cube-126-06/` and `local-data/centered-cube-126-07/`. Exclude those games and successors from training and selection. These game points measure a policy change with fixed weights. Continue to score raw checker PR, cube offer PR and network promotion gates separately.
 
 ### Experiments to run
 
-**Centered cube.** NeonDojo owns independent opponent validation. Play full games against another engine family and increase coverage against deeper opponents before generalizing the 1-ply result. Preserve the three adverse roots, saved scoring checks and unchanged controls for matches, beavers, caps, non-Jacoby play, Snake, races and bearoffs. Keep the deeper offer policy unchanged.
+**Centered cube.** NeonDojo completed the cross-family test. Keep the deeper offer policy unchanged. Before widening eligibility, use separate development games to study when cashing costs larger wins. Freeze any candidate before a new comparison with deeper opponents. Preserve the three adverse roots, saved scoring checks and unchanged controls for matches, beavers, caps, non-Jacoby play, Snake, races and bearoffs. The idle 4-ply latency check remains next.
 
 **Contact.** Use new development games. The three target categories are attacking vs anchoring, anchoring vs racing, and racing vs racing with contact, mover first. Together they contributed about 27% of the parent's measured loss under each referee on the 12,288 matched 12.4 and 12.5 decisions. This is a prioritization signal. Keep those games out of the trainer. Compare a broad contact mix with the same mix upweighting mistakes confirmed by paired internal rollouts. Match starting weights, teacher, seeds, updates and compute budget. Report the three categories, remaining decisions and overall results. Check both trained arms against the parent and each other.
 
@@ -112,6 +122,7 @@ Reserve entire games for training, validation or final testing. Keep all rolls o
 | Centered cube pilot | NeonDojo `local-data/centered-cube-126-01/` with `plan.md`, `report.md` and `study/results.json` | Regression and reproducibility only. The 74 paired rollout roots are part of the 512-game sample. |
 | Live cube histories | NeonDojo `local-data/centered-cube-126-02/` with `histories/manifest.json`, `frozen/manifest.json`, `results.json` and `report.md` | Seal all 512 games, both orientations and legal successors. Game manifest SHA-256 `44f41dac889fc94e6131c4bbc0271e8b6fc42ec9834f449be5acac6289977d24`. Never use for training or model selection. |
 | Live cube repeats | NeonDojo `local-data/centered-cube-126-03/` with `report.md`, `blocks.jsonl` and `results.json` | Three selected roots from 02. Do not pool the repeats with the original sample. |
+| Cross-family and deeper opponents | NeonDojo `local-data/centered-cube-126-07/` with `inputs.json`, `shards.json`, `results.json` and `report.md` | Test only. Seal all 39,040 streams, both seats, reversed boards and successors. Shard manifest SHA-256 `6104f12c1ac7165ffb7a74286cb3ae13396c8ef7edb88520cdab80b77498daa3`. |
 | Snake studies | Frozen 6,000 primary roots and 1,200 additional roots, `freeze.json` | Specialist regression and exclusions |
 | Private matches and disputed cube cases | Local NeonDojo regression library and `local-data/recorded-centered-cube-126/report.md` | Replay and scoring checks only. The archived Jacoby sessions reproduced the saved event IDs with no changed offers. Keep them out of training and strength estimates. |
 
