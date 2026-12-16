@@ -8,7 +8,7 @@ PureTD, [NeonGammon](https://github.com/HendrikReh/neongammon) and [NeonDojo](ht
 
 | ID | Lead | Decision and next step |
 | --- | --- | --- |
-| P0 centered-cube | NeonDojo with PureTD | Keep `stage12-cash` opt-in at 1 ply. [Whole-game results](#whole-game-strength) show a gain against 1-ply TachiAI. The combined 2-ply result remains uncertain. |
+| P0 centered-cube | NeonDojo with PureTD | Keep `stage12-cash` opt-in at 1 ply. [Timing tests](#timing-the-first-cash) favor cashing on average. [Whole-game strength](#whole-game-strength) against the 2-ply mix remains uncertain. |
 | P0 scoring | NeonDojo | Throughout the work, check eligibility, played and best move depth, PR convention and aggregation. Keep standalone play and analysis working without GNUbg. |
 | P0 latency | NeonDojo | **Next.** Profile 4-ply checker search on the idle Mac. Reproduce the slow double threes and verify move and equity parity after optimization. |
 | P1 data | PureTD with both consumers | Register split manifests and exclusions before generating labels. Keep independent games sealed until the policy and exports are frozen. |
@@ -64,9 +64,21 @@ Equal weighting of the two 2-ply opponents gave **+3.05 [−4.15, +10.25]**. Aga
 
 NeonDojo stores the plans, reports and frozen test data in `local-data/centered-cube-126-05/`, `local-data/centered-cube-126-06/` and `local-data/centered-cube-126-07/`. Exclude those games and successors from training and selection. These game points measure a policy change with fixed weights. Continue to score raw checker PR, cube offer PR and network promotion gates separately.
 
+### Timing the first cash
+
+The development study `centered-cube-126-08` found **no systematic cost to cashing** in the positions tested. It used 2,048 new pairs against 2-ply Stage 12. The 1-ply correction offered 90 additional doubles, of which 88 were passed. NeonDojo screened for overlap with earlier positions and successors and selected 64 offers from distinct streams without using the final score.
+
+Measure extra points **per selected offer** from waiting relative to cashing for one point. Each position supplied 72 balanced continuations per policy. The 95% intervals resample complete positions. Keep this analysis separate from whole-game strength and raw checker PR.
+
+- Waiting one turn and returning to `stage12-cash` cost 0.0688 points per offer [0.0241, 0.1155]. Waiting recovered 1,148 points on 724 plays and gave up 1,465 on 399 plays. The remaining 3,485 tied.
+- Continuing with original Stage 12 cost 0.1172 [0.0640, 0.1695]. The separate TachiAI 1-ply rollout comparison favored offering by 0.0804 [0.0633, 0.0983] over waiting.
+- A 2-ply check would defer only two offers. Both averaged one point after a delay. Keep the existing eligibility conditions and the unchanged behavior at greater depths.
+
+**Decision on December 16, 2026. Close the timing investigation.** Waiting led in both 36-roll blocks and the TachiAI check at just two of the 64 positions. In `centered-cube-126-09` each of those two positions received 2,592 fresh continuations per policy. Neither reproduced a gain. One remained uncertain and the other favored cashing, using 97.5% intervals for the two comparisons. TachiAI also favored cashing in 46,656 new paired rollouts at each position. Keep `stage12-cash` opt-in at 1 ply.
+
 ### Experiments to run
 
-**Centered cube.** NeonDojo completed the cross-family test. Keep the deeper offer policy unchanged. Before widening eligibility, use separate development games to study when cashing costs larger wins. Freeze any candidate before a new comparison with deeper opponents. Preserve the three adverse roots, saved scoring checks and unchanged controls for matches, beavers, caps, non-Jacoby play, Snake, races and bearoffs. The idle 4-ply latency check remains next.
+**Centered cube.** NeonDojo completed the cross-family and development timing checks. A future change still needs a frozen policy and new whole games against deeper opponents. Preserve the three adverse roots, saved scoring checks and unchanged controls for matches, beavers, caps, non-Jacoby play, Snake, races and bearoffs. The idle 4-ply latency check remains next.
 
 **Contact.** Use new development games. The three target categories are attacking vs anchoring, anchoring vs racing, and racing vs racing with contact, mover first. Together they contributed about 27% of the parent's measured loss under each referee on the 12,288 matched 12.4 and 12.5 decisions. This is a prioritization signal. Keep those games out of the trainer. Compare a broad contact mix with the same mix upweighting mistakes confirmed by paired internal rollouts. Match starting weights, teacher, seeds, updates and compute budget. Report the three categories, remaining decisions and overall results. Check both trained arms against the parent and each other.
 
@@ -123,6 +135,8 @@ Reserve entire games for training, validation or final testing. Keep all rolls o
 | Live cube histories | NeonDojo `local-data/centered-cube-126-02/` with `histories/manifest.json`, `frozen/manifest.json`, `results.json` and `report.md` | Seal all 512 games, both orientations and legal successors. Game manifest SHA-256 `44f41dac889fc94e6131c4bbc0271e8b6fc42ec9834f449be5acac6289977d24`. Never use for training or model selection. |
 | Live cube repeats | NeonDojo `local-data/centered-cube-126-03/` with `report.md`, `blocks.jsonl` and `results.json` | Three selected roots from 02. Do not pool the repeats with the original sample. |
 | Cross-family and deeper opponents | NeonDojo `local-data/centered-cube-126-07/` with `inputs.json`, `shards.json`, `results.json` and `report.md` | Test only. Seal all 39,040 streams, both seats, reversed boards and successors. Shard manifest SHA-256 `6104f12c1ac7165ffb7a74286cb3ae13396c8ef7edb88520cdab80b77498daa3`. |
+| Centered cash timing | NeonDojo `local-data/centered-cube-126-08/` with `selection.json`, `rollouts.json`, `results.json` and `report.md` | Development only. Exclude all 1,024 streams, both orientations and legal successors from training and qualification. Selection SHA-256 `c772b7f1bec2efab2159fd21df5e365efa548d0e35312cfbac7f23ae4e9e66d6`. |
+| Timing repeats | NeonDojo `local-data/centered-cube-126-09/` with `batches.json`, `results.json` and `report.md` | Two selected development positions from 08. Keep the same exclusions. Never pool the initial and repeat trials. Batch manifest SHA-256 `42d9da1a9d634e2985297a0a2a2d2bb94fb9914dac9e53cec0191d3c528389a6`. |
 | Snake studies | Frozen 6,000 primary roots and 1,200 additional roots, `freeze.json` | Specialist regression and exclusions |
 | Private matches and disputed cube cases | Local NeonDojo regression library and `local-data/recorded-centered-cube-126/report.md` | Replay and scoring checks only. The archived Jacoby sessions reproduced the saved event IDs with no changed offers. Keep them out of training and strength estimates. |
 
