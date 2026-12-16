@@ -44,9 +44,19 @@ prior SOFA context is relevant, or the work produces reusable guidance.
 - Briefly mention useful SOFA activity or whether the work produced
   knowledge worth contributing.
 
+## NeonGammonSuite training
+
+Before planning training, generating labels, changing routing, comparing engines or qualifying a model, read the [shared roadmap and experiment register](experiments/suite/README.md). Set `SUITE_PURETD="$PWD"` at this checkout’s root.
+
+1. Run `python3 "$SUITE_PURETD/tools/suite_queue.py" status`. Check previous results and running jobs, including XG and the dashboard. Reuse existing evidence. Record one owner, run ID, frozen splits, baseline hashes, budget and stopping rule before launch.
+2. Use `reserve` with the plan before a heavy job on the shared Mac. Start only after a successful reservation. Run one such job at a time across all three repositories. Reserve latency separately on an idle machine.
+3. Exclude test games from training and model selection, including test roots and all legal successors in both orientations. Report the referee, actual depth, units, denominator and uncertainty. After workers stop, use `finish` with the decision and report, including interrupted or negative results. Record reviewed outcomes in PureTD’s register.
+
+Use this repository for the shared networks, catalogue and [screening gates](docs/evaluation-and-gates.md). Check centered Jacoby cube behavior against NeonDojo before changing money weights. For checker training, compare targeted contact weighting with a matched broad-contact control and the pinned parent. Follow the register for the current order of work.
+
 ## NeonGammon Stage 12 in NeonDojo
 
-- Train the shared Prob5 and cubeful money networks here. On the shared Mac mini, prioritize one training run at a time and measure latency separately. Keep NeonGammon’s Snake routing, 4-ply checker search, special cube rules and difficulty presets in [NeonDojo](https://github.com/HendrikReh/neondojo/blob/main/docs/neongammon-native.md#experimental-stage-12). PureTD’s native ply limits still apply to its own engine.
+- Train Prob5 and cubeful money networks separately. Keep NeonGammon’s Snake routing, 4-ply checker search, special cube rules and difficulty presets in [NeonDojo](https://github.com/HendrikReh/neondojo/blob/main/docs/neongammon-native.md#experimental-stage-12). PureTD’s native ply limits still apply to its own engine.
 - Run the [PureTD evaluation gates](docs/evaluation-and-gates.md) for candidates. For the [Stage 12 comparison](https://github.com/HendrikReh/neondojo/blob/main/docs/neongammon-native.md#reproduce-the-stage-12-comparison), reserve independent games and report raw checker PR with uncertainty. The 0.6–0.8 target uses native 0-ply without cube or bearoff lookup. Report cubeful performance separately.
 - Follow the [export steps](README.md#puretd-in-neondojo-and-neongammon-stage-12) for the pinned 5L-Wide pair. Record candidate checkpoint, training revision and export digests separately. Stage 12 checks [pinned hashes](https://github.com/HendrikReh/neondojo/blob/main/tools/puretd/assets.sha256). Adopting a candidate requires explicit validation and a pin update in NeonDojo. Preserve the shared assets during experiments.
 

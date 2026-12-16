@@ -21,7 +21,7 @@ Jump straight to the guide built for your workflow — browse the online **[Pure
 | If you are a… | Start with | Also useful |
 |---|---|---|
 | **New User** setting up PureTD | **[Getting Started](docs/getting-started.md)** | [Control Room Web App](docs/dashboard.md) |
-| **Data Scientist / ML Researcher** training or distilling models | **[Training Guide](docs/training-guide.md)** · **[Grandmaster Roadmap](docs/grandmaster-roadmap.md)** | [Control Room](docs/dashboard.md) · [Paper Experiments](EXPERIMENTS.md) · [4L Retraining Recipe](experiments/retraining/README.md) |
+| **Data Scientist / ML Researcher** training or distilling models | **[NeonGammonSuite roadmap](experiments/suite/README.md)** · **[Training Guide](docs/training-guide.md)** | [Control Room](docs/dashboard.md) · [Paper Experiments](EXPERIMENTS.md) · [4L Retraining Recipe](experiments/retraining/README.md) |
 | **Tester / QA & Benchmark Engineer** verifying parity or strength | **[Testing, Parity & QA Guide](docs/testing-guide.md)** · **[Evaluation & Promotion Gates](docs/evaluation-and-gates.md)** | [H2H & VR Methodology](experiments/head_to_head/README.md) · [Third-Party Opponents](third_party_opponents/README.md) |
 | **Developer / Contributor** working on Python, C, or Rust code | **[Developer & Architecture Guide](docs/developer-guide.md)** | [C API Reference](c_api/README.md) · [Rust Engine Plan](experiments/rust_nply/PLAN.md) · [Changelog](CHANGELOG.md) |
 | **App Integrator / Embedder** shipping PureTD in an app (e.g. NeonDojo) | **[Integration & Embedding Guide](docs/integration-guide.md)** | [PyO3 Harness (`puretd_rs`)](rust/puretd-py/README.md) · [C API Reference](c_api/README.md) |
@@ -89,6 +89,12 @@ python play_models.py --model1 best_models/cubeful_money_512_512_256_256.pt \
 > **Quick verification:** Run `.venv/bin/pytest` (Python default tier) and `cargo test --release --manifest-path rust/Cargo.toml` (Rust engine & parity suite). See **[Testing, Parity & QA Guide](docs/testing-guide.md)** for full and targeted test tiers.
 
 ---
+
+## NeonGammonSuite training
+
+PureTD maintains the [shared roadmap and experiment register](experiments/suite/README.md). Start there before scheduling a run. PureTD trains separate Prob5 and cubeful money networks. [NeonGammon](https://github.com/HendrikReh/neongammon) supplies the Stage 11R reference and specialists. [NeonDojo](https://github.com/HendrikReh/neondojo) validates routing, search, scoring and releases.
+
+On the shared Mac, check `python3 tools/suite_queue.py status` and [reserve one heavy job](experiments/suite/README.md#reserve-the-mac) across all three repositories, including dashboard jobs. Record the report and decision before handing off. A successful training run produces a candidate for [independent evaluation](docs/evaluation-and-gates.md).
 
 ## PureTD in NeonDojo and NeonGammon Stage 12
 
@@ -181,6 +187,8 @@ See **[Developer & Architecture Guide](docs/developer-guide.md#2-repository-layo
 ---
 
 ## Roadmap Highlights
+
+Follow the [suite priorities](experiments/suite/README.md#work-in-priority-order) when selecting from these longer-term research directions.
 
 - Extend direct self-play RL training to match play (work in progress on upstream branch `matchplay`)
 - Use the [Grandmaster pilot results](experiments/grandmaster/RESULTS.md) and [matched training protocol](experiments/grandmaster/README.md) to screen changes before scaling training
