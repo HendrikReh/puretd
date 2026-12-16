@@ -108,7 +108,7 @@ Check the four files against [NeonDojo’s SHA-256 manifest](https://github.com/
 
 The [Stage 12 target](https://github.com/HendrikReh/neondojo/blob/main/docs/neongammon-native.md#reproduce-the-stage-12-comparison) is **0.6–0.8 PR** on independent raw checker decisions. That is PureTD **0-ply** and NeonDojo **1-ply**. The 4L cubeful XG++ result above uses a different model and protocol.
 
-The [Stage 12.2 contact experiment](experiments/grandmaster/STAGE122.md) trains a separate candidate for five frequent contact categories. It uses a development split from NeonDojo and keeps the independent test games outside the trainer. The [Stage 12.3 priming specialist](experiments/grandmaster/STAGE122.md#stage-123-priming-specialist) uses a separate schedule for priming against an attacking opponent.
+The [Stage 12.2 contact experiment](experiments/grandmaster/STAGE122.md) trains a separate candidate for five frequent contact categories. It uses a development split from NeonDojo and keeps the independent test games outside the trainer. The [Stage 12.3 priming specialist](experiments/grandmaster/STAGE122.md#stage-123-priming-specialist) uses a separate schedule for priming against an attacking opponent. [Stage 12.4](experiments/grandmaster/STAGE124.md) distils move rankings and next-roller probabilities across all 16 ordinary contact categories using MLX. [Stage 12.5](experiments/grandmaster/STAGE125.md) tests targeted retraining from the sealed Stage 12.4 checkpoint.
 
 ## Capabilities at a Glance
 
