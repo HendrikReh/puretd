@@ -10,9 +10,9 @@ PureTD, [NeonGammon](https://github.com/HendrikReh/neongammon) and [NeonDojo](ht
 | --- | --- | --- |
 | P0 centered-cube | NeonDojo with PureTD | Keep `stage12-cash` opt-in at 1 ply. [Timing tests](#timing-the-first-cash) favor cashing on average. [Whole-game strength](#whole-game-strength) against the 2-ply mix remains uncertain. |
 | P0 scoring | NeonDojo | Throughout the work, check eligibility, played and best move depth, PR convention and aggregation. Keep standalone play and analysis working without GNUbg. |
-| P0 latency | NeonDojo | **Next.** Profile 4-ply checker search on the idle Mac. Reproduce the slow double threes and verify move and equity parity after optimization. |
-| P1 data | PureTD with both consumers | Register split manifests and exclusions before generating labels. Keep independent games sealed until the policy and exports are frozen. |
-| P1 contact | PureTD | Defer new weight training until the cube and latency reviews. Then compare targeted weighting, matched broad contact and the original parent. |
+| P0 latency | NeonDojo | [4-ply review](#four-ply-checker-latency) completed. Review the grouped evaluation for integration. Keep double threes as a regression case. |
+| P1 data | PureTD with both consumers | **Next.** Register split manifests and exclusions before generating labels. Keep independent games sealed until the policy and exports are frozen. |
+| P1 contact | PureTD | After the split review, compare targeted weighting, matched broad contact and the original parent. |
 | P2 snake | NeonGammon with NeonDojo | Keep narrow routing offline. Check prime holders with the opponent on the bar and transfer to search before considering a new specialist. |
 | P2 money | PureTD | Open a separate cubeful pilot only for a confirmed residual model error after the P0 checks. |
 | P3 transfer | NeonDojo with both engines | Test search, rollouts, difficulty and idle latency. Record a separate adoption decision for each consumer. |
@@ -24,7 +24,7 @@ PureTD, [NeonGammon](https://github.com/HendrikReh/neongammon) and [NeonDojo](ht
 - **Contact.** XG graded all 1,280 exported decisions. Across 19,125 turns including agreements, 12.5 lost +0.0201 PR [+0.0064, +0.0351] against Stage 12. The two newer contact policies agreed throughout. Keep their results for comparison and exclusions.
 - **Checker strength.** On 38,343 eligible decisions in 1,024 fresh games, Stage 12.6 matched Stage 12 on every move and scored 0.6621 PR [0.6313, 0.6933] against GNUbg 2-ply. On the same 2,048 sampled decisions GNUbg gave 0.7142 and TachiAI gave 1.3051. The target depends on the referee.
 - **Snake.** The rule uses Prob5 only on Snake roots with the opponent alone on the bar. All 278 long cubeless TachiAI comparisons finished. Across 200 synthetic bar roots the difference was −21.56 PR [−25.32, −17.88]. On 200 prime holders it was +0.65 [−0.75, +2.30], versus +6.19 [+1.77, +10.51] for the older broad selector. The separate 500,000-game Stage 11R screen found six non-forced Snake choices, all with empty bars. Neither natural sample establishes a gain.
-- **Speed.** Original Stage 12 took a median 4.180 s at 4-ply on 16 game roots with four threads. Double threes on `cN8OAFBsm6kAIg` took 75.579 s and 37.424 s on repeat with 213 legal plays. Preserve this case and measure a larger sample before estimating tail latency.
+- **Speed.** Original Stage 12 took a median 4.180 s at 4 ply on 16 game roots with four threads. Double threes on `cN8OAFBsm6kAIg` took 75.579 s and 37.424 s on repeat with 213 legal plays. The [paired follow-up](#four-ply-checker-latency) reproduced the long search.
 
 ### Centered cube pilot
 
@@ -76,9 +76,17 @@ Measure extra points **per selected offer** from waiting relative to cashing for
 
 **Decision on December 16, 2026. Close the timing investigation.** Waiting led in both 36-roll blocks and the TachiAI check at just two of the 64 positions. In `centered-cube-126-09` each of those two positions received 2,592 fresh continuations per policy. Neither reproduced a gain. One remained uncertain and the other favored cashing, using 97.5% intervals for the two comparisons. TachiAI also favored cashing in 46,656 new paired rollouts at each position. Keep `stage12-cash` opt-in at 1 ply.
 
+### Four-ply checker latency
+
+On December 16, 2026 NeonDojo profiled the original opt-in Stage 12 on the idle M4 Pro with four threads. Keep the candidate that groups distinct boards at the last checker decision and batches probability evaluations after resolving ties. Leave Stage 11R as the default. The 1-ply cash rule, network exports and standalone PureTD are unchanged.
+
+- In 32 distinct ordinary games, total 4-ply checker time fell from 182.200 to 166.896 s, a reduction of 8.40% [6.67%, 9.82%]. Excluding double threes leaves 7.72% [6.39%, 9.28%]. Intervals resample paired game positions 10,000 times. Eight Snake controls and the cube timings showed no clear speed change.
+- All 1,115 ranked plays and all 40 cube results matched bit for bit in uncapped centered Jacoby play without beavers. Three fresh-process repeats of double threes moved from 37.313–38.434 to 33.400–34.371 s. Only one pair enters the aggregate. Peak process memory rose from 92.19 to 98.70 MiB.
+- NeonDojo archived the interrupted first attempt in `local-data/stage12-latency-01/` and the completed run in `local-data/stage12-latency-02/report.md` (SHA-256 `2e777ee0af3b9b3e5f82c3cbd08a75ed7efd4d23c3843ec0bd1210106d708660`). Reuse the frozen cases only for performance and regression checks. Check more high-branching rolls and sustained analysis before drawing conclusions about worst-case latency.
+
 ### Experiments to run
 
-**Centered cube.** NeonDojo completed the cross-family and development timing checks. A future change still needs a frozen policy and new whole games against deeper opponents. Preserve the three adverse roots, saved scoring checks and unchanged controls for matches, beavers, caps, non-Jacoby play, Snake, races and bearoffs. The idle 4-ply latency check remains next.
+**Centered cube.** NeonDojo completed the cross-family and development timing checks. A future change still needs a frozen policy and new whole games against deeper opponents. Preserve the three adverse roots, saved scoring checks and unchanged controls for matches, beavers, caps, non-Jacoby play, Snake, races and bearoffs.
 
 **Contact.** Use new development games. The three target categories are attacking vs anchoring, anchoring vs racing, and racing vs racing with contact, mover first. Together they contributed about 27% of the parent's measured loss under each referee on the 12,288 matched 12.4 and 12.5 decisions. This is a prioritization signal. Keep those games out of the trainer. Compare a broad contact mix with the same mix upweighting mistakes confirmed by paired internal rollouts. Match starting weights, teacher, seeds, updates and compute budget. Report the three categories, remaining decisions and overall results. Check both trained arms against the parent and each other.
 
