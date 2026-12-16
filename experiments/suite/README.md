@@ -93,7 +93,9 @@ Reserve entire games for training, validation or final testing. Keep all rolls o
 | 12.6 cube data | Same archive, `cube-test/results.json`, `money-holdout/cases.json`, `money-holdout-deep/results.json`, `cube-audit.json` | Frozen hypothetical roots. Exclude all source games from new validation and training. |
 | Centered cube pilot | NeonDojo `local-data/centered-cube-126-01/` with `plan.md`, `report.md` and `study/results.json` | Regression and reproducibility only. The 74 paired rollout roots are part of the 512-game sample. |
 | Snake studies | Frozen 6,000 primary roots and 1,200 additional roots, `freeze.json` | Specialist regression and exclusions |
-| Private matches and disputed cube cases | Local NeonDojo regression library | Scoring and integration checks only |
+| Private matches and disputed cube cases | Local NeonDojo regression library and `local-data/recorded-centered-cube-126/report.md` | Replay and scoring checks only. The archived Jacoby sessions reproduced the saved event IDs with no changed offers. Keep them out of training and strength estimates. |
+
+The same NeonDojo SGF replay reproduced all 40 offer changes in the 512 engine games from `centered-cube-126-02`. It checked 6,689 centered decisions and 4,467 owned controls at two against the frozen action sequence. This verifies import and ownership handling on the existing sample. Count the games once. Keep the bot and analysis recommendations under review before adoption.
 
 For each new bank add its ID, purpose, source, split manifest digest, exclusions and location to the local record. Add a safe reference here for reusable collections. Keep private games, per-position scores, XG files, credentials, weights and raw banks out of Git. GNUbg can supply offline labels. Keep TachiAI and XG grades outside training and identify any teacher used again as a referee.
 
