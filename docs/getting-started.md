@@ -1,8 +1,8 @@
 # Getting Started with PureTD
 
-This guide gets PureTD installed, compiled, and running on an Apple Silicon Mac (M1/M2/M3/M4; timings assume a Mac mini M4 Pro with 10P + 4E cores and 64 GB RAM) in under 5 minutes, with a quick Linux/x86-64/CUDA note at the end.
-
-> **Looking for a deeper role-specific guide?** Browse the **[Documentation Hub](README.md)** for the [Training Guide](training-guide.md) (data scientists), [Testing & QA Guide](testing-guide.md) (testers), [Developer Guide](developer-guide.md) (contributors), or [Integration Guide](integration-guide.md) (app embedders).
+Build PureTD on an Apple Silicon Mac, check the installation with a series of games
+and train a small network from scratch. Run the commands from the repository root.
+The timing examples use a Mac mini M4 Pro with 64 GB of memory.
 
 ## Table of Contents
 
@@ -11,7 +11,7 @@ This guide gets PureTD installed, compiled, and running on an Apple Silicon Mac 
 3. [Smoke-Test Play & Your First 2-Minute Training Run](#3-smoke-test-play--your-first-2-minute-training-run)
 4. [Reading the Training Output](#4-reading-the-training-output)
 5. [Launching the Live Control Room Web App](#5-launching-the-live-control-room-web-app)
-6. [Linux / x86-64 / CUDA Quick Setup](#6-linux--x86-64--cuda-quick-setup)
+6. [Inspect the checkpoint](#6-inspect-the-checkpoint)
 7. [Common Issues & Quick Fixes](#7-common-issues--quick-fixes)
 
 ---
@@ -21,13 +21,13 @@ This guide gets PureTD installed, compiled, and running on an Apple Silicon Mac 
 1. **Apple Silicon Mac (`arm64`)** running macOS.
 2. **Xcode Command Line Tools** (`xcode-select --install`) for Clang.
 3. **Rust toolchain** (`cargo` / `rustc` via [rustup.rs](https://rustup.rs/)).
-4. **`uv`** (`brew install uv`) or Python `3.10–3.14`.
+4. **Python 3** and **`uv`** (`brew install uv`) for the commands below.
 
 ---
 
 ## 2. One-Time Environment Setup (Apple Silicon)
 
-Run these commands once from the repository root:
+Create a local environment and build the native components.
 
 ```bash
 # 1. Create the Python virtual environment with PyTorch, NumPy, MLX, and pytest
@@ -50,11 +50,10 @@ cargo build --release --manifest-path rust/Cargo.toml -p puretd-search --example
 .venv/bin/pytest -v tests/test_apple_silicon_pipeline.py tests/test_gm_tooling.py
 ```
 
-When the tests pass, your Mac has:
-- **`neon` & `cblas` C-API collectors (ABI v7):** `neon` delivers `41×–74×` faster 0-ULP self-play than scalar `ref` (auto-selected on `arm64`), and `cblas` accelerates wide `768`/`1024` batches via Apple Accelerate AMX/SME,
-- **In-process threaded collection** (`puretd/training/threaded_collect.py`, sharing one `Arc<Model>` in M4 Pro's 16 MiB P-cluster L2 cache),
-- **Compiled MLX Metal GPU training** (`--device mlx`), and
-- **Native Rust 2-ply / 3-ply-cube / 14-core VR rollout engine** (`rust/puretd-search`).
+The tests check the Apple Silicon training pipeline and its tools. For a first
+run, use the CPU example below. See the [training guide](training-guide.md)
+for larger networks and MLX, or the [integration guide](integration-guide.md)
+to use the Rust analysis engine.
 
 ---
 
@@ -62,7 +61,7 @@ When the tests pass, your Mac has:
 
 ### A. Quick 15-Second Model-vs-Model Evaluation
 
-Play the experimental 5L cubeful model against the production 4L model for 500 paired-dice games using the native `neon` C API:
+Play 500 paired-dice games with the experimental five-layer model and the four-layer baseline.
 
 ```bash
 .venv/bin/python play_models.py --game-mode cubeful-money --jacoby --paired-dice \
@@ -73,7 +72,11 @@ Play the experimental 5L cubeful model against the production 4L model for 500 p
 
 ### B. Your First 2-Minute Training Run
 
-Before running multi-hour production jobs, train a tiny 1-layer `[80]` DMP network from random weights and watch it climb past 95% win rate against a random player in ~30 seconds:
+Start with a single hidden layer of 80 units. In double match point (DMP)
+play, either player wins the match by winning this game. The network learns
+to estimate the chance of winning. The command records progress in
+`logs/first_dmp.jsonl`. After an interruption, repeat the command to resume
+from `working_models/my_first_dmp.pt.resume.pt` if that file exists.
 
 ```bash
 mkdir -p working_models logs
@@ -96,12 +99,6 @@ BG_ROUND_TIMING=1 .venv/bin/python train_batch.py \
 ```
 
 > **Tip:** For tiny `[80]` networks, `--device cpu` (~0.18 s/round) beats GPU launch overhead. Switch to **`--device mlx`** for all 4-layer and 5-layer models (`5.6×` faster training steps on wide 5L nets).
-
-Inspect the trained checkpoint:
-
-```bash
-.venv/bin/python tools/describe_model.py working_models/my_first_dmp.pt
-```
 
 ---
 
@@ -139,20 +136,18 @@ See the **[Grandmaster Control Room Guide](dashboard.md)** for a full walkthroug
 
 ---
 
-## 6. Linux / x86-64 / CUDA Quick Setup
+## 6. Inspect the checkpoint
 
-Upstream PureTD scripts and the AVX2/AVX-512 `simd` C API continue to run on Linux / x86-64:
+After training finishes, check the model from step 3. If the file already
+existed, use the new filename printed by the training command.
 
 ```bash
-python3 -m venv .venv        # Python 3.10–3.13 (required for gnubg-nn wheels)
-. .venv/bin/activate
-pip install -r requirements.txt
-bash c_api/build.sh ref simd
-
-# Evaluate 4L cubeful vs GNU Backgammon 1.08
-python play_models.py --model1 best_models/cubeful_money_512_512_256_256.pt \
-  --model2 gnubg-ext --plies 0 --games 1000 --game-mode cubeful-money --jacoby
+.venv/bin/python tools/describe_model.py working_models/my_first_dmp.pt
 ```
+
+Look for one hidden layer with 80 units, matching `--hidden 80`.
+See [model families and ply numbering](training-guide.md#2-model-families--ply-numbering)
+before comparing the network with a money or match model.
 
 ---
 

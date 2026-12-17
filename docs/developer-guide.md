@@ -55,7 +55,7 @@ flowchart TD
 ### Platform Scope & Portability
 
 - **Primary target (`HendrikReh/puretd`):** Apple Silicon macOS (`arm64`, tuned for M4 Pro: 10P + 4E cores, 16 MiB P-L2, 4 MiB E-L2, 64 GB unified memory) with Rust NEON (`puretd-nn` / `neon`), Apple Accelerate AMX/SME (`cblas`), in-process threaded C collection, and compiled MLX Metal GPU training (`--device mlx`).
-- **Upstream compatibility:** Keep upstream Linux/x86-64 Python training, AVX2/AVX-512 `simd` C-API kernels, `PORTABLE=1` builds, and non-Rust `pytest` suites green. Keep `rust/puretd-py` excluded from `rust/Cargo.toml` workspace members and guard Python bindings with `pytest.importorskip("puretd_rs")`.
+- **Python bindings.** Keep `rust/puretd-py` excluded from `rust/Cargo.toml` workspace members and guard Python bindings with `pytest.importorskip("puretd_rs")`.
 
 ---
 
@@ -131,16 +131,12 @@ cargo build --release --manifest-path rust/Cargo.toml --examples
 (cd rust/puretd-py && maturin develop --release)
 ```
 
-### Linux / x86-64 & Portable Builds
+### Builds for other Apple Silicon Macs
+
+Set `PORTABLE=1` to omit CPU tuning specific to the build Mac.
 
 ```bash
-python3 -m venv .venv        # Python 3.10–3.13 for gnubg-nn compatibility
-. .venv/bin/activate
-pip install -r requirements.txt
-
-bash c_api/build.sh ref simd torch     # x86-64 AVX2/AVX-512 + libtorch
-PORTABLE=1 bash c_api/build.sh ref simd # omit native CPU tuning (-march/-mcpu=native)
-bash c_engine/build_unix.sh
+PORTABLE=1 bash c_api/build.sh neon cblas ref
 ```
 
 > **Git worktrees:** When working in a worktree, run every read, edit, build, and test inside the worktree path so `.so` libraries and `rust/target/` stay isolated from the main checkout.

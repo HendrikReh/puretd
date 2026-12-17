@@ -1,6 +1,6 @@
 [project]
-site_name = "PureTD Documentation"
-site_description = "Self-play reinforcement learning backgammon engine, Apple Silicon Rust analysis suite, and Grandmaster Control Room."
+site_name = "PureTD"
+site_description = "Train a backgammon network through self-play, evaluate checkpoints and embed the PureTD engine on Apple Silicon."
 site_url = "https://hendrikreh.github.io/puretd/"
 repo_url = "https://github.com/HendrikReh/puretd"
 repo_name = "HendrikReh/puretd"
@@ -11,26 +11,28 @@ docs_dir = "docs"
 site_dir = "site"
 use_directory_urls = true
 
+extra_css = ["assets/handbook.css"]
+
 nav = [
-  { "NeonDojo manual" = "https://hendrikreh.github.io/neondojo/" },
-  { "NeonGammon manual" = "https://hendrikreh.github.io/neongammon/" },
-  { "PureTD manual" = "README.md" },
-  { "New Users" = [
+  { "Home" = "README.md" },
+  { "Get started" = [
     { "Getting Started" = "getting-started.md" },
     { "Grandmaster Control Room" = "dashboard.md" },
   ] },
-  { "Data Scientists & Researchers" = [
+  { "Training" = [
     { "Training Guide" = "training-guide.md" },
     { "Grandmaster Roadmap" = "grandmaster-roadmap.md" },
   ] },
-  { "Testers & QA" = [
+  { "Evaluation" = [
     { "Testing, Parity & QA Guide" = "testing-guide.md" },
     { "Evaluation & Promotion Gates" = "evaluation-and-gates.md" },
   ] },
-  { "Developers & Integrators" = [
+  { "Development" = [
     { "Developer & Architecture Guide" = "developer-guide.md" },
     { "Integration & Embedding Guide" = "integration-guide.md" },
   ] },
+  { "NeonDojo" = "https://hendrikreh.github.io/neondojo/" },
+  { "NeonGammon" = "https://hendrikreh.github.io/neongammon/" },
 ]
 
 [project.validation]
@@ -40,9 +42,11 @@ invalid_link_anchors = true
 [project.theme]
 variant = "classic"
 custom_dir = "docs-theme"
+font = false
 logo = "assets/puretd-logo.svg"
 favicon = "assets/puretd-logo.svg"
 features = [
+  "navigation.tabs",
   "navigation.sections",
   "navigation.top",
   "navigation.footer",
@@ -86,3 +90,6 @@ toc.slugify.kwds.case = "lower"
 name = "mermaid"
 class = "mermaid"
 format = "pymdownx.superfences.fence_code_format"
+
+[project.extra]
+social_image = "assets/github-social-preview.png"

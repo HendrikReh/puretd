@@ -33,7 +33,8 @@ Before running external benchmarks against GNU Backgammon `1.08.003` or Rust mul
   --pairs 20 --workers 14 --chunk-pairs 2 --out logs/vr_sanity_20p.npz
 ```
 
-> **Apple Silicon Threading Rule:**
+> **Apple Silicon Threading Rule**
+>
 > - **0-ply VR (`--backend neon` or `--backend cblas`, model-vs-model):** Runs in-process via `_ThreadedNeonRunner` sharing one `Arc<Model>` / `cblas_weights` in L2. Use `.venv/bin/python` with `--workers 14` (`4L` `neon`) or `--workers 10` (`5L+` / `cblas`).
 > - **Multi-ply VR (`--backend rust`, Rust-vs-Rust):** Runs in-process via `puretd_rs.play_batch_vr(..., threads=workers)` sharing one `Arc<Model>` in L2. For mixed/external opponents (`gnubg-ext`), `variance.py` spawns worker processes, so keep `--workers 10 --rust-threads 1 --rust-cache-mb 16` to prevent process × thread oversubscription.
 
@@ -53,6 +54,7 @@ With luck-adjusted paired dice (`variance.py`, `β = 1`, fixed 4L reference net)
 | **Prob5 2p vs 1p/2p (`rust`)** | `~57 mEq` | `1k pairs`: **`±3.5 mEq` (~23 m)** | `3k pairs`: **`±2.0 mEq` (~68 m)** | — | — |
 
 On every VR run, check two health invariants:
+
 - `|luck_centering.pair_z| < 3.0` (unbiased luck control variate), and
 - `games_over_128 == 0` (no runaway cube explosions).
 
