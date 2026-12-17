@@ -12,12 +12,14 @@ PureTD, [NeonGammon](https://github.com/HendrikReh/neongammon) and [NeonDojo](ht
 | P0 scoring | NeonDojo | Throughout the work, check eligibility, played and best move depth, PR convention and aggregation. Keep standalone play and analysis working without GNUbg. |
 | P0 latency | NeonDojo | [Grouped evaluation](#four-ply-checker-latency) merged in [NeonDojo #769](https://github.com/HendrikReh/neondojo/pull/769). Keep double threes as a regression case. |
 | P1 data | PureTD with both consumers | [Shared contact games](#shared-contact-games) frozen and audited. The 3,072 test games have been opened for the frozen comparison. Keep them out of training, model selection and any future fresh test. |
-| P1 contact | PureTD | [Both candidates stopped at Tier 1](suite-contact-evaluation-01.md). Retain the parent. Any new experiment needs a new development hypothesis and a fresh independent test. |
+| P1 contact | PureTD | [Keep the parent](suite-contact-diagnosis-01.md). [Contact 02](suite-contact-02.md) is proposed. Rebuild exclusions before fresh splits. No training is running for this proposal. |
 | P2 snake | NeonGammon with NeonDojo | Keep narrow routing offline. Check prime holders with the opponent on the bar and transfer to search before considering a new specialist. |
 | P2 money | PureTD | Open a separate cubeful pilot only for a confirmed residual model error after the P0 checks. |
 | P3 transfer | NeonDojo with both engines | Test search, rollouts, difficulty and idle latency. Record a separate adoption decision for each consumer. |
 
 ### Decisions already made
+
+**December 17, 2026. Contact diagnosis completed.** [The replay and paired continuations](suite-contact-diagnosis-01.md) reconstructed the original scores. Restricting the candidates to ordinary contact still missed the gate. Across eight additional paired continuations per change, gains and regressions largely canceled. Adjusted estimates were −0.038 [−0.407, +0.331] mEq/game for broad and −0.055 [−0.425, +0.314] for targeted. The three diagnostic reservations closed with `stop`. These are retrospective estimates on the original positions. Keep the parent and current routing.
 
 **December 17, 2026. Sealed comparison and direct games completed.** [The frozen evaluation](suite-contact-evaluation-01.md) found a targeted-minus-broad difference of +0.00024 PR [−0.00237, +0.00290] on 59,105 GNUbg decisions. The independent TachiAI control did not resolve either candidate's advantage over the parent. Across 5,000 dice pairs per arm, adjusted gains were −0.372 [−1.234, +0.490] mEq/game for broad and −0.202 [−1.067, +0.663] for targeted. Both stop. Keep the parent and the Stage 11R default. The private reports and their digests are in the [audit trail](suite-contact-evaluation-01.md#audit-trail).
 
@@ -128,7 +130,7 @@ Give the teacher only `train.jsonl` for fitting and `valid.jsonl` for selection.
 
 **Centered cube.** NeonDojo completed the cross-family and development timing checks. A future change still needs a frozen policy and new whole games against deeper opponents. Preserve the three adverse roots, saved scoring checks and unchanged controls for matches, beavers, caps, non-Jacoby play, Snake, races and bearoffs.
 
-**Contact.** The [matched experiment](suite-contact-01.md) and [independent checks](suite-contact-evaluation-01.md) are complete. Neither candidate qualified for further promotion tests. Keep all positions from the opened comparison and the direct dice streams on the exclusion list.
+**Contact.** The [matched experiment](suite-contact-01.md) and [independent checks](suite-contact-evaluation-01.md) are complete. Neither candidate qualified for further promotion tests. [Contact 02](suite-contact-02.md) would compare uniform ranking with 15% of the weight assigned to training choices confirmed by paired parent play. Use new development games, identical compute and a fixed final epoch. Keep the fresh checker test sealed unless a development arm clears the direct strength screen.
 
 **December 17, 2026. Completed reservations.** Owner `codex/suite-contact-labels` ran `suite-contact-labels-01` with plan SHA-256 `7111ea08dbddc083fb8ac7152211e5c514ac42e353aa7c972d2608cd7adf66c5`. After verification, `codex/suite-contact-fit` ran `suite-contact-fit-01` with plan SHA-256 `88580ca8b8d604b98253ea29ef57317677d8659a84353888fe5665a245957be3`. Both reservations closed with `continue`. The queue records the absolute report paths. Keep all artifacts in the owning worktree until archived.
 
@@ -178,7 +180,8 @@ Reserve entire games for training, validation or final testing. Keep all rolls o
 
 | Protected collection | Local reference | Allowed use |
 | --- | --- | --- |
-| [Shared contact games](suite-contact-splits-01.json) | PureTD `logs/suite-contact-splits-01/bank/manifest.json` and NeonDojo `local-data/suite-contact-splits-01/report.md` | Development files for the two contact arms. Seal `sealed/test.jsonl` and reserve all raw games against later banks. |
+| [Shared contact games](suite-contact-splits-01.json) | PureTD `logs/suite-contact-splits-01/bank/manifest.json` and NeonDojo `local-data/suite-contact-splits-01/report.md` | Test opened for Contact 01. Reserve all 7,808 raw games and successors against later banks. |
+| [Contact 01 direct games and diagnosis](suite-contact-diagnosis-01.md#audit-trail) | PureTD `logs/suite-contact-{replay,continuation}-01/roots.bin` and `logs/suite-contact-diagnosis-01/` | Exclude all original and repeated streams, both orientations and every legal successor. Reuse for auditing only. |
 | Earlier games and specialists through 12.3 | [12.4 exclusion archive](https://github.com/HendrikReh/neondojo/blob/main/tools/neongammon/stage124_prepare.py) with `reserved/history.json` and `reserved/blocked.bin` | Verify inherited exclusions before adding new games |
 | [12.4 games](https://github.com/HendrikReh/neondojo/blob/main/docs/development/stage124.md) | `splits/test.jsonl`, digest in `evaluation/results.json` | Historical comparisons and exclusions |
 | [12.5 games and XG](https://github.com/HendrikReh/neondojo/blob/main/docs/development/stage125.md) | `test/manifest.json`, `xg/results.json` | Historical paired differences and exclusions |

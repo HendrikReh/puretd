@@ -1,0 +1,106 @@
+{
+  "protocol": "suite-contact-02",
+  "status": "proposed",
+  "date": "2026-12-17",
+  "owner": "PureTD",
+  "base": "05cd428d4d990c77c8a12b5491a8971deacb568d",
+  "previous_protocol_sha256": "bb1244cd5971bdf665c1ebcfee8f1489f4046ed7152b2d0f26e8707fd024e12c",
+  "previous_freeze_sha256": "b51d51e28c9202e585f70f7542b4821ddcdbcf2f062b3fa3a291c4824ee0f356",
+  "question": "Does placing 15% of ranking weight onto training moves confirmed by parent continuations improve direct cubeless strength over uniform weighting?",
+  "pinned_inputs": {
+    "parent_pt": "b9fdc130418fcac99d01ccfbb7f0b3c91b93233e9617ea367187acf160af36f3",
+    "parent_bin": "8acaf7315f8a4640fbae74cd24380a123e13ae7cfd271c2458c0bf785fd9b37f",
+    "reference_pt": "fbb8a9b89efc83b4cd0eb6381d9c57141a5b0334890ecce917774ebe35dcce7f",
+    "teacher": "suite-contact-01.json#teacher",
+    "referees": "suite-contact-evaluation-01.json#artifacts",
+    "routing": "04169f978a5d8328ccda9276b9f7044ff637ef44"
+  },
+  "partition": {
+    "seed_base": 13200000000,
+    "test": {
+      "first": 0,
+      "games": 3072,
+      "generator": "Stage 11R"
+    },
+    "validation": {
+      "first": 3072,
+      "games": 1024,
+      "generator": "parent",
+      "decisions": 8192
+    },
+    "train": {
+      "first": 4096,
+      "games": 8192,
+      "generator": "parent",
+      "decisions": 65536
+    },
+    "minimum_test_decisions": 32768
+  },
+  "review": {
+    "gap_mEq_inclusive": 5,
+    "maximum_changes": 4096,
+    "paired_trials": 64,
+    "min_gain_mEq": 5,
+    "min_se_exclusive": 2,
+    "min_confirmed": 1024,
+    "confirmed_ranking_share": 0.15,
+    "max_trial_plays": 524288,
+    "slot_range_inclusive": [
+      1,
+      16
+    ]
+  },
+  "fit": {
+    "arms": [
+      "broad",
+      "targeted"
+    ],
+    "recipe": "suite-contact-01.json#fit",
+    "order_seed": 1326709,
+    "shuffle_sha256": "e11b31061c112d35e38b904bf93606824c65d204f3752670da6789e55f4cdb20",
+    "batch": 256,
+    "epochs": 4,
+    "selected_epoch": 4,
+    "updates_per_arm": 1024,
+    "visits_per_arm": 262144
+  },
+  "paired_games": {
+    "development": {
+      "seed": 13287903,
+      "pairs": 5000
+    },
+    "tier1": {
+      "seed": 13287904,
+      "pairs": 5000
+    },
+    "minimum_mean_mEq": 1.5,
+    "maximum_absolute_luck_z_exclusive": 3,
+    "backend": "neon",
+    "plies": [
+      0,
+      0
+    ],
+    "cube": false,
+    "bearoff": false,
+    "opening_correction": false,
+    "every": 1,
+    "beta": 1
+  },
+  "checker": {
+    "game_bootstraps": 10000,
+    "bootstrap_seed": 1329101,
+    "independent_decisions": 8192
+  },
+  "limits": {
+    "worker_threads": 1,
+    "label_workers": 6,
+    "game_workers": 9,
+    "split_minutes": 180,
+    "development_label_minutes": 180,
+    "review_minutes": 120,
+    "fit_minutes_per_arm": 30,
+    "game_minutes_per_arm_per_stage": 30,
+    "referee_minutes_each": 180,
+    "maximum_development_plays": 2000000
+  }
+}
