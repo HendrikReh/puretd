@@ -1,0 +1,118 @@
+{
+  "game_totals": {
+    "eligible": {
+      "games": 8192,
+      "x": 65536,
+      "y": 5979,
+      "xx": 688960,
+      "xy": 63066,
+      "yy": 11663
+    },
+    "confirmed": {
+      "32": {
+        "games": 8192,
+        "x": 4096,
+        "y": 546,
+        "xx": 6720,
+        "xy": 893,
+        "yy": 588
+      },
+      "48": {
+        "games": 8192,
+        "x": 4096,
+        "y": 687,
+        "xx": 6720,
+        "xy": 1102,
+        "yy": 739
+      },
+      "56": {
+        "games": 8192,
+        "x": 4096,
+        "y": 756,
+        "xx": 6720,
+        "xy": 1229,
+        "yy": 842
+      },
+      "64": {
+        "games": 8192,
+        "x": 4096,
+        "y": 797,
+        "xx": 6720,
+        "xy": 1280,
+        "yy": 883
+      }
+    }
+  },
+  "estimates": {
+    "minimum_confirmed": 1024,
+    "supply_prediction": [
+      5766.25,
+      6191.75
+    ],
+    "prefixes": {
+      "32": {
+        "rate": 0.13330078,
+        "rate_se": 0.00528941,
+        "mean_only": 7682,
+        "with_margin": 8486,
+        "lower_at_previous_supply": 716.54
+      },
+      "48": {
+        "rate": 0.16772461,
+        "rate_se": 0.00576941,
+        "mean_only": 6106,
+        "with_margin": 6678,
+        "lower_at_previous_supply": 915.06
+      },
+      "56": {
+        "rate": 0.18457031,
+        "rate_se": 0.00606593,
+        "mean_only": 5549,
+        "with_margin": 6053,
+        "lower_at_previous_supply": 1011.27
+      },
+      "64": {
+        "rate": 0.19458008,
+        "rate_se": 0.00617334,
+        "mean_only": 5263,
+        "with_margin": 5730,
+        "lower_at_previous_supply": 1069.48
+      }
+    },
+    "budgets": {
+      "rounded_target": {
+        "choices": 5760,
+        "paired_trials": 368640,
+        "play_outs": 737280,
+        "estimated_minutes": 61.9,
+        "expected_confirmed": 1120.78,
+        "prediction": [
+          1029.61,
+          1211.95
+        ]
+      },
+      "previous_supply": {
+        "choices": 5979,
+        "paired_trials": 382656,
+        "play_outs": 765312,
+        "estimated_minutes": 64.26,
+        "expected_confirmed": 1163.39,
+        "prediction": [
+          1069.48,
+          1257.3
+        ]
+      },
+      "cap": {
+        "choices": 6144,
+        "paired_trials": 393216,
+        "play_outs": 786432,
+        "estimated_minutes": 66.03,
+        "expected_confirmed": 1195.5,
+        "prediction": [
+          1099.53,
+          1291.47
+        ]
+      }
+    }
+  }
+}

@@ -12,7 +12,7 @@ PureTD, [NeonGammon](https://github.com/HendrikReh/neongammon) and [NeonDojo](ht
 | P0 scoring | NeonDojo | Throughout the work, check eligibility, played and best move depth, PR convention and aggregation. Keep standalone play and analysis working without GNUbg. |
 | P0 latency | NeonDojo | [Grouped evaluation](#four-ply-checker-latency) merged in [NeonDojo #769](https://github.com/HendrikReh/neondojo/pull/769). Keep double threes as a regression case. |
 | P1 data | PureTD with both consumers | [Contact 01](#shared-contact-games) is spent. Keep all 3,072 [Contact 02 test games](suite-contact-run-02.md#whole-game-split-audit) sealed. Protect the development games and review continuations in future splits. |
-| P1 contact | PureTD | [Keep the parent](suite-contact-diagnosis-01.md). [Contact 02 stopped before fitting](suite-contact-run-02.md#development-results). Reassess the review budget before proposing another run. |
+| P1 contact | PureTD | [Keep the parent](suite-contact-diagnosis-01.md). [Contact 03 is proposed](suite-contact-03.md). Prepare separate drivers and verify exclusions before reserving the Mac. |
 | P2 snake | NeonGammon with NeonDojo | Keep narrow routing offline. Check prime holders with the opponent on the bar and transfer to search before considering a new specialist. |
 | P2 money | PureTD | Open a separate cubeful pilot only for a confirmed residual model error after the P0 checks. |
 | P3 transfer | NeonDojo with both engines | Test search, rollouts, difficulty and idle latency. Record a separate adoption decision for each consumer. |
@@ -134,7 +134,7 @@ Give the teacher only `train.jsonl` for fitting and `valid.jsonl` for selection.
 
 **Centered cube.** NeonDojo completed the cross-family and development timing checks. A future change still needs a frozen policy and new whole games against deeper opponents. Preserve the three adverse roots, saved scoring checks and unchanged controls for matches, beavers, caps, non-Jacoby play, Snake, races and bearoffs.
 
-**Contact.** Neither [Contact 01 candidate](suite-contact-evaluation-01.md) qualified for further promotion tests. The [Contact 02 proposal](suite-contact-02.md) stopped at review. Before a new run, estimate the number of training choices and paired trials needed to preserve the weight cap. Freeze the new design on fresh games. Keep the current sample closed.
+**Contact.** Neither [Contact 01 candidate](suite-contact-evaluation-01.md) qualified for further promotion tests. [Contact 02 stopped at review](suite-contact-run-02.md#development-results). The [Contact 03 budget](suite-contact-03.md#how-many-choices-to-review) targets 5,760 fresh training choices. Review all eligible choices up to 6,144 with 64 paired trials each, at most 786,432 continuations. Keep the 15% ranking share and the 9.6 weight cap. Stop before both fits below 1,024 confirmations. The [settings](suite-contact-03.json) are proposed. No Contact 03 reservation has started.
 
 **December 17, 2026. Completed reservations.** Owner `codex/suite-contact-labels` ran `suite-contact-labels-01` with plan SHA-256 `7111ea08dbddc083fb8ac7152211e5c514ac42e353aa7c972d2608cd7adf66c5`. After verification, `codex/suite-contact-fit` ran `suite-contact-fit-01` with plan SHA-256 `88580ca8b8d604b98253ea29ef57317677d8659a84353888fe5665a245957be3`. Both reservations closed with `continue`. The queue records the absolute report paths. Keep all artifacts in the owning worktree until archived.
 
