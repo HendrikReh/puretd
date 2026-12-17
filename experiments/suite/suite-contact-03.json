@@ -1,0 +1,127 @@
+{
+  "protocol": "suite-contact-03",
+  "status": "proposed",
+  "date": "2026-12-17",
+  "owner": "PureTD",
+  "base": "12be153649e0d816b0bec027bcaadf0a9cd75ee2",
+  "previous_protocol_sha256": "10621dbcf852533c1adb49409872ad9284ab5d1ec2b55ddcfa195be320cc7e0c",
+  "previous_freeze_sha256": "b51d51e28c9202e585f70f7542b4821ddcdbcf2f062b3fa3a291c4824ee0f356",
+  "question": "Does placing 15% of ranking weight onto training moves confirmed by parent continuations improve direct cubeless strength over uniform weighting?",
+  "pinned_inputs": {
+    "parent_pt": "b9fdc130418fcac99d01ccfbb7f0b3c91b93233e9617ea367187acf160af36f3",
+    "parent_bin": "8acaf7315f8a4640fbae74cd24380a123e13ae7cfd271c2458c0bf785fd9b37f",
+    "reference_pt": "fbb8a9b89efc83b4cd0eb6381d9c57141a5b0334890ecce917774ebe35dcce7f",
+    "teacher": "suite-contact-01.json#teacher",
+    "referees": "suite-contact-evaluation-01.json#artifacts",
+    "routing": "04169f978a5d8328ccda9276b9f7044ff637ef44"
+  },
+  "partition": {
+    "seed_base": 13300000000,
+    "test": {
+      "first": 0,
+      "games": 3072,
+      "generator": "Stage 11R"
+    },
+    "validation": {
+      "first": 3072,
+      "games": 1024,
+      "generator": "parent",
+      "decisions": 8192
+    },
+    "train": {
+      "first": 4096,
+      "games": 8192,
+      "generator": "parent",
+      "decisions": 65536
+    },
+    "minimum_test_decisions": 32768
+  },
+  "review": {
+    "gap_mEq_inclusive": 5,
+    "maximum_changes": 6144,
+    "paired_trials": 64,
+    "min_gain_mEq": 5,
+    "min_se_exclusive": 2,
+    "min_confirmed": 1024,
+    "confirmed_ranking_share": 0.15,
+    "max_trial_plays": 786432,
+    "slot_range_inclusive": [
+      1,
+      16
+    ],
+    "max_paired_trials": 393216,
+    "individual_weight_limit": 9.6,
+    "planning_target": 5760,
+    "sampling": "Take min(eligible, maximum_changes) by ascending SHA-256 order before any trials. No extensions or interim selection."
+  },
+  "fit": {
+    "arms": [
+      "broad",
+      "targeted"
+    ],
+    "recipe": "suite-contact-01.json#fit",
+    "order_seed": 1336709,
+    "shuffle_sha256": "7614c6bb7b2773fee88bac861b2a747eff430020a3fbbeab3f5f1de75c5a7273",
+    "batch": 256,
+    "epochs": 4,
+    "selected_epoch": 4,
+    "updates_per_arm": 1024,
+    "visits_per_arm": 262144
+  },
+  "paired_games": {
+    "development": {
+      "seed": 13387903,
+      "pairs": 5000
+    },
+    "tier1": {
+      "seed": 13387904,
+      "pairs": 5000
+    },
+    "minimum_mean_mEq": 1.5,
+    "maximum_absolute_luck_z_exclusive": 3,
+    "backend": "neon",
+    "plies": [
+      0,
+      0
+    ],
+    "cube": false,
+    "bearoff": false,
+    "opening_correction": false,
+    "every": 1,
+    "beta": 1
+  },
+  "checker": {
+    "game_bootstraps": 10000,
+    "bootstrap_seed": 1339101,
+    "independent_decisions": 8192
+  },
+  "limits": {
+    "worker_threads": 1,
+    "label_workers": 6,
+    "game_workers": 9,
+    "split_minutes": 180,
+    "development_label_minutes": 180,
+    "review_minutes": 120,
+    "fit_minutes_per_arm": 30,
+    "game_minutes_per_arm_per_stage": 30,
+    "referee_minutes_each": 180,
+    "maximum_development_plays": 2000000
+  },
+  "queue_owner": "codex/suite-contact-03",
+  "evidence": {
+    "suite-contact-results-02.json": "a220e95e10b8db9302682757bf18713fa314128d18af0a8038e42ba1ed9e763e",
+    "suite-contact-splits-02.json": "e74f11a1d33ec087304713a9daea42ab82e6875f02da89a41595633fc90cdf03"
+  },
+  "additional_exclusions": {
+    "suite-contact-splits-02-retry2/queries.bin": {
+      "records": 10372948,
+      "bytes_per_record": 26,
+      "sha256": "f74933494062a5b8a56ee362629c1d24d321e30b61516f4e05e8ceadc483ff4a"
+    },
+    "suite-contact-review-02/roots.bin": {
+      "records": 15949937,
+      "bytes_per_record": 28,
+      "sha256": "a95e04993b7b29915f25d732fd10da0b16ac6ef147f5fc75bd72e876cdf4d833"
+    }
+  }
+}
