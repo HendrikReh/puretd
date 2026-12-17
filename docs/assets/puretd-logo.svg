@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="256" height="256" viewBox="0 0 256 256" role="img" aria-labelledby="title description">
+  <title id="title">PureTD</title>
+  <desc id="description">A blue backgammon point forms a P around an amber checker.</desc>
+  <defs>
+    <linearGradient id="tile" x2=".28" y2="1">
+      <stop stop-color="#13355b"/>
+      <stop offset="1" stop-color="#080f21"/>
+    </linearGradient>
+    <linearGradient id="rim" x2=".7" y2="1">
+      <stop stop-color="#8aeaff" stop-opacity=".85"/>
+      <stop offset=".58" stop-color="#2979d1" stop-opacity=".36"/>
+      <stop offset="1" stop-color="#ffbf52" stop-opacity=".65"/>
+    </linearGradient>
+    <linearGradient id="sky" x2=".45" y2="1">
+      <stop stop-color="#a1faff"/>
+      <stop offset=".5" stop-color="#46d8ff"/>
+      <stop offset="1" stop-color="#2398ff"/>
+    </linearGradient>
+    <linearGradient id="sun" x2=".42" y2="1">
+      <stop stop-color="#ffea8b"/>
+      <stop offset=".6" stop-color="#ffb238"/>
+      <stop offset="1" stop-color="#ff801a"/>
+    </linearGradient>
+    <filter id="light" x="-35%" y="-35%" width="170%" height="170%">
+      <feGaussianBlur stdDeviation="4.5"/>
+      <feComponentTransfer><feFuncA type="linear" slope=".65"/></feComponentTransfer>
+      <feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <g id="mark">
+      <rect x="1" y="1" width="254" height="254" rx="56" fill="url(#tile)" stroke="url(#rim)" stroke-width="2"/>
+      <g filter="url(#light)">
+        <!-- The stem of the P is a backgammon point. -->
+        <path d="M47 40H146a67 67 0 0 1 0 134h-45l5-30h40a37 37 0 0 0 0-74h-45L77 222Z" fill="url(#sky)"/>
+        <circle cx="146" cy="107" r="27" fill="url(#sun)"/>
+        <circle cx="146" cy="107" r="17" stroke="#984118" stroke-opacity=".58" stroke-width="4" fill="none"/>
+      </g>
+    </g>
+  </defs>
+  <use xlink:href="#mark"/>
+</svg>
