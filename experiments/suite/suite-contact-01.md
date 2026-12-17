@@ -1,5 +1,7 @@
 # Broad and targeted contact training
 
+**Outcome.** The [sealed comparison and direct games](suite-contact-evaluation-01.md) are complete. Both candidates stopped at Tier 1. The plan and development record below preserve the pre-test decisions.
+
 **Frozen on December 17, 2026.** PureTD owns `suite-contact-01`. The question is whether emphasizing confirmed parent mistakes improves the raw Prob5 checker over ordinary training with the same examples. The [settings](suite-contact-01.json) have SHA-256 `bb1244cd5971bdf665c1ebcfee8f1489f4046ed7152b2d0f26e8707fd024e12c`. The [input checks and weighting functions](../../tools/suite_contact.py) bind these settings to the [audited split](suite-contact-splits-01.json). This is a plan. It contains no teacher outputs or new checkpoint.
 
 [Stage 12.4](../grandmaster/STAGE124.md) improved GNUbg checker PR but gained only +0.13 adjusted mEq/game against the parent in 5,000 pairs. [Stage 12.5](../grandmaster/STAGE125.md) improved on its training lists and lost ground on validation. Start both arms from the original 5L-Wide Prob5 checkpoint. Keep the untrained parent as the third comparison. Freeze the routing, Snake, money network and Stage 11R default.

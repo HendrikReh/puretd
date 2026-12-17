@@ -11,13 +11,15 @@ PureTD, [NeonGammon](https://github.com/HendrikReh/neongammon) and [NeonDojo](ht
 | P0 centered-cube | NeonDojo with PureTD | Keep `stage12-cash` opt-in at 1 ply. [Timing tests](#timing-the-first-cash) favor cashing on average. [Whole-game strength](#whole-game-strength) against the 2-ply mix remains uncertain. |
 | P0 scoring | NeonDojo | Throughout the work, check eligibility, played and best move depth, PR convention and aggregation. Keep standalone play and analysis working without GNUbg. |
 | P0 latency | NeonDojo | [Grouped evaluation](#four-ply-checker-latency) merged in [NeonDojo #769](https://github.com/HendrikReh/neondojo/pull/769). Keep double threes as a regression case. |
-| P1 data | PureTD with both consumers | [Shared contact games](#shared-contact-games) frozen and audited. Keep the 3,072 test games sealed until the policy and exports are frozen. |
-| P1 contact | PureTD | [Paired development complete](suite-contact-01.md#development-results). Retain both candidates and the original parent for independent evaluation. Keep the test sealed until the evaluation settings and routing are frozen with the exports. |
+| P1 data | PureTD with both consumers | [Shared contact games](#shared-contact-games) frozen and audited. The 3,072 test games have been opened for the frozen comparison. Keep them out of training, model selection and any future fresh test. |
+| P1 contact | PureTD | [Both candidates stopped at Tier 1](suite-contact-evaluation-01.md). Retain the parent. Any new experiment needs a new development hypothesis and a fresh independent test. |
 | P2 snake | NeonGammon with NeonDojo | Keep narrow routing offline. Check prime holders with the opponent on the bar and transfer to search before considering a new specialist. |
 | P2 money | PureTD | Open a separate cubeful pilot only for a confirmed residual model error after the P0 checks. |
 | P3 transfer | NeonDojo with both engines | Test search, rollouts, difficulty and idle latency. Record a separate adoption decision for each consumer. |
 
 ### Decisions already made
+
+**December 17, 2026. Sealed comparison and direct games completed.** [The frozen evaluation](suite-contact-evaluation-01.md) found a targeted-minus-broad difference of +0.00024 PR [−0.00237, +0.00290] on 59,105 GNUbg decisions. The independent TachiAI control did not resolve either candidate's advantage over the parent. Across 5,000 dice pairs per arm, adjusted gains were −0.372 [−1.234, +0.490] mEq/game for broad and −0.202 [−1.067, +0.663] for targeted. Both stop. Keep the parent and the Stage 11R default. The private reports and their digests are in the [audit trail](suite-contact-evaluation-01.md#audit-trail).
 
 **December 17, 2026. Both contact fits completed.** The [paired experiment](suite-contact-01.md#development-results) selected seed 1306709, epoch 4 for each arm. On the 12,888 development validation decisions the parent scored 0.869271 checker PR, broad 0.830347 and targeted 0.826978. Both exported binaries matched the scored candidates. Carry both forward. The small targeted advantage needs a paired test on unseen games. No model or routing change is authorized by selection.
 
@@ -126,7 +128,7 @@ Give the teacher only `train.jsonl` for fitting and `valid.jsonl` for selection.
 
 **Centered cube.** NeonDojo completed the cross-family and development timing checks. A future change still needs a frozen policy and new whole games against deeper opponents. Preserve the three adverse roots, saved scoring checks and unchanged controls for matches, beavers, caps, non-Jacoby play, Snake, races and bearoffs.
 
-**Contact.** Follow the [matched experiment](suite-contact-01.md) and its [pinned settings](suite-contact-01.json). Use GNUbg native 2-ply once for both arms. Give confirmed mistakes twice the relative ranking weight in the targeted arm only. Each arm gets the same 3,732 updates. Keep the original 5L-Wide Prob5 parent as a control.
+**Contact.** The [matched experiment](suite-contact-01.md) and [independent checks](suite-contact-evaluation-01.md) are complete. Neither candidate qualified for further promotion tests. Keep all positions from the opened comparison and the direct dice streams on the exclusion list.
 
 **December 17, 2026. Completed reservations.** Owner `codex/suite-contact-labels` ran `suite-contact-labels-01` with plan SHA-256 `7111ea08dbddc083fb8ac7152211e5c514ac42e353aa7c972d2608cd7adf66c5`. After verification, `codex/suite-contact-fit` ran `suite-contact-fit-01` with plan SHA-256 `88580ca8b8d604b98253ea29ef57317677d8659a84353888fe5665a245957be3`. Both reservations closed with `continue`. The queue records the absolute report paths. Keep all artifacts in the owning worktree until archived.
 

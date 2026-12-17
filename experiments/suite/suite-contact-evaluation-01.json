@@ -1,0 +1,151 @@
+{
+  "artifacts": {
+    "source_sha256": {
+      "c_api/libpuretd_neon.so": "6245b0f56c773bfbdf6f89f2ff4f697daf907953502b0e1ccdb80dda4815d6dc",
+      "c_api/puretd_py.py": "02a859a5a35e661752b560ae6fd658cc6c4d31cddcdca3ecb3251b5e4afd3866",
+      "experiments/head_to_head/variance.py": "89fc56a6b9cc0d1d82da883777892c34f971d59cbebae2dc98bcc3d19af2e7ea",
+      "tools/export_bgnv_stdlib.py": "bd5185893fb8fa8aefdf8f6fd0c46a13876e2bf8e3810083ac4f35d2af06b546",
+      "tools/suite_contact.py": "1391a5a82bc969d2f8edf50509634c32990442c909c41fa3ac84144f57184602",
+      "tools/suite_eval_stats.py": "e56f2a8cc16e785afc82bb57b446eaf8454e19803b3234eb4afde7c773764a4d",
+      "tools/suite_evaluate.py": "1376f046d1d8dee76f7bc39540713dc36b7cc313d3282309dc6a28f3468c4986",
+      "tools/suite_fit.py": "f905f84735756e9c14f481d570e10e451e2e4c78b744dc73c0259f9996e58361",
+      "tools/suite_fit_data.py": "806433e5a01e076eb4b153db3b345c304f6fbfd98ff2dcfb37e07caec814efca",
+      "tools/suite_label_engines.py": "9fb8409bcff17dd2856c8916f899604d3b300453c8125dd6f5f5207063c81534",
+      "tools/suite_labels.py": "2627a86aebf9a925bf8dd83cf6aa3a8ebd21f265858589c8a1dc32ab41908f5c",
+      "tools/suite_queue.py": "3a8ddf723868296b896fa7dae5c77704e4b1d4220a66a9b1ef7e2057064b0a2e",
+      "tools/suite_teacher.py": "771f60a8c564bfdac29b630a5bfe89a252bdb4ae9591b529bd18bd015a439d65"
+    },
+    "tachi": {
+      "assets": {
+        "bebop.dat": "fcf55052684051688441b62f9e97b36bf6c1c5e2fb83f0fdbe65c0b2d1ac8d2f",
+        "v6_192_nf.bnn": "09f303239c93da798af0a828579f0971e4a604fe6daf2a77c2ff9d6adbfe66f8",
+        "v6_192_nf.cnn": "8397d3e31e3095ef439f86e3f3fec769623a0b09e5b4f72f4a5c75f9feed3ac8",
+        "v6_192_nf.knn": "eab154ab717067c13ef8eb47495518f8073f8c2daa8e2b4e0ab7707fc68910b6",
+        "v6_192_nf.pnn": "bf96faa910a1b6c1bc1363f1c28c5302ca1fcc125368200c09f98487ec1131e2",
+        "v6_192_nf.rnn": "4ad9bd986bcf3ba846f9004552b00c946edc8f2fc4543ec9595809a9d1b947ea",
+        "v6_192_nf.tnn": "088789ee70f13e9b7a6eec5f58c64d9942be440c108007dd1d6da48d34905204"
+      },
+      "binary": "aa6de58770f9b3256a81c5d71fdc49c8b1cef0e7a52b8bbd0769415dfabaa964",
+      "depth": "BGBlitz 2-ply",
+      "seed": 0
+    },
+    "teacher": {
+      "cubeful": false,
+      "data_sha256": {
+        "gnubg.wd": "bb045bb416c70706ba34ad64595af2b43cac3722560b6ab01829eb719417153b",
+        "gnubg_os0.bd": "38089567e87a681682bb4ff53f30d781af215fc04debbdff3f61b6db68547a49",
+        "gnubg_ts0.bd": "9eac8a2c697dae8a09f2e5653022084b9e725df6c32950cb5299b273fc64500f"
+      },
+      "deterministic": true,
+      "engine": "GNU Backgammon 1.08.003 20261117",
+      "jacoby": false,
+      "native_ply": 2,
+      "noise": 0,
+      "probability_perspective": "next roller",
+      "prune": true,
+      "root_filter": false,
+      "sha256": "31238e3a9f81fbafc91c8cd5c4ce755d41de8003818eab717d153e25d845f8ca",
+      "threads_per_worker": 1,
+      "workers": 6
+    },
+    "tools": {
+      "gnubg_stage12.py": "78da4caca61b398a879d050e00c6a1f2fb13fcb0073f7348413d51ad78a21fcc",
+      "stage124_expert.py": "6c81712c0913dedbf161df0dc1a9023f48568342aee5c334bdaeb4018e551e35",
+      "stage12_lab": "5c732e51a28f1f27f1db93c67d2cedd0263e4fc8f1e546f5b6dc10d57fb64871",
+      "suite_contact_review": "eb6010b31bc397648b9a445030e80418eef571bc7f1fda99f217c244598ccc5f"
+    }
+  },
+  "checker": {
+    "bootstrap": "paired PCG64 whole games including empty games, decision-weighted percentile 95%",
+    "contrasts": [
+      [
+        "targeted",
+        "broad"
+      ],
+      [
+        "broad",
+        "parent"
+      ],
+      [
+        "targeted",
+        "parent"
+      ]
+    ],
+    "formula": "500 x mean(best - picked) mover equity, agreements included",
+    "resamples": 10000,
+    "sampling": "ASCII SHA-256 ascending suite-contact-01/referee/{game}/{turn}",
+    "secondary_decisions": 8192,
+    "seed": 1309101,
+    "slots": [
+      8,
+      13,
+      1
+    ],
+    "workers": 6
+  },
+  "fit_sha256": "56554d5d64f72f9d8337f815d8ee494adceedff3faa3f59f8974d15973ad3f21",
+  "manifest_sha256": "ce3d9de28014ede211e46035877bfa41669491ea060787c300ba4cc096c5c9b4",
+  "models": {
+    "broad.bin": "84e5dfc63e92bb23db11c39d31a4f80269aa65d1da3da5641e6091e83245064c",
+    "broad.pt": "513d5515e94da350216f12104206cab0a5b190caf16378a567e15661aa89c46a",
+    "parent.bin": "8acaf7315f8a4640fbae74cd24380a123e13ae7cfd271c2458c0bf785fd9b37f",
+    "parent.pt": "b9fdc130418fcac99d01ccfbb7f0b3c91b93233e9617ea367187acf160af36f3",
+    "reference.pt": "fbb8a9b89efc83b4cd0eb6381d9c57141a5b0334890ecce917774ebe35dcce7f",
+    "targeted.bin": "be187016a9e4098ddf9af35ef2f280e774fdd0940560e919eb305651e9b24ff4",
+    "targeted.pt": "cbe01887d4a8cb24e5d64ec2a562e90921dc79d81ccb697b48428117fdf4e25e"
+  },
+  "numpy": "2.5.5",
+  "owner": "codex/suite-contact-evaluation",
+  "paths_sha256": "a13afd8051e5960bc861f2455ac67a3c96133335d85c4005b13f7d551b023ba6",
+  "phases": [
+    "tachi",
+    "broad",
+    "targeted",
+    "gnubg"
+  ],
+  "protocol_sha256": "bb1244cd5971bdf665c1ebcfee8f1489f4046ed7152b2d0f26e8707fd024e12c",
+  "python": "3.14.7",
+  "revisions": {
+    "evaluation_base": "a7d86421b72f76f419de16957a492f9874b31010",
+    "neondojo": "04169f978a5d8328ccda9276b9f7044ff637ef44",
+    "neondojo_puretd_build": "1ee867cde9af5d30f75632e0949490af08ed47b3",
+    "puretd_base": "87dd8457777e50a8d5b308b6574a2747e7093bd3"
+  },
+  "routing": "Every root uses its raw wide Prob5 model at PureTD 0-ply, exact terminals first, first best in legal order. No cube, lookup, specialist, search or app change.",
+  "run": "suite-contact-evaluation-01",
+  "screen": "Healthy if absolute luck z < 3 and legal single-pass outcomes. Tier 1 requires +1.5 adjusted mEq/game and a positive upper bound. Report positive lower bound separately.",
+  "split": {
+    "receipt": "suite-contact-splits-01.json",
+    "sha256": "e498c42c994a43f1f0ae382bcbb3c838befff17267181c6a50bb90dd0f823fe9",
+    "training": "train.jsonl",
+    "validation": "valid.jsonl"
+  },
+  "stop": "Stop each phase on a changed digest, incomplete coverage, invalid score or lost slot. No retuning, extra pairs, deployment or Tier 2.",
+  "strength": {
+    "backend": "neon",
+    "beta": 1.0,
+    "bf16": "0",
+    "chunk_pairs": 50,
+    "every": 1,
+    "game_mode": "cubeless-money",
+    "opening_correction": false,
+    "pair_start": 0,
+    "pairs": 5000,
+    "plies": [
+      0,
+      0
+    ],
+    "seed": 13087903,
+    "seed_namespace": "puretd-cubeless-vr-v1",
+    "single_pass": true,
+    "workers": 9
+  },
+  "test": {
+    "first_game": 0,
+    "games": 3072,
+    "legal_alternatives": 1266755,
+    "retained": 59105,
+    "sha256": "af6e9036ae58b41cb12f6fbab1b90edf7cca44618b304d8c2d4423788d734b66",
+    "turns": 171789
+  }
+}
