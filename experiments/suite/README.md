@@ -12,14 +12,16 @@ PureTD, [NeonGammon](https://github.com/HendrikReh/neongammon) and [NeonDojo](ht
 | P0 scoring | NeonDojo | Throughout the work, check eligibility, played and best move depth, PR convention and aggregation. Keep standalone play and analysis working without GNUbg. |
 | P0 latency | NeonDojo | [Grouped evaluation](#four-ply-checker-latency) merged in [NeonDojo #769](https://github.com/HendrikReh/neondojo/pull/769). Keep double threes as a regression case. |
 | P1 data | PureTD with both consumers | [Contact 01](#shared-contact-games) is spent. Keep [Contact 02](suite-contact-run-02.md#whole-game-split-audit) closed. Protect [Contact 03](suite-contact-run-03.md#whole-game-splits) and keep its 58,528 test choices sealed. |
-| P1 contact | PureTD | [Contact 03 passed review](suite-contact-run-03.md#weight-check-and-next-step). Next, verify the receipts and prepare matched broad and targeted fits. Keep the original parent. |
+| P1 contact | PureTD | [Contact 03 exports are frozen](suite-contact-fit-03.md). Next, screen both against the parent on the same development streams. Keep independent games sealed pending a pass. |
 | P2 snake | NeonGammon with NeonDojo | Keep narrow routing offline. Check prime holders with the opponent on the bar and transfer to search before considering a new specialist. |
 | P2 money | PureTD | Open a separate cubeful pilot only for a confirmed residual model error after the P0 checks. |
 | P3 transfer | NeonDojo with both engines | Test search, rollouts, difficulty and idle latency. Record a separate adoption decision for each consumer. |
 
 ### Decisions already made
 
-**December 17, 2026. Contact 03 review passed.** The [fresh split and paired review](suite-contact-run-03.md) covered 12,288 games with zero retained overlaps. GNUbg native 2-ply graded 1,574,003 development plays. Of 5,931 training comparisons across 379,584 pairs, 1,141 qualified. The 15% share needs 8.616 units per confirmed choice, below the 9.6 limit. All three reservations closed with `continue`. No candidate has trained or played a strength test.
+**December 17, 2026. Contact 03 fits completed.** The [fourth-epoch exports](suite-contact-fit-03.md#training-and-verification) reproduced all validation picks. On 8,192 GNUbg development choices the parent scored 0.83903 checker PR, broad 0.83579 and targeted 0.86264. Targeted minus broad was +0.02686 PR [95% interval +0.00650 to +0.04839]. Keep both prespecified exports for comparison. No strength games have run.
+
+**December 17, 2026. Contact 03 review passed.** The [fresh split and paired review](suite-contact-run-03.md) covered 12,288 games with zero retained overlaps. GNUbg native 2-ply graded 1,574,003 development plays. Of 5,931 training comparisons across 379,584 pairs, 1,141 qualified. The 15% share needs 8.616 units per confirmed choice, below the 9.6 limit. All three reservations closed with `continue`.
 
 **December 17, 2026. Contact 02 stopped before fitting.** GNUbg native 2-ply graded all 1,565,743 development plays. [Paired parent play](suite-contact-run-02.md#development-results) confirmed 797 of 4,096 training choices, below the required 1,024. The proposed 15% share would have exceeded the individual weight limit. Neither arm trained. No checker test or strength comparison ran. Keep the original Prob5 model and Stage 11R default.
 
@@ -136,7 +138,7 @@ Give the teacher only `train.jsonl` for fitting and `valid.jsonl` for selection.
 
 **Centered cube.** NeonDojo completed the cross-family and development timing checks. A future change still needs a frozen policy and new whole games against deeper opponents. Preserve the three adverse roots, saved scoring checks and unchanged controls for matches, beavers, caps, non-Jacoby play, Snake, races and bearoffs.
 
-**Contact.** [Contact 03](suite-contact-03.md#development) has a complete development bank. Reproduce the [audit](suite-contact-run-03.md#reproduction) before fitting. Train both arms on the same 65,536 choices, with the fixed order and fourth epoch. Freeze both before development games. Keep the test sealed until the development screen passes and a second receipt is frozen. No changes to Stage 11R, the original Prob5 exports or routing.
+**Contact.** Verify the [Contact 03 freeze](suite-contact-fit-03.md#reproduce-the-freeze) before play. The [prepared comparison](suite-contact-fit-03.md#prepared-comparison) starts with 5,000 common swapped-seat pairs per arm against the parent. Keep the checker test and independent Tier 1 streams sealed until a development pass and a second receipt. Keep Stage 11R, the original Prob5 exports and routing unchanged.
 
 **December 17, 2026. Completed reservations.** Owner `codex/suite-contact-labels` ran `suite-contact-labels-01` with plan SHA-256 `7111ea08dbddc083fb8ac7152211e5c514ac42e353aa7c972d2608cd7adf66c5`. After verification, `codex/suite-contact-fit` ran `suite-contact-fit-01` with plan SHA-256 `88580ca8b8d604b98253ea29ef57317677d8659a84353888fe5665a245957be3`. Both reservations closed with `continue`. The queue records the absolute report paths. Keep all artifacts in the owning worktree until archived.
 
