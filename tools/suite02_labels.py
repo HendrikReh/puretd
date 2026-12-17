@@ -15,13 +15,13 @@ import suite_labels as labels
 DEVELOPMENT = {"train": "train.jsonl", "validation": "valid.jsonl"}
 
 
-def development():
+def development(experiment=protocol.CONTACT02):
     """Never iterate the bank directory or open the checker test file."""
-    previous, report = protocol.previous("splits")
+    previous, report = protocol.previous("splits", experiment)
     bank = previous / "bank"
     manifest = study.load(bank / "manifest.json", report["manifest_sha256"])
     if (
-        manifest["protocol"] != protocol.PLAN_SHA
+        manifest["protocol"] != experiment.sha
         or manifest["checks"]
         != {
             "legal_and_route_mismatches": 0,
@@ -39,7 +39,7 @@ def development():
     return bank, manifest
 
 
-def source_rows(path, part):
+def source_rows(path, part, experiment=protocol.CONTACT02):
     spec = protocol.PART[part]
     last = (-1, -1)
     with path.open("rb") as stream:
@@ -50,7 +50,7 @@ def source_rows(path, part):
             if (
                 not spec["first"] <= game < spec["first"] + spec["games"]
                 or identity <= last
-                or row["seed"] != protocol.PART["seed_base"] + game
+                or row["seed"] != experiment.seed_base + game
                 or row["slot"] not in range(1, 17)
                 or len(row["candidates"]) < 2
                 or row["player"] != row["turn"] % 2
@@ -60,12 +60,12 @@ def source_rows(path, part):
             yield line
 
 
-def verify(bank, manifest, out, hashes, engine):
+def verify(bank, manifest, out, hashes, engine, experiment=protocol.CONTACT02):
     totals = Counter()
     for part, name in DEVELOPMENT.items():
         path = study.checked(out / name, hashes[name])
         for raw, row in zip(
-            source_rows(bank / name, part), data.rows(path), strict=True
+            source_rows(bank / name, part, experiment), data.rows(path), strict=True
         ):
             data.check_full(json.loads(raw), row, engine.check_probs)
             totals[part] += 1
@@ -87,8 +87,8 @@ def verify(bank, manifest, out, hashes, engine):
     return dict(totals)
 
 
-def grade(out, deadline):
-    bank, manifest = development()
+def grade(out, deadline, experiment=protocol.CONTACT02):
+    bank, manifest = development(experiment)
     paths, _, _ = protocol.inputs()
     study.checked(
         paths["dojo_data"] / "puretd" / study.PLAN["parent"]["export"],
@@ -98,7 +98,9 @@ def grade(out, deadline):
     hashes = {}
     with ThreadPoolExecutor(max_workers=protocol.LIMIT["label_workers"]) as pool:
         for part, name in DEVELOPMENT.items():
-            batches = batched(source_rows(bank / name, part), labels.SHARD_ROWS)
+            batches = batched(
+                source_rows(bank / name, part, experiment), labels.SHARD_ROWS
+            )
             count = plays = 0
             with (out / name).open("x") as stream:
                 for chunk in labels.ordered(pool, engine.grade, batches):
@@ -117,8 +119,8 @@ def grade(out, deadline):
                     if count % 2048 == 0:
                         print(part, count, plays, flush=True)
             hashes[name] = study.digest(out / name)
-    totals = verify(bank, manifest, out, hashes, engine)
-    if development() != (bank, manifest):
+    totals = verify(bank, manifest, out, hashes, engine, experiment)
+    if development(experiment) != (bank, manifest):
         raise ValueError("Changed development bank")
     return {
         "files": hashes,
@@ -127,9 +129,9 @@ def grade(out, deadline):
     }
 
 
-def completed():
-    folder, result = protocol.previous("labels")
-    bank, _ = development()
+def completed(experiment=protocol.CONTACT02):
+    folder, result = protocol.previous("labels", experiment)
+    bank, _ = development(experiment)
     study.checked(bank / "manifest.json", result["bank_sha256"])
     for name in DEVELOPMENT.values():
         study.checked(folder / name, result["files"][name])
