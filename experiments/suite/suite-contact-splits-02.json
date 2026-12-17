@@ -1,0 +1,91 @@
+{
+  "run": "suite-contact-splits-02-retry2",
+  "owner": "codex/suite-contact-02",
+  "base": "bef6efae5d23cf37d2f4a20770986ee45e9fb196",
+  "report_sha256": "0489eb7231a541090b0f44984b14a808783130b06acfc47d4adecd729b3dace5",
+  "decision": "continue",
+  "plan_sha256": "8b14a965bc697760e312563e91ffb8b59eb1c0d9fd8e7b6c94e75b73dd95d345",
+  "results": {
+    "blocked": 1689840,
+    "blocked_sha256": "0e9266cbef774694b119519d362ff059435d880668570e7e7862db0168c3663e",
+    "checks": {
+      "cross_partition_overlaps": 0,
+      "legal_and_route_mismatches": 0,
+      "protected_overlaps": 0
+    },
+    "development_plays": 1565743,
+    "earlier_sha256": "9e102b02e62c7ee9c735f358ca1206831d336a45bfdcf6fb01d2bd8ec7dae565",
+    "history": {
+      "contact01_keys": 6556674,
+      "continuation": 1592673,
+      "expand": 1603502,
+      "inherited": 171653,
+      "replay": 363852,
+      "screen": 801531
+    },
+    "manifest_sha256": "7ac0e68594a40b6e2eef7be2b6eb740189ec45ba70ca1fdd5360d6bdaa0ed024",
+    "partitions": {
+      "test": {
+        "counts": {
+          "duplicate": 3,
+          "forced": 24641,
+          "historical": 43237,
+          "kept": 60436,
+          "other": 45740
+        },
+        "first": 0,
+        "games": 3072,
+        "generator": "Stage 11R",
+        "legal_alternatives": 1289926,
+        "retained": 60436,
+        "sha256": "ba2b8e0409629a80ab0df94533412e061cebd0547eaf593b5ac20dc3a2ae809b"
+      },
+      "train": {
+        "counts": {
+          "duplicate": 7,
+          "earlier_split": 30,
+          "forced": 66675,
+          "historical": 115222,
+          "kept": 158382,
+          "other": 122390
+        },
+        "decisions": 65536,
+        "first": 4096,
+        "games": 8192,
+        "generator": "parent",
+        "legal_alternatives": 1392788,
+        "retained": 65536,
+        "sha256": "31aeec3772b4915fd0c8cac46a540996363eb832eca382be40d9e2494fe2a0d9"
+      },
+      "validation": {
+        "counts": {
+          "earlier_split": 5,
+          "forced": 8391,
+          "historical": 14428,
+          "kept": 20093,
+          "other": 15360
+        },
+        "decisions": 8192,
+        "first": 3072,
+        "games": 1024,
+        "generator": "parent",
+        "legal_alternatives": 172955,
+        "retained": 8192,
+        "sha256": "da679188c8a0c5b74b029b35ab56fbda215fc7ba830c75a0c597df7c84f7f01b"
+      }
+    },
+    "protocol": "10621dbcf852533c1adb49409872ad9284ab5d1ec2b55ddcfa195be320cc7e0c",
+    "queries": 10372948,
+    "queries_sha256": "f74933494062a5b8a56ee362629c1d24d321e30b61516f4e05e8ceadc483ff4a",
+    "raw_sha256": "e40d73fbeec4329301e83c5cb20d35cc586a0dcbc6139666f3d6b2023b29ce0a",
+    "stage11r_terminal_audit": {
+      "last_checker": 1222,
+      "short_terminal_removed": 2
+    },
+    "terminal_audit": {
+      "last_checker": 4831,
+      "short_terminal_removed": 3
+    }
+  },
+  "seconds": 435.7181536249991
+}
