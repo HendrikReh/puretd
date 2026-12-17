@@ -186,12 +186,18 @@ def previous():
 def diagnose(out, deadline):
     spec = study.load(replay.FROZEN / "freeze.json", replay.SHA)
     paths, tachi, home = evaluation.verify_inputs(replay.FROZEN, spec)
+    prior = previous()
+    counts = {arm: prior["results"][arm]["counts"] for arm in replay.ARMS}
+    result = grade_changes(out, deadline, paths, tachi, home, REPLAY, counts)
+    return {**result, "matched_pr_gap": sealed_contrasts()}
+
+
+def grade_changes(out, deadline, paths, tachi, home, folder, counts):
+    """Compare only the changes on the supplied game paths, without checker tests."""
     engine = engines.Engines(paths, deadline)
     engine.commands["tachi"] = [tachi]
     engine.env["BGBLITZ_HOME"] = str(home)
-    report = previous()
-    counts = {arm: report["results"][arm]["counts"] for arm in replay.ARMS}
-    rows = list(data.rows(REPLAY / "changes.jsonl"))
+    rows = list(data.rows(folder / "changes.jsonl"))
     unique = {request_key(row): row for row in rows}
     keys = list(unique)
     scores = []
@@ -211,7 +217,6 @@ def diagnose(out, deadline):
     labels.write_rows(out / "contrasts.jsonl", rows)
     return {
         "unique": len(keys),
-        "matched_pr_gap": sealed_contrasts(),
         "paths": aggregate(rows, counts, replay.PAIRS),
     }
 
