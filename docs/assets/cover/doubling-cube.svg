@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="512" height="512" viewBox="0 0 512 512" role="img" aria-labelledby="title">
+  <title id="title">PureTD doubling cube</title>
+  <defs>
+    <linearGradient id="ivory" x2=".15" y2="1">
+      <stop stop-color="#fff"/>
+      <stop offset="1" stop-color="#d6edff"/>
+    </linearGradient>
+    <linearGradient id="left" x2=".4" y2=".95">
+      <stop stop-color="#9bbfe5"/>
+      <stop offset="1" stop-color="#4f79ac"/>
+    </linearGradient>
+    <linearGradient id="right" x2=".35" y2="1">
+      <stop stop-color="#d9efff"/>
+      <stop offset="1" stop-color="#8fbbeb"/>
+    </linearGradient>
+    <g id="cube">
+      <path d="M-98-18L-21 45 97 13V93Q97 104 86 108L-12 145Q-21 148-29 141L-91 86Q-98 80-98 70Z" fill="url(#left)"/>
+      <path d="M-20 47L97 12V93Q97 104 86 108L-12 145Q-20 148-24 144Z" fill="url(#right)"/>
+      <path d="M-90-28L12-65Q21-68 29-62L92-6Q104 5 90 12L-11 53Q-20 57-30 49L-93-7Q-104-18-90-28Z" fill="url(#ivory)" stroke="#eff9ff" stroke-width="2"/>
+      <path d="M-24-14C-24-41 23-43 23-16 23-1-18 15-24 29H25" fill="none" stroke="#0a2445" stroke-linejoin="round" stroke-width="13" transform="matrix(1.15 -.44 .76 .69 0 -6)"/>
+      <path d="M11 33V-32H5L-24 10H25" transform="matrix(.71 .63 0 .91 -60 61)" fill="none" stroke="#0c3056" stroke-width="12" stroke-linejoin="round"/>
+      <g transform="matrix(1.1 -.43 0 .97 37 78)" stroke="#0b2d53" fill="none" stroke-width="11">
+        <ellipse cy="-15" rx="16" ry="14"/>
+        <ellipse cy="15" rx="18" ry="15"/>
+      </g>
+    </g>
+  </defs>
+  <use xlink:href="#cube" transform="translate(256 171) scale(2.1)"/>
+</svg>

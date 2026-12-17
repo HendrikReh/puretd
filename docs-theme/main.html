@@ -1,7 +1,28 @@
 {% extends "base.html" %}
 
+{% block htmltitle %}
+  {% if page.canonical_url == config.site_url %}
+    <title>PureTD — Self-play backgammon AI</title>
+  {% else %}
+    {{ super() }}
+  {% endif %}
+{% endblock %}
+
+{% block header %}
+  {% if page.canonical_url == config.site_url %}
+    {% include "landing.html" %}
+  {% endif %}
+  {{ super() }}
+{% endblock %}
+
 {% block extrahead %}
   {{ super() }}
+  {% if page.canonical_url == config.site_url %}
+    <meta name="theme-color" content="#081326">
+    <link rel="apple-touch-icon" href="assets/cover/apple-touch-icon-dark.png">
+    <link rel="stylesheet" href="assets/cover/front.css">
+    <script defer src="assets/cover/copy.js"></script>
+  {% endif %}
   <meta property="og:type" content="website">
   <meta property="og:title" content="{% if page.title and page.canonical_url != config.site_url %}{{ page.title | striptags | e }} – {% endif %}{{ config.site_name | e }}">
   <meta property="og:description" content="{{ (page.meta and page.meta.description or config.site_description) | e }}">

@@ -2,8 +2,9 @@
 
 # ![PureTD — Self-play reinforcement learning for backgammon](docs/assets/puretd-banner.svg)
 
+[Project website](https://hendrikreh.github.io/puretd/) ·
 **[Getting started](https://hendrikreh.github.io/puretd/getting-started/)** ·
-[Training handbook](https://hendrikreh.github.io/puretd/) ·
+[Training handbook](https://hendrikreh.github.io/puretd/#handbook) ·
 [Models and results](#current-models-and-results) ·
 [Paper](https://arxiv.org/abs/2608.15146) ·
 [Changelog](CHANGELOG.md) ·

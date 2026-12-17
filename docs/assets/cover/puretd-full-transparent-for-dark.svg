@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1024" height="256" viewBox="0 0 1024 256" role="img" aria-labelledby="title">
+  <title id="title">PureTD</title>
+  <defs>
+    <linearGradient id="sky" x2=".45" y2="1">
+      <stop stop-color="#a1faff"/>
+      <stop offset=".5" stop-color="#46d8ff"/>
+      <stop offset="1" stop-color="#2398ff"/>
+    </linearGradient>
+    <linearGradient id="sun" x2=".42" y2="1">
+      <stop stop-color="#ffea8b"/>
+      <stop offset=".6" stop-color="#ffb238"/>
+      <stop offset="1" stop-color="#ff801a"/>
+    </linearGradient>
+    <g id="mark">
+
+      <g>
+        <!-- The stem of the P is a backgammon point. -->
+        <path d="M47 40H146a67 67 0 0 1 0 134h-45l5-30h40a37 37 0 0 0 0-74h-45L77 222Z" fill="url(#sky)"/>
+        <circle cx="146" cy="107" r="27" fill="url(#sun)"/>
+        <circle cx="146" cy="107" r="17" stroke="#984118" stroke-opacity=".58" stroke-width="4" fill="none"/>
+      </g>
+    </g>
+    <g id="pure" fill-rule="evenodd">
+      <path d="M0 0V-100H43C67-100 82-87 82-65S67-30 43-30H22V0ZM22-48H42C54-48 60-54 60-65S54-82 42-82H22Z"/>
+      <path d="M91-74H111V-33Q111-16 125-16C136-16 143-24 143-36V-74H163V0H144V-11Q136 2 117 2C100 2 91-11 91-30Z"/>
+      <path d="M178 0V-74H197V-60Q204-77 226-76V-55H221Q198-55 198-31V0Z"/>
+      <path d="M304-13Q293 2 269 2C245 2 229-14 229-37C229-60 245-76 268-76C293-76 306-59 306-37V-30H249Q252-14 270-14Q284-14 292-23ZM249-44H287Q284-60 268-60Q252-60 249-44Z"/>
+    </g>
+    <path id="td" fill-rule="evenodd" d="M0-100H86V-81H54V0H32V-81H0ZM97-100H134C169-100 191-81 191-50S169 0 134 0H97ZM119-81V-19H134C155-19 168-30 168-50S155-81 134-81Z"/>
+    <linearGradient id="name" x2=".95" y2=".36">
+      <stop stop-color="#96f4ff"/>
+      <stop offset="1" stop-color="#42baff"/>
+    </linearGradient>
+  </defs>
+  <use xlink:href="#mark"/><g transform="translate(284 197) scale(1.42)"><use xlink:href="#pure" fill="url(#name)"/><use xlink:href="#td" x="316" fill="#f3f8ff"/></g>
+</svg>
