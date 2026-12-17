@@ -1,0 +1,102 @@
+{
+  "run": "suite-contact-splits-01",
+  "decision": "review-development-label-plan",
+  "date": "2026-12-16",
+  "source": {
+    "bearoff": false,
+    "cubeful": false,
+    "engine": "Stage 11R",
+    "labels": false,
+    "match": false,
+    "perspective": "mover",
+    "player": "opening roller is 0",
+    "ply": 1
+  },
+  "seed": 13100000000,
+  "bank": "logs/suite-contact-splits-01/bank",
+  "manifest_sha256": "afeef3a81125dd7c5e8aadf9440bd2f2b6529d15e077019a927638be4037bb80",
+  "sealed": "sealed/test.jsonl",
+  "target_slots": [
+    8,
+    13,
+    1
+  ],
+  "partitions": {
+    "test": {
+      "first_game": 0,
+      "games": 3072,
+      "turns": 171789,
+      "retained": 59105,
+      "legal_alternatives": 1266755,
+      "sha256": "af6e9036ae58b41cb12f6fbab1b90edf7cca44618b304d8c2d4423788d734b66"
+    },
+    "valid": {
+      "first_game": 3072,
+      "games": 640,
+      "turns": 36368,
+      "retained": 12888,
+      "legal_alternatives": 275832,
+      "sha256": "3e0aa12ec47b0b2713114088e8452b93f764847b45ae25fad0083d1bebacf14e",
+      "contact_slots": {
+        "1": 1315,
+        "2": 759,
+        "3": 302,
+        "4": 1064,
+        "5": 750,
+        "6": 775,
+        "7": 1134,
+        "8": 1533,
+        "9": 436,
+        "10": 1103,
+        "11": 300,
+        "12": 529,
+        "13": 960,
+        "14": 1358,
+        "15": 567,
+        "16": 3
+      }
+    },
+    "train": {
+      "first_game": 3712,
+      "games": 4096,
+      "turns": 227515,
+      "retained": 79505,
+      "legal_alternatives": 1689097,
+      "sha256": "ccc03914c36565d9b047d4eed3d4fe1745e34fbf166a13a78ea1f261a8b7737d",
+      "contact_slots": {
+        "1": 7538,
+        "2": 5085,
+        "3": 1805,
+        "4": 6724,
+        "5": 4914,
+        "6": 5004,
+        "7": 6831,
+        "8": 9228,
+        "9": 2644,
+        "10": 6536,
+        "11": 1761,
+        "12": 3280,
+        "13": 6154,
+        "14": 8500,
+        "15": 3484,
+        "16": 17
+      }
+    }
+  },
+  "neondojo": {
+    "archive": "local-data/suite-contact-splits-01",
+    "report_sha256": "0d6ec9e4cd1004891ae31bf78cbb8bb9085cb9b6eb480c53a07d2a39c713f1b8",
+    "audit_sha256": "e6c5b6c53d3a4d61dcae613099f51ffdd7d4b526291c3a979e7b61982c158617",
+    "history_sha256": "bee752dea73ed6da2d52894d67340bc454a44376d595d53aa2c45df831dd3c1d",
+    "query_sha256": "cfbc126257ab8cfe084acfd9015e9a6ff19e5924443a61e5e3007ffb630450ae",
+    "blocked_sha256": "9d307d7a1c00d5badcd798a9bf57aa9e7cbef313522a0b96d3db1c37eaf276b2",
+    "distinct_queries": 6556674,
+    "distinct_hits": 1095043,
+    "protected_overlaps": 0,
+    "cross_split_overlaps": 0
+  },
+  "development_files": {
+    "training": "train.jsonl",
+    "validation": "valid.jsonl"
+  }
+}
