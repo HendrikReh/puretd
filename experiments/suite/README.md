@@ -10,9 +10,9 @@ PureTD, [NeonGammon](https://github.com/HendrikReh/neongammon) and [NeonDojo](ht
 | --- | --- | --- |
 | P0 centered-cube | NeonDojo with PureTD | Keep `stage12-cash` opt-in at 1 ply. [Timing tests](#timing-the-first-cash) favor cashing on average. [Whole-game strength](#whole-game-strength) against the 2-ply mix remains uncertain. |
 | P0 scoring | NeonDojo | Throughout the work, check eligibility, played and best move depth, PR convention and aggregation. Keep standalone play and analysis working without GNUbg. |
-| P0 latency | NeonDojo | [4-ply review](#four-ply-checker-latency) completed. Review the grouped evaluation for integration. Keep double threes as a regression case. |
-| P1 data | PureTD with both consumers | **Next.** Register split manifests and exclusions before generating labels. Keep independent games sealed until the policy and exports are frozen. |
-| P1 contact | PureTD | After the split review, compare targeted weighting, matched broad contact and the original parent. |
+| P0 latency | NeonDojo | [Grouped evaluation](#four-ply-checker-latency) merged in [NeonDojo #769](https://github.com/HendrikReh/neondojo/pull/769). Keep double threes as a regression case. |
+| P1 data | PureTD with both consumers | [Shared contact games](#shared-contact-games) frozen and audited. Keep the 3,072 test games sealed until the policy and exports are frozen. |
+| P1 contact | PureTD | **Next.** Review the development label plan, then reserve a separate job. Compare targeted weighting with matched broad contact and the original parent. |
 | P2 snake | NeonGammon with NeonDojo | Keep narrow routing offline. Check prime holders with the opponent on the bar and transfer to search before considering a new specialist. |
 | P2 money | PureTD | Open a separate cubeful pilot only for a confirmed residual model error after the P0 checks. |
 | P3 transfer | NeonDojo with both engines | Test search, rollouts, difficulty and idle latency. Record a separate adoption decision for each consumer. |
@@ -84,6 +84,31 @@ On December 16, 2026 NeonDojo profiled the original opt-in Stage 12 on the idle 
 - All 1,115 ranked plays and all 40 cube results matched bit for bit in uncapped centered Jacoby play without beavers. Three fresh-process repeats of double threes moved from 37.313–38.434 to 33.400–34.371 s. Only one pair enters the aggregate. Peak process memory rose from 92.19 to 98.70 MiB.
 - NeonDojo archived the interrupted first attempt in `local-data/stage12-latency-01/` and the completed run in `local-data/stage12-latency-02/report.md` (SHA-256 `2e777ee0af3b9b3e5f82c3cbd08a75ed7efd4d23c3843ec0bd1210106d708660`). Reuse the frozen cases only for performance and regression checks. Check more high-branching rolls and sustained analysis before drawing conclusions about worst-case latency.
 
+### Shared contact games
+
+**December 16, 2026. Data audit passed.** The [shared receipt](suite-contact-splits-01.json) pins the unlabelled bank for both contact arms. No teacher, training or strength evaluation ran. NeonDojo generated 7,808 complete Stage 11R raw 1-ply games without cube or bearoff lookup. Each game uses seed 13,100,000,000 plus its index.
+
+| Partition | Game indices, inclusive | Raw turns | Retained decisions | Legal alternatives |
+| --- | --- | ---: | ---: | ---: |
+| Sealed test | 0–3,071 | 171,789 | 59,105 | 1,266,755 |
+| Validation | 3,072–3,711 | 36,368 | 12,888 | 275,832 |
+| Training | 3,712–7,807 | 227,515 | 79,505 | 1,689,097 |
+
+Reserve every raw turn of the higher-priority games in table order, even a discarded turn. Each retained decision has an ordinary contact root, two or more legal plays and a unique root within its partition. Compare the root and all legal successors in both orientations. The audit regenerated every legal set and route with the archived checker executable. It found **zero protected or cross-partition overlaps** in the retained rows.
+
+The three target categories account for 22,920 training and 3,808 validation decisions. Anchoring vs anchoring has just 17 training examples and three validation examples. Avoid using its separate result to select a checkpoint. These are counts of the frozen files. Historical self-play without position records cannot be checked.
+
+The inherited archive, independent Snake roots, PureTD and NeonGammon pilot banks, local regression records, 500,000-game frequency screen and 81,296 paired dice streams all contribute exclusions. Pre-roll checks cover all 21 rolls. The two legacy collections each had a board with no checkers on either side. Both are recorded in the audit and have no legal expansion. The intersection of 1,095,043 identities applies only to the 6,556,674 queried identities in this proposal.
+
+Before any label job, verify the local bank from the PureTD checkout containing the files.
+
+```sh
+bank=logs/suite-contact-splits-01/bank
+python3 tools/suite_splits.py verify "$bank" afeef3a81125dd7c5e8aadf9440bd2f2b6529d15e077019a927638be4037bb80
+```
+
+Give the teacher only `train.jsonl` for fitting and `valid.jsonl` for selection. Keep raw trajectories, the sealed file and independent referees outside that workflow. Record the teacher, parent digest, sampling and weighting rule, seeds, compute budget, model selection metric and stopping rule before reservation. Both arms use the same positions and labels. Keep the parent unchanged.
+
 ### Experiments to run
 
 **Centered cube.** NeonDojo completed the cross-family and development timing checks. A future change still needs a frozen policy and new whole games against deeper opponents. Preserve the three adverse roots, saved scoring checks and unchanged controls for matches, beavers, caps, non-Jacoby play, Snake, races and bearoffs.
@@ -134,6 +159,7 @@ Reserve entire games for training, validation or final testing. Keep all rolls o
 
 | Protected collection | Local reference | Allowed use |
 | --- | --- | --- |
+| [Shared contact games](suite-contact-splits-01.json) | PureTD `logs/suite-contact-splits-01/bank/manifest.json` and NeonDojo `local-data/suite-contact-splits-01/report.md` | Development files for the two contact arms. Seal `sealed/test.jsonl` and reserve all raw games against later banks. |
 | Earlier games and specialists through 12.3 | [12.4 exclusion archive](https://github.com/HendrikReh/neondojo/blob/main/tools/neongammon/stage124_prepare.py) with `reserved/history.json` and `reserved/blocked.bin` | Verify inherited exclusions before adding new games |
 | [12.4 games](https://github.com/HendrikReh/neondojo/blob/main/docs/development/stage124.md) | `splits/test.jsonl`, digest in `evaluation/results.json` | Historical comparisons and exclusions |
 | [12.5 games and XG](https://github.com/HendrikReh/neondojo/blob/main/docs/development/stage125.md) | `test/manifest.json`, `xg/results.json` | Historical paired differences and exclusions |
