@@ -1,4 +1,4 @@
-"""Fit the matched Contact 02 arms. Publish only the fixed fourth epoch."""
+"""Fit the matched contact arms. Publish only the fixed fourth epoch."""
 
 import argparse
 import json
@@ -15,17 +15,16 @@ import suite_fit
 import suite_fit_data as data
 import suite_labels as labels
 
-FIT = protocol.PLAN["fit"]
 VALIDATOR = protocol.LOG / "suite-contact-fit-tools-01/suite_contact_validate"
 VALIDATOR_SHA = "b22fa53687a75506bf190d944da3c37db4714da2085a99ea2bc26e421f4f2692"
 
 
-def prepared():
-    folder, graded = teacher.completed()
-    reviews, receipt = protocol.previous("review")
+def prepared(experiment=protocol.CONTACT02):
+    folder, graded = teacher.completed(experiment)
+    reviews, receipt = protocol.previous("review", experiment)
     if (
         receipt["labels"] != graded["files"]
-        or receipt["confirmed"] < review.REVIEW["min_confirmed"]
+        or receipt["confirmed"] < experiment.plan["review"]["min_confirmed"]
     ):
         raise ValueError("Wrong bank or insufficient confirmations")
     for name, digest in receipt["files"].items():
@@ -33,8 +32,8 @@ def prepared():
     return folder, graded, reviews, receipt
 
 
-def training_rows(folder, graded, reviews, receipt):
-    eligible, sample = review.choose(data.rows(folder / "train.jsonl"))
+def training_rows(folder, graded, reviews, receipt, experiment=protocol.CONTACT02):
+    eligible, sample = review.choose(data.rows(folder / "train.jsonl"), experiment)
     if eligible != receipt["eligible"] or len(sample) != receipt["reviewed"]:
         raise ValueError("Review population changed")
     confirmed = set()
@@ -58,14 +57,19 @@ def training_rows(folder, graded, reviews, receipt):
         or size != protocol.PART["train"]["decisions"]
     ):
         raise ValueError("Review coverage changed")
-    weights = review.weights(size, len(confirmed))
+    weights = review.weights(size, len(confirmed), experiment.plan["review"])
+    if (
+        weights[True] != receipt["targeted"]["confirmed"]
+        or weights[False] != receipt["targeted"]["other"]
+    ):
+        raise ValueError("Review weight mismatch")
     result = []
     for row in data.rows(folder / "train.jsonl"):
         hit = (row["game"], row["turn"]) in confirmed
         result.append(labels.shortlist(row, {"broad": 1.0, "targeted": weights[hit]}))
     if len(result) != size or any(
         abs(math.fsum(r["weights"][arm] for r in result) - size) > 1e-7
-        for arm in FIT["arms"]
+        for arm in experiment.plan["fit"]["arms"]
     ):
         raise ValueError("Unmatched fit weights")
     return result
@@ -90,23 +94,24 @@ def changes(rows, picks):
     }
 
 
-def fit(out, deadline):
+def fit(out, deadline, experiment=protocol.CONTACT02):
     import suite_fit_train as train
     import torch
 
+    recipe = experiment.plan["fit"]
     torch.set_num_threads(1)
     protocol.inputs()
     if (
-        FIT["batch"] != train.FIT["batch"]
-        or FIT["epochs"] != train.FIT["epochs"]
-        or FIT["arms"] != train.FIT["arms"]
-        or FIT["selected_epoch"] != FIT["epochs"]
+        recipe["batch"] != train.FIT["batch"]
+        or recipe["epochs"] != train.FIT["epochs"]
+        or recipe["arms"] != train.FIT["arms"]
+        or recipe["selected_epoch"] != recipe["epochs"]
         or train.distill.TEMPERATURE != train.FIT["temperature"]
         or train.FIT["frozen_hidden_layers"] != 3
     ):
         raise ValueError("Changed matched recipe")
-    folder, graded, reviews, receipt = prepared()
-    bank, manifest = teacher.development()
+    folder, graded, reviews, receipt = prepared(experiment)
+    bank, manifest = teacher.development(experiment)
     models = out / "models"
     models.mkdir()
     parent = train.fit.ProbNetwork.load(str(protocol.MODEL)).eval()
@@ -122,7 +127,7 @@ def fit(out, deadline):
         or baseline["decisions"] != protocol.PART["validation"]["decisions"]
     ):
         raise ValueError("Changed validation coverage")
-    records = training_rows(folder, graded, reviews, receipt)
+    records = training_rows(folder, graded, reviews, receipt, experiment)
     arrays, weights = train.training_bank(
         parent,
         records,
@@ -133,18 +138,21 @@ def fit(out, deadline):
     )
     del records
     selected = {}
+    picks_by_model = {"parent": scorer.picks}
     curve = []
-    for arm in FIT["arms"]:
+    elapsed = {}
+    for arm in recipe["arms"]:
+        started = time.monotonic()
         limit = min(
-            deadline, time.monotonic() + 60 * protocol.LIMIT["fit_minutes_per_arm"]
+            deadline, started + 60 * experiment.plan["limits"]["fit_minutes_per_arm"]
         )
         epochs = train.epochs(
             parent,
             arrays,
             weights[arm],
-            FIT["order_seed"],
+            recipe["order_seed"],
             limit,
-            shuffle_sha=FIT["shuffle_sha256"],
+            shuffle_sha=recipe["shuffle_sha256"],
         )
         path = models / (arm + ".bin")
         for model, epoch in epochs:
@@ -154,11 +162,11 @@ def fit(out, deadline):
             curve.append(stats)
             print(json.dumps(stats), flush=True)
             labels.write_json(out / "curve.json", curve)
-            if epoch["epoch"] == FIT["selected_epoch"]:
+            if epoch["epoch"] == recipe["selected_epoch"]:
                 picks = scorer.picks
                 meta = {
                     **stats,
-                    "protocol": protocol.PLAN["protocol"],
+                    "protocol": experiment.name,
                     "manifest": graded["bank_sha256"],
                 }
                 saved = train.publish(out, model, meta)
@@ -169,35 +177,42 @@ def fit(out, deadline):
                     or picks != scorer.picks
                 ):
                     raise ValueError("Export validation picks changed")
+                picks_by_model[arm] = picks
                 selected[arm] = {**saved, "changes": changes(validation, picks)}
         results = [r for r in curve if r["arm"] == arm]
         if (
-            len(results) != FIT["epochs"]
-            or sum(r["visits"] for r in results) != FIT["visits_per_arm"]
-            or sum(r["updates"] for r in results) != FIT["updates_per_arm"]
+            len(results) != recipe["epochs"]
+            or sum(r["visits"] for r in results) != recipe["visits_per_arm"]
+            or sum(r["updates"] for r in results) != recipe["updates_per_arm"]
             or arm not in selected
         ):
             raise ValueError("Compute budget mismatch")
         protocol.remaining(limit)
+        elapsed[arm] = time.monotonic() - started
+    labels.write_json(out / "validation-picks.json", picks_by_model)
     study.checked(bank / "manifest.json", graded["bank_sha256"])
     freeze = {
         "models": {f.name: study.digest(f) for f in models.iterdir()},
-        "recipe": FIT,
+        "recipe": recipe,
+        "curve_sha256": study.digest(out / "curve.json"),
+        "picks_sha256": study.digest(out / "validation-picks.json"),
+        "weights": receipt["targeted"],
         "arms": selected,
         "baseline": baseline,
         "split": manifest,
         "teacher": study.PLAN["teacher"],
         "artifacts": protocol.FROZEN["artifacts"],
-        "protocol_sha256": protocol.PLAN_SHA,
+        "protocol_sha256": experiment.sha,
         "review_sha256": study.digest(reviews / "report.json"),
         "labels": graded["files"],
         "policy": "Raw 0-ply all phases, no cube, no table",
-        "games": protocol.PLAN["paired_games"],
-        "referees": protocol.PLAN["checker"],
+        "games": experiment.plan["paired_games"],
+        "referees": experiment.plan["checker"],
     }
     labels.write_json(out / "freeze.json", freeze)
     return {
         "selected": selected,
+        "active_seconds": elapsed,
         "baseline": baseline,
         "freeze_sha256": study.digest(out / "freeze.json"),
     }

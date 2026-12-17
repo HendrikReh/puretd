@@ -254,7 +254,9 @@ def test_completed_review_below_minimum_cannot_start_fit(tmp_path, monkeypatch):
     monkeypatch.setattr(protocol.queue, "DATABASE", tmp_path / "test.sqlite")
     monkeypatch.setattr(protocol, "LOG", tmp_path)
     monkeypatch.setattr(protocol.suite_fit, "other_work", lambda: False)
-    monkeypatch.setattr(teacher, "completed", lambda: (tmp_path, {"files": {}}))
+    monkeypatch.setattr(
+        teacher, "completed", lambda experiment: (tmp_path, {"files": {}})
+    )
     result = {"advance": False, "confirmed": 1023, "labels": {}}
     protocol.run("review", 1, {}, lambda out, deadline: result)
     status = protocol.queue.status()
@@ -262,7 +264,9 @@ def test_completed_review_below_minimum_cannot_start_fit(tmp_path, monkeypatch):
     assert status["history"][0]["decision"] == "stop"
     with pytest.raises(ValueError, match="No successful predecessor"):
         fit.prepared()
-    monkeypatch.setattr(protocol, "previous", lambda phase: (tmp_path, result))
+    monkeypatch.setattr(
+        protocol, "previous", lambda phase, experiment: (tmp_path, result)
+    )
     with pytest.raises(ValueError, match="insufficient confirmations"):
         fit.prepared()
     assert not (tmp_path / "suite-contact-fit-02").exists()

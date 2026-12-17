@@ -1,0 +1,952 @@
+{
+  "active_seconds": {
+    "broad": 8.020969542005332,
+    "targeted": 6.103395124999224
+  },
+  "curve": [
+    {
+      "arm": "broad",
+      "changed": 76,
+      "decisions": 8192,
+      "epoch": 1,
+      "export_sha256": "74186a8d5a4768332ec10d344f1d91896aee957234f81b04fc8c6d85adff15dc",
+      "loss": 0.1359111238270998,
+      "plays": 174431,
+      "pr": 0.8465595283269067,
+      "probability_rmse": 0.0008382454189771769,
+      "seed": 1336709,
+      "updates": 256,
+      "visits": 65536
+    },
+    {
+      "arm": "broad",
+      "changed": 98,
+      "decisions": 8192,
+      "epoch": 2,
+      "export_sha256": "d0ec953d4b593a1e06915e2316aaa81b77664abcfcce713bf0bd054e1317de3d",
+      "loss": 0.13589233200764284,
+      "plays": 174431,
+      "pr": 0.832829822684289,
+      "probability_rmse": 0.0009070523634664826,
+      "seed": 1336709,
+      "updates": 256,
+      "visits": 65536
+    },
+    {
+      "arm": "broad",
+      "changed": 113,
+      "decisions": 8192,
+      "epoch": 3,
+      "export_sha256": "b82b303f7b0851ec59c92e6195ecbc914bca913da42b5df2087e0061676704c9",
+      "loss": 0.13588346756296232,
+      "plays": 174431,
+      "pr": 0.8323066117554845,
+      "probability_rmse": 0.0009788413553621417,
+      "seed": 1336709,
+      "updates": 256,
+      "visits": 65536
+    },
+    {
+      "arm": "broad",
+      "changed": 123,
+      "decisions": 8192,
+      "epoch": 4,
+      "export_sha256": "0f4963766cb6f696e0c871c2c2bce51c3d6ae11cddeb5695e4debe525ac3593b",
+      "loss": 0.1358769736252725,
+      "plays": 174431,
+      "pr": 0.8357883407370537,
+      "probability_rmse": 0.0010073759265849464,
+      "seed": 1336709,
+      "updates": 256,
+      "visits": 65536
+    },
+    {
+      "arm": "targeted",
+      "changed": 58,
+      "decisions": 8192,
+      "epoch": 1,
+      "export_sha256": "b6fe128c5abc0dcd0702bb83aacd39f7bdc16dd1e110d6d2f54935612f20952f",
+      "loss": 0.13767396687762812,
+      "plays": 174431,
+      "pr": 0.8543364155570998,
+      "probability_rmse": 0.0009072500754293356,
+      "seed": 1336709,
+      "updates": 256,
+      "visits": 65536
+    },
+    {
+      "arm": "targeted",
+      "changed": 74,
+      "decisions": 8192,
+      "epoch": 2,
+      "export_sha256": "b65d1ff9f34a58a4c9d4a5afa76a58547401c8c008522d43b7989e288d17ccc0",
+      "loss": 0.1376414645346813,
+      "plays": 174431,
+      "pr": 0.8509731683261634,
+      "probability_rmse": 0.0010280689532819376,
+      "seed": 1336709,
+      "updates": 256,
+      "visits": 65536
+    },
+    {
+      "arm": "targeted",
+      "changed": 89,
+      "decisions": 8192,
+      "epoch": 3,
+      "export_sha256": "8571e2715472a899b9319370da40c5feac47a084ba41ffcf5c3fe9556f885c04",
+      "loss": 0.1376205202541314,
+      "plays": 174431,
+      "pr": 0.8549849394512421,
+      "probability_rmse": 0.0012152864215879931,
+      "seed": 1336709,
+      "updates": 256,
+      "visits": 65536
+    },
+    {
+      "arm": "targeted",
+      "changed": 101,
+      "decisions": 8192,
+      "epoch": 4,
+      "export_sha256": "9bb08e26e6c5c0d430f44d4b05939cf8ac2c3ec4da2c188ebfba8f3f5fbc2b36",
+      "loss": 0.13760269776685163,
+      "plays": 174431,
+      "pr": 0.8626449636039979,
+      "probability_rmse": 0.0011563790344469912,
+      "seed": 1336709,
+      "updates": 256,
+      "visits": 65536
+    }
+  ],
+  "fit_revision": "41b6c199f525ede58246a212a179264e3ed49359",
+  "freeze": {
+    "arms": {
+      "broad": {
+        "arm": "broad",
+        "changed": 123,
+        "changes": {
+          "1": {
+            "changed": 30,
+            "decisions": 686,
+            "gains_pr": 0.09442135384822205,
+            "regressions_pr": -0.18400406741887418
+          },
+          "10": {
+            "changed": 7,
+            "decisions": 769,
+            "gains_pr": 0.028695441268975466,
+            "regressions_pr": -0.03704010122619153
+          },
+          "11": {
+            "changed": 1,
+            "decisions": 203,
+            "gains_pr": 0.021306751984093576,
+            "regressions_pr": 0.0
+          },
+          "12": {
+            "changed": 5,
+            "decisions": 309,
+            "gains_pr": 0.030780397958354272,
+            "regressions_pr": -0.07617010653597638
+          },
+          "13": {
+            "changed": 7,
+            "decisions": 565,
+            "gains_pr": 0.02902114549569324,
+            "regressions_pr": -0.006391938808744987
+          },
+          "14": {
+            "changed": 5,
+            "decisions": 917,
+            "gains_pr": 0.02842148686703315,
+            "regressions_pr": -0.008507161487539825
+          },
+          "15": {
+            "changed": 11,
+            "decisions": 342,
+            "gains_pr": 0.030388739722514012,
+            "regressions_pr": -0.05782230032814874
+          },
+          "2": {
+            "changed": 9,
+            "decisions": 486,
+            "gains_pr": 0.016428123960279144,
+            "regressions_pr": -0.04416980125285961
+          },
+          "3": {
+            "changed": 3,
+            "decisions": 193,
+            "gains_pr": 0.23390483979734114,
+            "regressions_pr": -0.04778949090236209
+          },
+          "4": {
+            "changed": 11,
+            "decisions": 635,
+            "gains_pr": 0.03418061207598588,
+            "regressions_pr": -0.07877518811563808
+          },
+          "5": {
+            "changed": 10,
+            "decisions": 497,
+            "gains_pr": 0.1129632144866575,
+            "regressions_pr": -0.08165852824447141
+          },
+          "6": {
+            "changed": 1,
+            "decisions": 569,
+            "gains_pr": 0.026581930045712812,
+            "regressions_pr": 0.0
+          },
+          "7": {
+            "changed": 4,
+            "decisions": 743,
+            "gains_pr": 0.035342546042009766,
+            "regressions_pr": -0.01606216822145444
+          },
+          "8": {
+            "changed": 13,
+            "decisions": 1015,
+            "gains_pr": 0.05099467309237701,
+            "regressions_pr": -0.03324459339010304
+          },
+          "9": {
+            "changed": 6,
+            "decisions": 263,
+            "gains_pr": 0.12181387654728762,
+            "regressions_pr": -0.025600435729262492
+          },
+          "all": {
+            "changed": 123,
+            "decisions": 8192,
+            "gains_pr": 0.05001038056207108,
+            "regressions_pr": -0.04677023025578819
+          }
+        },
+        "checkpoint_sha256": "fe7175a5e6b73533bcb8ce9551cb31dd1c66f89f8cc75440a2b685ff61f00b5b",
+        "decisions": 8192,
+        "epoch": 4,
+        "export_sha256": "0f4963766cb6f696e0c871c2c2bce51c3d6ae11cddeb5695e4debe525ac3593b",
+        "loss": 0.1358769736252725,
+        "manifest": "db8170748ee5b6337c5bd712245014d36756f739cea7ca8aea2bd36c609042f7",
+        "plays": 174431,
+        "pr": 0.8357883407370537,
+        "probability_rmse": 0.0010073759265849464,
+        "protocol": "suite-contact-03",
+        "seed": 1336709,
+        "updates": 256,
+        "visits": 65536
+      },
+      "targeted": {
+        "arm": "targeted",
+        "changed": 101,
+        "changes": {
+          "1": {
+            "changed": 21,
+            "decisions": 686,
+            "gains_pr": 0.05640923018423357,
+            "regressions_pr": -0.19466689768798498
+          },
+          "10": {
+            "changed": 5,
+            "decisions": 769,
+            "gains_pr": 0.013041587350272388,
+            "regressions_pr": -0.03611099735503079
+          },
+          "11": {
+            "changed": 0,
+            "decisions": 203,
+            "gains_pr": 0.0,
+            "regressions_pr": 0.0
+          },
+          "12": {
+            "changed": 7,
+            "decisions": 309,
+            "gains_pr": 0.030780397958354272,
+            "regressions_pr": -0.08942471352981518
+          },
+          "13": {
+            "changed": 8,
+            "decisions": 565,
+            "gains_pr": 0.03464624153829254,
+            "regressions_pr": -0.009649095282090448
+          },
+          "14": {
+            "changed": 7,
+            "decisions": 917,
+            "gains_pr": 0.016046795616233102,
+            "regressions_pr": -0.021851114774348302
+          },
+          "15": {
+            "changed": 10,
+            "decisions": 342,
+            "gains_pr": 0.003463430711400439,
+            "regressions_pr": -0.05603389956100642
+          },
+          "2": {
+            "changed": 8,
+            "decisions": 486,
+            "gains_pr": 0.010253248330006383,
+            "regressions_pr": -0.04416980125285961
+          },
+          "3": {
+            "changed": 4,
+            "decisions": 193,
+            "gains_pr": 0.2654593225587835,
+            "regressions_pr": -0.0902633592872422
+          },
+          "4": {
+            "changed": 5,
+            "decisions": 635,
+            "gains_pr": 0.00033481853214774543,
+            "regressions_pr": -0.028465019436333124
+          },
+          "5": {
+            "changed": 9,
+            "decisions": 497,
+            "gains_pr": 0.033307303365327466,
+            "regressions_pr": -0.10485319004692062
+          },
+          "6": {
+            "changed": 0,
+            "decisions": 569,
+            "gains_pr": 0.0,
+            "regressions_pr": 0.0
+          },
+          "7": {
+            "changed": 1,
+            "decisions": 743,
+            "gains_pr": 0.0,
+            "regressions_pr": -0.023958500108680367
+          },
+          "8": {
+            "changed": 12,
+            "decisions": 1015,
+            "gains_pr": 0.028320104617790637,
+            "regressions_pr": -0.03767365892532424
+          },
+          "9": {
+            "changed": 4,
+            "decisions": 263,
+            "gains_pr": 0.06288176706988549,
+            "regressions_pr": -0.025600435729262492
+          },
+          "all": {
+            "changed": 101,
+            "decisions": 8192,
+            "gains_pr": 0.025876131019231252,
+            "regressions_pr": -0.0494926035798926
+          }
+        },
+        "checkpoint_sha256": "8203256bf259efe4f5bfe329a7158c46faf1e5394e91f89e154db38d4f226e81",
+        "decisions": 8192,
+        "epoch": 4,
+        "export_sha256": "9bb08e26e6c5c0d430f44d4b05939cf8ac2c3ec4da2c188ebfba8f3f5fbc2b36",
+        "loss": 0.13760269776685163,
+        "manifest": "db8170748ee5b6337c5bd712245014d36756f739cea7ca8aea2bd36c609042f7",
+        "plays": 174431,
+        "pr": 0.8626449636039979,
+        "probability_rmse": 0.0011563790344469912,
+        "protocol": "suite-contact-03",
+        "seed": 1336709,
+        "updates": 256,
+        "visits": 65536
+      }
+    },
+    "artifacts": {
+      "source_sha256": {
+        "c_api/libpuretd_neon.so": "6245b0f56c773bfbdf6f89f2ff4f697daf907953502b0e1ccdb80dda4815d6dc",
+        "c_api/puretd_py.py": "02a859a5a35e661752b560ae6fd658cc6c4d31cddcdca3ecb3251b5e4afd3866",
+        "experiments/head_to_head/variance.py": "89fc56a6b9cc0d1d82da883777892c34f971d59cbebae2dc98bcc3d19af2e7ea",
+        "tools/export_bgnv_stdlib.py": "bd5185893fb8fa8aefdf8f6fd0c46a13876e2bf8e3810083ac4f35d2af06b546",
+        "tools/suite_contact.py": "1391a5a82bc969d2f8edf50509634c32990442c909c41fa3ac84144f57184602",
+        "tools/suite_eval_stats.py": "e56f2a8cc16e785afc82bb57b446eaf8454e19803b3234eb4afde7c773764a4d",
+        "tools/suite_evaluate.py": "1376f046d1d8dee76f7bc39540713dc36b7cc313d3282309dc6a28f3468c4986",
+        "tools/suite_fit.py": "f905f84735756e9c14f481d570e10e451e2e4c78b744dc73c0259f9996e58361",
+        "tools/suite_fit_data.py": "806433e5a01e076eb4b153db3b345c304f6fbfd98ff2dcfb37e07caec814efca",
+        "tools/suite_label_engines.py": "9fb8409bcff17dd2856c8916f899604d3b300453c8125dd6f5f5207063c81534",
+        "tools/suite_labels.py": "2627a86aebf9a925bf8dd83cf6aa3a8ebd21f265858589c8a1dc32ab41908f5c",
+        "tools/suite_queue.py": "3a8ddf723868296b896fa7dae5c77704e4b1d4220a66a9b1ef7e2057064b0a2e",
+        "tools/suite_teacher.py": "771f60a8c564bfdac29b630a5bfe89a252bdb4ae9591b529bd18bd015a439d65"
+      },
+      "tachi": {
+        "assets": {
+          "bebop.dat": "fcf55052684051688441b62f9e97b36bf6c1c5e2fb83f0fdbe65c0b2d1ac8d2f",
+          "v6_192_nf.bnn": "09f303239c93da798af0a828579f0971e4a604fe6daf2a77c2ff9d6adbfe66f8",
+          "v6_192_nf.cnn": "8397d3e31e3095ef439f86e3f3fec769623a0b09e5b4f72f4a5c75f9feed3ac8",
+          "v6_192_nf.knn": "eab154ab717067c13ef8eb47495518f8073f8c2daa8e2b4e0ab7707fc68910b6",
+          "v6_192_nf.pnn": "bf96faa910a1b6c1bc1363f1c28c5302ca1fcc125368200c09f98487ec1131e2",
+          "v6_192_nf.rnn": "4ad9bd986bcf3ba846f9004552b00c946edc8f2fc4543ec9595809a9d1b947ea",
+          "v6_192_nf.tnn": "088789ee70f13e9b7a6eec5f58c64d9942be440c108007dd1d6da48d34905204"
+        },
+        "binary": "aa6de58770f9b3256a81c5d71fdc49c8b1cef0e7a52b8bbd0769415dfabaa964",
+        "depth": "BGBlitz 2-ply",
+        "seed": 0
+      },
+      "teacher": {
+        "cubeful": false,
+        "data_sha256": {
+          "gnubg.wd": "bb045bb416c70706ba34ad64595af2b43cac3722560b6ab01829eb719417153b",
+          "gnubg_os0.bd": "38089567e87a681682bb4ff53f30d781af215fc04debbdff3f61b6db68547a49",
+          "gnubg_ts0.bd": "9eac8a2c697dae8a09f2e5653022084b9e725df6c32950cb5299b273fc64500f"
+        },
+        "deterministic": true,
+        "engine": "GNU Backgammon 1.08.003 20261117",
+        "jacoby": false,
+        "native_ply": 2,
+        "noise": 0,
+        "probability_perspective": "next roller",
+        "prune": true,
+        "root_filter": false,
+        "sha256": "31238e3a9f81fbafc91c8cd5c4ce755d41de8003818eab717d153e25d845f8ca",
+        "threads_per_worker": 1,
+        "workers": 6
+      },
+      "tools": {
+        "gnubg_stage12.py": "78da4caca61b398a879d050e00c6a1f2fb13fcb0073f7348413d51ad78a21fcc",
+        "stage124_expert.py": "6c81712c0913dedbf161df0dc1a9023f48568342aee5c334bdaeb4018e551e35",
+        "stage12_lab": "5c732e51a28f1f27f1db93c67d2cedd0263e4fc8f1e546f5b6dc10d57fb64871",
+        "suite_contact_review": "eb6010b31bc397648b9a445030e80418eef571bc7f1fda99f217c244598ccc5f"
+      }
+    },
+    "baseline": {
+      "changed": 0,
+      "decisions": 8192,
+      "plays": 174431,
+      "pr": 0.8390284910433365,
+      "probability_rmse": 0.0
+    },
+    "comparison": {
+      "gate": "Complete healthy arms. Require adjusted mean >= 1.5, upper 95% bound > 0 and absolute luck z < 3. Require a second receipt before Tier 1.",
+      "primary": "targeted minus broad against the same parent",
+      "stages": {
+        "development": {
+          "pair_seeds_sha256": "807b97d79ed451d0f66ceb973404a83e2355587eae1facee1f5b04896ddcfa6a",
+          "strength": {
+            "backend": "neon",
+            "beta": 1.0,
+            "bf16": "0",
+            "chunk_pairs": 50,
+            "every": 1,
+            "game_mode": "cubeless-money",
+            "opening_correction": false,
+            "pair_start": 0,
+            "pairs": 5000,
+            "plies": [
+              0,
+              0
+            ],
+            "seed": 13387903,
+            "seed_namespace": "puretd-cubeless-vr-v1",
+            "single_pass": true,
+            "workers": 9
+          }
+        },
+        "tier1": {
+          "pair_seeds_sha256": "13c5eb01b6075db4c487b22230f2e8c8b2892341922ca08d56192fa5cefbc6f8",
+          "strength": {
+            "backend": "neon",
+            "beta": 1.0,
+            "bf16": "0",
+            "chunk_pairs": 50,
+            "every": 1,
+            "game_mode": "cubeless-money",
+            "opening_correction": false,
+            "pair_start": 0,
+            "pairs": 5000,
+            "plies": [
+              0,
+              0
+            ],
+            "seed": 13387904,
+            "seed_namespace": "puretd-cubeless-vr-v1",
+            "single_pass": true,
+            "workers": 9
+          }
+        }
+      },
+      "targeting": "Targeted must pass both screens with positive fresh targeted-minus-broad lower bound.",
+      "units": "Raw and luck-adjusted mEq/game. Paired 95% normal intervals over swapped-seat pair means."
+    },
+    "curve_sha256": "9a940cb6e9289563351382430abf6df16116d20e31c6a8273bf822598f6e051a",
+    "fit_plan_sha256": "4d33744cadb77c69298430cf0afe3827aa5195bcd5ba87aa0a3027cbc3c79720",
+    "games": {
+      "backend": "neon",
+      "bearoff": false,
+      "beta": 1,
+      "cube": false,
+      "development": {
+        "pairs": 5000,
+        "seed": 13387903
+      },
+      "every": 1,
+      "maximum_absolute_luck_z_exclusive": 3,
+      "minimum_mean_mEq": 1.5,
+      "opening_correction": false,
+      "plies": [
+        0,
+        0
+      ],
+      "tier1": {
+        "pairs": 5000,
+        "seed": 13387904
+      }
+    },
+    "labels": {
+      "train.jsonl": "3f3843acbe6514911199fd088846438173338d13a9f84ba0abc338e21cb1b1bf",
+      "valid.jsonl": "92161c74bf12d725ffe1fa3e69dd86cdc114bde3f019623b36c8944bb60e5587"
+    },
+    "models": {
+      "broad.bin": "0f4963766cb6f696e0c871c2c2bce51c3d6ae11cddeb5695e4debe525ac3593b",
+      "broad.pt": "fe7175a5e6b73533bcb8ce9551cb31dd1c66f89f8cc75440a2b685ff61f00b5b",
+      "parent.bin": "8acaf7315f8a4640fbae74cd24380a123e13ae7cfd271c2458c0bf785fd9b37f",
+      "parent.pt": "b9fdc130418fcac99d01ccfbb7f0b3c91b93233e9617ea367187acf160af36f3",
+      "reference.pt": "fbb8a9b89efc83b4cd0eb6381d9c57141a5b0334890ecce917774ebe35dcce7f",
+      "targeted.bin": "9bb08e26e6c5c0d430f44d4b05939cf8ac2c3ec4da2c188ebfba8f3f5fbc2b36",
+      "targeted.pt": "8203256bf259efe4f5bfe329a7158c46faf1e5394e91f89e154db38d4f226e81"
+    },
+    "picks_sha256": "b0c6ee9e2c75a659f29c2de2b1ffbb569510740f66b2f510a010d3c37b622762",
+    "policy": "Raw 0-ply all phases, no cube, no table",
+    "protocol": "suite-contact-03",
+    "protocol_base": "12be153649e0d816b0bec027bcaadf0a9cd75ee2",
+    "protocol_sha256": "a7d35fc3661b8f6651f927190299f0a4e9909c30ab1c601875f644f46f2a76f3",
+    "recipe": {
+      "arms": [
+        "broad",
+        "targeted"
+      ],
+      "batch": 256,
+      "epochs": 4,
+      "order_seed": 1336709,
+      "recipe": "suite-contact-01.json#fit",
+      "selected_epoch": 4,
+      "shuffle_sha256": "7614c6bb7b2773fee88bac861b2a747eff430020a3fbbeab3f5f1de75c5a7273",
+      "updates_per_arm": 1024,
+      "visits_per_arm": 262144
+    },
+    "referees": {
+      "bootstrap_seed": 1339101,
+      "game_bootstraps": 10000,
+      "independent_decisions": 8192
+    },
+    "review_receipt_sha256": "fce6a6d2abe13ed6b29eaee49cc86e9d9649de13961552419526615302e277e6",
+    "review_sha256": "1eca8dc0dc8d8314c90cb2a0eb8c41eec8a94fcc2bbf4984a143e8e2d7b85d09",
+    "routing": "04169f978a5d8328ccda9276b9f7044ff637ef44",
+    "split": {
+      "blocked": 1738758,
+      "blocked_sha256": "0e15ef0ce11c3384592442052f348c95802133c4078a410012d52ef7fe588a0b",
+      "checks": {
+        "cross_partition_overlaps": 0,
+        "legal_and_route_mismatches": 0,
+        "protected_overlaps": 0
+      },
+      "development_plays": 1574003,
+      "earlier_sha256": "05f11d461708cd2227465504af70cc32fe3ff128aa826a3192c469f9cd022562",
+      "history": {
+        "additional_exclusions": {
+          "suite-contact-review-02/roots.bin": {
+            "additional_hits": 35703,
+            "records": 15949937
+          },
+          "suite-contact-splits-02-retry2/queries.bin": {
+            "additional_hits": 1965,
+            "records": 10372948
+          }
+        },
+        "contact01_keys": 6556674,
+        "continuation": 1592673,
+        "expand": 1615206,
+        "inherited": 173588,
+        "replay": 363852,
+        "screen": 806350
+      },
+      "partitions": {
+        "test": {
+          "counts": {
+            "duplicate": 5,
+            "forced": 24535,
+            "historical": 44039,
+            "kept": 58528,
+            "other": 45520
+          },
+          "first": 0,
+          "games": 3072,
+          "generator": "Stage 11R",
+          "legal_alternatives": 1238792,
+          "retained": 58528,
+          "sha256": "c2a1a5b1868f0fa9ff8eb7f8d1105576f1b20b5bb9dd605920eea0db6ba610a4"
+        },
+        "train": {
+          "counts": {
+            "duplicate": 9,
+            "earlier_split": 30,
+            "forced": 68361,
+            "historical": 117552,
+            "kept": 157824,
+            "other": 121255
+          },
+          "decisions": 65536,
+          "first": 4096,
+          "games": 8192,
+          "generator": "parent",
+          "legal_alternatives": 1399572,
+          "retained": 65536,
+          "sha256": "a4133ab01559455222b72de4309c14ab5fc35152d3ac32178516c3a788bcc910"
+        },
+        "validation": {
+          "counts": {
+            "earlier_split": 2,
+            "forced": 8712,
+            "historical": 14716,
+            "kept": 20361,
+            "other": 14872
+          },
+          "decisions": 8192,
+          "first": 3072,
+          "games": 1024,
+          "generator": "parent",
+          "legal_alternatives": 174431,
+          "retained": 8192,
+          "sha256": "8cc18f75a6282e8ba92e456a58b9090daffdd8b79fd7cff7425d949ead744b6b"
+        }
+      },
+      "protocol": "a7d35fc3661b8f6651f927190299f0a4e9909c30ab1c601875f644f46f2a76f3",
+      "queries": 10395626,
+      "queries_sha256": "2298974e614ab70a66abd49a71129fc681478d4e081bd272903ab8b322381b65",
+      "raw_sha256": "69ddc646220b57699dc12be29676129add778d6f4e12a34a8105b9f43f1bbb96",
+      "stage11r_terminal_audit": {
+        "last_checker": 1163
+      },
+      "terminal_audit": {
+        "last_checker": 4873,
+        "short_terminal_removed": 1
+      }
+    },
+    "teacher": {
+      "cubeful": false,
+      "data_sha256": {
+        "gnubg.wd": "bb045bb416c70706ba34ad64595af2b43cac3722560b6ab01829eb719417153b",
+        "gnubg_os0.bd": "38089567e87a681682bb4ff53f30d781af215fc04debbdff3f61b6db68547a49",
+        "gnubg_ts0.bd": "9eac8a2c697dae8a09f2e5653022084b9e725df6c32950cb5299b273fc64500f"
+      },
+      "deterministic": true,
+      "engine": "GNU Backgammon 1.08.003 20261117",
+      "jacoby": false,
+      "native_ply": 2,
+      "noise": 0,
+      "probability_perspective": "next roller",
+      "prune": true,
+      "root_filter": false,
+      "sha256": "31238e3a9f81fbafc91c8cd5c4ce755d41de8003818eab717d153e25d845f8ca",
+      "threads_per_worker": 1,
+      "workers": 6
+    },
+    "validation": {
+      "bootstrap_seed": 1309101,
+      "game_bootstraps": 10000,
+      "paired_pr": {
+        "1": {
+          "broad": {
+            "ci95": [
+              0.8419578376453961,
+              1.3493765148372163
+            ],
+            "pr": 1.083792430286244
+          },
+          "broad-parent": {
+            "ci95": [
+              -0.05623274848335916,
+              0.24342284848000043
+            ],
+            "disagreements": 30,
+            "pr": 0.08958271357065206
+          },
+          "decisions": 686,
+          "games_with_decisions": 318,
+          "parent": {
+            "ci95": [
+              0.7684584648293775,
+              1.245437704923259
+            ],
+            "pr": 0.994209716715592
+          },
+          "targeted": {
+            "ci95": [
+              0.8750305401153546,
+              1.410963782552302
+            ],
+            "pr": 1.1324673842193433
+          },
+          "targeted-broad": {
+            "ci95": [
+              -0.057038293673172855,
+              0.17148333575998037
+            ],
+            "disagreements": 17,
+            "pr": 0.048674953933099285
+          },
+          "targeted-parent": {
+            "ci95": [
+              -0.009127976755859711,
+              0.3009229297066127
+            ],
+            "disagreements": 21,
+            "pr": 0.13825766750375135
+          }
+        },
+        "13": {
+          "broad": {
+            "ci95": [
+              0.6761105736972832,
+              1.14573817883736
+            ],
+            "pr": 0.8954066404067309
+          },
+          "broad-parent": {
+            "ci95": [
+              -0.0562171267123676,
+              0.005502883587863803
+            ],
+            "disagreements": 7,
+            "pr": -0.022629206686948344
+          },
+          "decisions": 565,
+          "games_with_decisions": 359,
+          "parent": {
+            "ci95": [
+              0.6964203831098686,
+              1.1650250213811308
+            ],
+            "pr": 0.9180358470936792
+          },
+          "targeted": {
+            "ci95": [
+              0.6729615064543447,
+              1.1408509458891547
+            ],
+            "pr": 0.8930387008374772
+          },
+          "targeted-broad": {
+            "ci95": [
+              -0.03442746606292771,
+              0.026793664670013866
+            ],
+            "disagreements": 7,
+            "pr": -0.002367939569253741
+          },
+          "targeted-parent": {
+            "ci95": [
+              -0.06391859298284666,
+              0.006757497088106653
+            ],
+            "disagreements": 8,
+            "pr": -0.024997146256202085
+          }
+        },
+        "8": {
+          "broad": {
+            "ci95": [
+              0.6765985553967178,
+              1.0564240940799499
+            ],
+            "pr": 0.8604242149832213
+          },
+          "broad-parent": {
+            "ci95": [
+              -0.07243118067132617,
+              0.04206573467232107
+            ],
+            "disagreements": 13,
+            "pr": -0.017750079702274046
+          },
+          "decisions": 1015,
+          "games_with_decisions": 494,
+          "parent": {
+            "ci95": [
+              0.6965723217260982,
+              1.0715108897315102
+            ],
+            "pr": 0.8781742946854953
+          },
+          "targeted": {
+            "ci95": [
+              0.7021500483669755,
+              1.0856719141175935
+            ],
+            "pr": 0.887527848993029
+          },
+          "targeted-broad": {
+            "ci95": [
+              -0.022382610438934743,
+              0.0814519318471515
+            ],
+            "disagreements": 8,
+            "pr": 0.027103634009807642
+          },
+          "targeted-parent": {
+            "ci95": [
+              -0.035217380530249094,
+              0.05769883402291042
+            ],
+            "disagreements": 12,
+            "pr": 0.009353554307533596
+          }
+        },
+        "all": {
+          "broad": {
+            "ci95": [
+              0.7654370923586985,
+              0.9108159098486469
+            ],
+            "pr": 0.8357883407370537
+          },
+          "broad-parent": {
+            "ci95": [
+              -0.027117590287044552,
+              0.019863468775690188
+            ],
+            "disagreements": 123,
+            "pr": -0.003240150306282885
+          },
+          "decisions": 8192,
+          "games_with_decisions": 1008,
+          "parent": {
+            "ci95": [
+              0.7678234420499686,
+              0.9146354826169206
+            ],
+            "pr": 0.8390284910433365
+          },
+          "targeted": {
+            "ci95": [
+              0.7881176255076466,
+              0.9418584616574582
+            ],
+            "pr": 0.8626449636039979
+          },
+          "targeted-broad": {
+            "ci95": [
+              0.006495811584759781,
+              0.04839212593943728
+            ],
+            "disagreements": 78,
+            "pr": 0.026856622866944235
+          },
+          "targeted-parent": {
+            "ci95": [
+              0.0002270126181702692,
+              0.04567783265740052
+            ],
+            "disagreements": 101,
+            "pr": 0.02361647256066135
+          }
+        },
+        "remaining": {
+          "broad": {
+            "ci95": [
+              0.7105159975115081,
+              0.8910824482818109
+            ],
+            "pr": 0.7971753543880876
+          },
+          "broad-parent": {
+            "ci95": [
+              -0.03660813924465961,
+              0.015757757185625103
+            ],
+            "disagreements": 73,
+            "pr": -0.009651572754404869
+          },
+          "decisions": 5926,
+          "games_with_decisions": 967,
+          "parent": {
+            "ci95": [
+              0.7197143682161028,
+              0.9019378649423029
+            ],
+            "pr": 0.8068269271424925
+          },
+          "targeted": {
+            "ci95": [
+              0.7357147192444741,
+              0.9200905834347797
+            ],
+            "pr": 0.8242503009734024
+          },
+          "targeted-broad": {
+            "ci95": [
+              0.003458551767697724,
+              0.05143023540342414
+            ],
+            "disagreements": 46,
+            "pr": 0.02707494658531473
+          },
+          "targeted-parent": {
+            "ci95": [
+              -0.007960466153634044,
+              0.04129949898558592
+            ],
+            "disagreements": 60,
+            "pr": 0.01742337383090986
+          }
+        },
+        "targets": {
+          "broad": {
+            "ci95": [
+              0.8120058689837305,
+              1.0695272054844631
+            ],
+            "pr": 0.9367682865022666
+          },
+          "broad-parent": {
+            "ci95": [
+              -0.03687754016656919,
+              0.06737685070075702
+            ],
+            "disagreements": 50,
+            "pr": 0.013526879449926588
+          },
+          "decisions": 2266,
+          "games_with_decisions": 813,
+          "parent": {
+            "ci95": [
+              0.7998402841960532,
+              1.05405575537352
+            ],
+            "pr": 0.92324140705234
+          },
+          "targeted": {
+            "ci95": [
+              0.8336850358734464,
+              1.0991267767258694
+            ],
+            "pr": 0.9630539533431458
+          },
+          "targeted-broad": {
+            "ci95": [
+              -0.01459651910838436,
+              0.06986908396775618
+            ],
+            "disagreements": 32,
+            "pr": 0.026285666840879185
+          },
+          "targeted-parent": {
+            "ci95": [
+              -0.009511225894705695,
+              0.09438951034254181
+            ],
+            "disagreements": 41,
+            "pr": 0.03981254629080577
+          }
+        }
+      }
+    },
+    "weights": {
+      "confirmed": 8.615600350569675,
+      "effective_size": 32321.28968969674,
+      "other": 0.8650609519372622,
+      "sum": 65536.0
+    }
+  },
+  "freeze_sha256": "c0c26e1ce73b322e39f15a86e5d629770ab0a0261bd8fecef3a55201960d335b",
+  "report_sha256": "e09dac9cecf8c86669ba31a887746bfeda009e2d3c9fd194532e202169117544",
+  "run": "suite-contact-fit-03"
+}
