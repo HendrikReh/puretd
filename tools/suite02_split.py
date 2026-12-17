@@ -23,7 +23,7 @@ FILES = {
 RAW_SHA = "e40d73fbeec4329301e83c5cb20d35cc586a0dcbc6139666f3d6b2023b29ce0a"
 
 
-def select(part, eligible, limit):
+def select(part, eligible, limit, experiment=protocol.CONTACT02):
     if len(eligible) < limit:
         raise ValueError(f"Insufficient {part} decisions: {len(eligible)} < {limit}")
     if part == "test":
@@ -31,16 +31,16 @@ def select(part, eligible, limit):
 
     def order(row):
         return hashlib.sha256(
-            f"suite-contact-02/{part}/{row['game']}/{row['turn']}".encode("ascii")
+            f"{experiment.name}/{part}/{row['game']}/{row['turn']}".encode("ascii")
         ).digest()
 
     selected = sorted(eligible, key=order)[:limit]
     return sorted(selected, key=lambda r: (r["game"], r["turn"]))
 
 
-def build(bank, raw, blocked, deadline):
+def build(bank, raw, blocked, deadline, experiment=protocol.CONTACT02):
     (bank / "sealed").mkdir(parents=True, mode=0o700)
-    stream = games.games(raw)
+    stream = games.games(raw, experiment=experiment)
     earlier = set()
     partitions = {}
     for part in games.PARTS:
@@ -72,7 +72,7 @@ def build(bank, raw, blocked, deadline):
             earlier.update(scope)
         spec = protocol.PART[part]
         target = spec.get("decisions", protocol.PART["minimum_test_decisions"])
-        chosen = select(part, eligible, target)
+        chosen = select(part, eligible, target, experiment)
         path = bank / FILES[part]
         digest = labels.write_rows(path, chosen)
         partitions[part] = {
@@ -89,11 +89,13 @@ def build(bank, raw, blocked, deadline):
     return partitions
 
 
-def audit(bank, raw, partitions, blocked, queries, deadline):
+def audit(
+    bank, raw, partitions, blocked, queries, deadline, experiment=protocol.CONTACT02
+):
     """Independently reconstruct earlier scopes and retained rows, including dropped turns."""
     remaining = set(queries)
     earlier = set()
-    stream = games.games(raw)
+    stream = games.games(raw, experiment=experiment)
     for part in games.PARTS:
         seen, scope, rows = set(), set(), []
         info = partitions[part]
@@ -132,7 +134,7 @@ def audit(bank, raw, partitions, blocked, queries, deadline):
             ordered = sorted(
                 (
                     hashlib.sha256(
-                        f"suite-contact-02/{part}/{r['game']}/{r['turn']}".encode()
+                        f"{experiment.name}/{part}/{r['game']}/{r['turn']}".encode()
                     ).hexdigest(),
                     j,
                 )
@@ -163,7 +165,7 @@ def audit(bank, raw, partitions, blocked, queries, deadline):
     }
 
 
-def freeze(out, deadline, sources):
+def freeze(out, deadline, sources, experiment=protocol.CONTACT02):
     raw = out / "proposed.jsonl"
     old = Path(sources["data"]) / study.SPLIT["run"]
     os.environ.update(
@@ -171,14 +173,22 @@ def freeze(out, deadline, sources):
         NEONDOJO_NEONGAMMON_ASSETS=str(old.parent / "neongammon-5.0.0/assets"),
     )
     archived = protocol.LOG / "suite-contact-splits-02/proposed.jsonl"
-    if archived.exists():
+    if experiment == protocol.CONTACT02 and archived.exists():
         shutil.copyfile(study.checked(archived, RAW_SHA), raw)
     else:
-        games.generate(old / "suite_contacts", raw, deadline)
-    study.checked(raw, RAW_SHA)
-    digest = RAW_SHA
+        games.generate(old / "suite_contacts", raw, deadline, experiment)
+    digest = study.digest(raw)
+    if experiment == protocol.CONTACT02:
+        study.checked(raw, RAW_SHA)
+    elif digest == RAW_SHA:
+        raise ValueError("Reused Contact 02 games")
+    print("Generated bank", digest, flush=True)
     terminal = Counter()
-    rows = (r for _, g in games.games(raw, terminal) for r in g["rows"])
+    rows = (
+        r
+        for _, g in games.games(raw, terminal, experiment=experiment)
+        for r in g["rows"]
+    )
     corrections = Counter()
     queries = set(games.identities(sources["lab"], rows, deadline, corrections))
     print(
@@ -190,18 +200,18 @@ def freeze(out, deadline, sources):
     )
     with (out / "queries.bin").open("xb") as stream:
         stream.writelines(sorted(queries))
-    blocked, counts = history.intersect(out, sources, queries, deadline)
+    blocked, counts = history.intersect(out, sources, queries, deadline, experiment)
     bank = out / "bank"
-    partitions = build(bank, raw, blocked, deadline)
+    partitions = build(bank, raw, blocked, deadline, experiment)
     total = sum(partitions[p]["legal_alternatives"] for p in ("validation", "train"))
     if total > protocol.LIMIT["maximum_development_plays"]:
         raise ValueError("Development work limit")
-    checks = audit(bank, raw, partitions, blocked, queries, deadline)
+    checks = audit(bank, raw, partitions, blocked, queries, deadline, experiment)
     study.checked(raw, digest)
-    if sources != history.checked_inputs():
+    if sources != history.checked_inputs(experiment):
         raise ValueError("Source drift")
     result = {
-        "protocol": protocol.PLAN_SHA,
+        "protocol": experiment.sha,
         "raw_sha256": digest,
         "partitions": partitions,
         "queries": len(queries),

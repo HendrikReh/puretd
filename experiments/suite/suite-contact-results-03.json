@@ -1,0 +1,202 @@
+{
+  "labels": {
+    "decision": "continue",
+    "plan_sha256": "6189d08be9c8fbf1adc1a369bc1c62cff551c3f442eddf782b715a7cd8c417f8",
+    "report_sha256": "0ab9a6663b309cac9e043b665db0ee7e6aca3cb564a962459af53fc164ec0bfe",
+    "results": {
+      "bank_sha256": "db8170748ee5b6337c5bd712245014d36756f739cea7ca8aea2bd36c609042f7",
+      "counts": {
+        "neural": 1574003,
+        "shortlist": 253392,
+        "train": 65536,
+        "train_plays": 1399572,
+        "validation": 8192,
+        "validation_plays": 174431
+      },
+      "files": {
+        "train.jsonl": "3f3843acbe6514911199fd088846438173338d13a9f84ba0abc338e21cb1b1bf",
+        "valid.jsonl": "92161c74bf12d725ffe1fa3e69dd86cdc114bde3f019623b36c8944bb60e5587"
+      }
+    },
+    "run": "suite-contact-labels-03",
+    "seconds": 3412.7512117909937
+  },
+  "owner": "codex/suite-contact-03",
+  "protocol_sha256": "a7d35fc3661b8f6651f927190299f0a4e9909c30ab1c601875f644f46f2a76f3",
+  "review": {
+    "decision": "continue",
+    "plan_sha256": "11f6e26da7aafaeee4fa54f1f18f0b25a45ed5ac047935da1d61f3d9852838b2",
+    "report_sha256": "1eca8dc0dc8d8314c90cb2a0eb8c41eec8a94fcc2bbf4984a143e8e2d7b85d09",
+    "results": {
+      "advance": true,
+      "audit": {
+        "below_minimum_gain": 3197,
+        "confirmed": 1141,
+        "median_paired_se_mEq": 11.053303,
+        "paired_trials": 379584,
+        "roll_records": 23214064,
+        "source_games": 3987,
+        "sufficient_gain_but_imprecise": 1593
+      },
+      "confirmed": 1141,
+      "confirmed_by_slot": {
+        "1": 125,
+        "10": 89,
+        "11": 21,
+        "12": 35,
+        "13": 119,
+        "14": 85,
+        "15": 52,
+        "16": 1,
+        "2": 54,
+        "3": 21,
+        "4": 57,
+        "5": 90,
+        "6": 77,
+        "7": 108,
+        "8": 140,
+        "9": 67
+      },
+      "eligible": 5931,
+      "files": {
+        "reviews.jsonl": "6a55a1ed2a4d3cd3bee2f8eec34ba5f07ba0aeb0c06ac0b8b7c8acef07f89741",
+        "roots.bin": "cd70dde666f86a0c575cdf48b52d45fcb72a30d135bec7eb295ff908cc9c2c82",
+        "selected.jsonl": "dc66a37472caf9c136a01e6cbf4a5a5f9f884dd8161c61c248aac0177e001c4b"
+      },
+      "labels": {
+        "train.jsonl": "3f3843acbe6514911199fd088846438173338d13a9f84ba0abc338e21cb1b1bf",
+        "valid.jsonl": "92161c74bf12d725ffe1fa3e69dd86cdc114bde3f019623b36c8944bb60e5587"
+      },
+      "raw_heldout_and_validation_recurrences": {
+        "contact": 45960,
+        "pure_race": 478432
+      },
+      "reviewed": 5931,
+      "reviewed_by_slot": {
+        "1": 610,
+        "10": 515,
+        "11": 126,
+        "12": 222,
+        "13": 597,
+        "14": 554,
+        "15": 302,
+        "16": 3,
+        "2": 250,
+        "3": 115,
+        "4": 378,
+        "5": 299,
+        "6": 378,
+        "7": 472,
+        "8": 857,
+        "9": 253
+      },
+      "targeted": {
+        "confirmed": 8.615600350569675,
+        "effective_size": 32321.28968969674,
+        "other": 0.8650609519372622,
+        "sum": 65536.0
+      },
+      "trial_plays": 759168
+    },
+    "run": "suite-contact-review-03",
+    "seconds": 3611.822388750006
+  },
+  "splits": {
+    "decision": "continue",
+    "plan_sha256": "752be09e2e4e01bc3281eda663cdeaf72b837111a3584f0a5a315c252c634837",
+    "report_sha256": "35d9183d487ceea869214cf981f26df0958c6c96fc1ca506f215684439d0cca9",
+    "results": {
+      "blocked": 1738758,
+      "blocked_sha256": "0e15ef0ce11c3384592442052f348c95802133c4078a410012d52ef7fe588a0b",
+      "checks": {
+        "cross_partition_overlaps": 0,
+        "legal_and_route_mismatches": 0,
+        "protected_overlaps": 0
+      },
+      "development_plays": 1574003,
+      "earlier_sha256": "05f11d461708cd2227465504af70cc32fe3ff128aa826a3192c469f9cd022562",
+      "history": {
+        "additional_exclusions": {
+          "suite-contact-review-02/roots.bin": {
+            "additional_hits": 35703,
+            "records": 15949937
+          },
+          "suite-contact-splits-02-retry2/queries.bin": {
+            "additional_hits": 1965,
+            "records": 10372948
+          }
+        },
+        "contact01_keys": 6556674,
+        "continuation": 1592673,
+        "expand": 1615206,
+        "inherited": 173588,
+        "replay": 363852,
+        "screen": 806350
+      },
+      "manifest_sha256": "db8170748ee5b6337c5bd712245014d36756f739cea7ca8aea2bd36c609042f7",
+      "partitions": {
+        "test": {
+          "counts": {
+            "duplicate": 5,
+            "forced": 24535,
+            "historical": 44039,
+            "kept": 58528,
+            "other": 45520
+          },
+          "first": 0,
+          "games": 3072,
+          "generator": "Stage 11R",
+          "legal_alternatives": 1238792,
+          "retained": 58528,
+          "sha256": "c2a1a5b1868f0fa9ff8eb7f8d1105576f1b20b5bb9dd605920eea0db6ba610a4"
+        },
+        "train": {
+          "counts": {
+            "duplicate": 9,
+            "earlier_split": 30,
+            "forced": 68361,
+            "historical": 117552,
+            "kept": 157824,
+            "other": 121255
+          },
+          "decisions": 65536,
+          "first": 4096,
+          "games": 8192,
+          "generator": "parent",
+          "legal_alternatives": 1399572,
+          "retained": 65536,
+          "sha256": "a4133ab01559455222b72de4309c14ab5fc35152d3ac32178516c3a788bcc910"
+        },
+        "validation": {
+          "counts": {
+            "earlier_split": 2,
+            "forced": 8712,
+            "historical": 14716,
+            "kept": 20361,
+            "other": 14872
+          },
+          "decisions": 8192,
+          "first": 3072,
+          "games": 1024,
+          "generator": "parent",
+          "legal_alternatives": 174431,
+          "retained": 8192,
+          "sha256": "8cc18f75a6282e8ba92e456a58b9090daffdd8b79fd7cff7425d949ead744b6b"
+        }
+      },
+      "protocol": "a7d35fc3661b8f6651f927190299f0a4e9909c30ab1c601875f644f46f2a76f3",
+      "queries": 10395626,
+      "queries_sha256": "2298974e614ab70a66abd49a71129fc681478d4e081bd272903ab8b322381b65",
+      "raw_sha256": "69ddc646220b57699dc12be29676129add778d6f4e12a34a8105b9f43f1bbb96",
+      "stage11r_terminal_audit": {
+        "last_checker": 1163
+      },
+      "terminal_audit": {
+        "last_checker": 4873,
+        "short_terminal_removed": 1
+      }
+    },
+    "run": "suite-contact-splits-03",
+    "seconds": 1162.0152757909964
+  }
+}

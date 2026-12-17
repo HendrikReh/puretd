@@ -8,6 +8,7 @@ import random
 import statistics
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
+from functools import partial
 
 import suite02 as protocol
 import suite02_history as history
@@ -25,7 +26,8 @@ REVIEW = protocol.PLAN["review"]
 TRIALS = REVIEW["paired_trials"]
 
 
-def choose(rows):
+def choose(rows, experiment=protocol.CONTACT02):
+    rule = experiment.plan["review"]
     eligible = []
     seen = set()
     config = protocol.PART["train"]
@@ -42,9 +44,9 @@ def choose(rows):
         best = study.training_indices(row)[0]
         parent = row["parent"]
         gap = 1000 * (row["eq"][best] - row["eq"][parent])
-        if gap >= REVIEW["gap_mEq_inclusive"]:
+        if gap >= rule["gap_mEq_inclusive"]:
             order = hashlib.sha256(
-                f"suite-contact-02/review/{game}/{turn}".encode("ascii")
+                f"{experiment.name}/review/{game}/{turn}".encode("ascii")
             ).digest()
             eligible.append(
                 (
@@ -61,12 +63,12 @@ def choose(rows):
                 )
             )
     return len(eligible), [
-        item for _, item in sorted(eligible)[: REVIEW["maximum_changes"]]
+        item for _, item in sorted(eligible)[: rule["maximum_changes"]]
     ]
 
 
-def seed(item, trial):
-    text = f"suite-contact-02/rollout/{item['game']}/{item['turn']}/{trial}"
+def seed(item, trial, namespace=protocol.CONTACT02.name):
+    text = f"{namespace}/rollout/{item['game']}/{item['turn']}/{trial}"
     return int.from_bytes(hashlib.sha256(text.encode("ascii")).digest(), "little")
 
 
@@ -83,14 +85,14 @@ def confirm(scores):
     }
 
 
-def weights(size, count):
-    if (
-        not REVIEW["min_confirmed"] <= count <= REVIEW["maximum_changes"]
-        or count >= size
-    ):
+def weights(size, count, rule=REVIEW):
+    if not rule["min_confirmed"] <= count <= rule["maximum_changes"] or count >= size:
         raise ValueError("Insufficient or invalid confirmed subset")
-    mass = REVIEW["confirmed_ranking_share"]
-    return {True: mass * size / count, False: (1 - mass) * size / (size - count)}
+    mass = rule["confirmed_ranking_share"]
+    result = {True: mass * size / count, False: (1 - mass) * size / (size - count)}
+    if max(result.values()) > rule.get("individual_weight_limit", 9.6):
+        raise ValueError("Individual weight cap exceeded")
+    return result
 
 
 def init():
@@ -101,9 +103,9 @@ def init():
     reference = Engine(str(protocol.REF), backend="neon")
 
 
-def trial(item, number, roots):
+def trial(item, number, roots, namespace=protocol.CONTACT02.name):
     mover = item["player"]
-    rng = random.Random(seed(item, number))
+    rng = random.Random(seed(item, number, namespace))
     states = [continuation.after(item[k], mover) for k in ("teacher", "parent")]
     luck = 0.0
     for _ in range(1024):
@@ -130,9 +132,9 @@ def trial(item, number, roots):
     raise ValueError("Unfinished comparison")
 
 
-def evaluate(item):
+def evaluate(item, *, namespace=protocol.CONTACT02.name):
     roots = bytearray()
-    scores = [trial(item, i, roots) for i in range(TRIALS)]
+    scores = [trial(item, i, roots, namespace) for i in range(TRIALS)]
     return {**item, "scores": scores, **confirm(scores)}, roots
 
 
@@ -165,14 +167,27 @@ def recurrences(path, previous):
     return dict(counts)
 
 
-def review(out, deadline):
+def review(out, deadline, experiment=protocol.CONTACT02):
+    rule = experiment.plan["review"]
     protocol.inputs()
-    folder, result = teacher.completed()
-    bank, manifest = teacher.development()
+    folder, result = teacher.completed(experiment)
+    bank, manifest = teacher.development(experiment)
     previous = guard(folder, bank, manifest)
-    eligible, sample = choose(data.rows(folder / "train.jsonl"))
+    eligible, sample = choose(data.rows(folder / "train.jsonl"), experiment)
     total = len(sample) * TRIALS * 2
-    if not sample or total > REVIEW["max_trial_plays"]:
+    if eligible < rule["min_confirmed"]:
+        return {
+            "advance": False,
+            "eligible": eligible,
+            "reviewed": 0,
+            "confirmed": 0,
+            "trial_plays": 0,
+            "reason": "Too few eligible decisions to meet the weight cap.",
+        }
+    if (
+        len(sample) != min(eligible, rule["maximum_changes"])
+        or total > rule["max_trial_plays"]
+    ):
         raise ValueError("Outside review budget")
     selected = labels.write_rows(out / "selected.jsonl", sample)
     print("Selected", len(sample), "of", eligible, flush=True)
@@ -186,7 +201,10 @@ def review(out, deadline):
         ) as pool,
     ):
         results = pool.map(
-            evaluate, sample, chunksize=1, buffersize=2 * protocol.LIMIT["game_workers"]
+            partial(evaluate, namespace=experiment.name),
+            sample,
+            chunksize=1,
+            buffersize=2 * protocol.LIMIT["game_workers"],
         )
         for i, (expected, (row, packet)) in enumerate(
             zip(sample, results, strict=True), 1
@@ -210,10 +228,10 @@ def review(out, deadline):
                 )
                 print(i, len(sample), sum(by_slot.values()), flush=True)
     count = sum(by_slot.values())
-    if teacher.completed() != (folder, result):
+    if teacher.completed(experiment) != (folder, result):
         raise ValueError("Changed labels")
     report = {
-        "advance": count >= REVIEW["min_confirmed"],
+        "advance": count >= rule["min_confirmed"],
         "eligible": eligible,
         "reviewed": len(sample),
         "confirmed": count,
@@ -232,7 +250,7 @@ def review(out, deadline):
     }
     if report["advance"]:
         size = protocol.PART["train"]["decisions"]
-        w = weights(size, count)
+        w = weights(size, count, rule)
         report["targeted"] = {
             "confirmed": w[True],
             "other": w[False],

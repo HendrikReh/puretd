@@ -23,7 +23,56 @@ def keys(path):
         yield from iter(lambda: stream.read(split.KEY.size), b"")
 
 
-def checked_inputs():
+def additional_inputs(experiment):
+    archives = experiment.plan.get("additional_exclusions", {})
+    for name, spec in archives.items():
+        path = study.checked(protocol.LOG / name, spec["sha256"])
+        widths = {
+            "queries.bin": split.KEY.size,
+            "roots.bin": games.replay.ROOT_ROLL.size,
+        }
+        if (
+            spec["bytes_per_record"] != widths[path.name]
+            or path.stat().st_size != widths[path.name] * spec["records"]
+        ):
+            raise ValueError(f"Incomplete protected archive {name}")
+    return archives
+
+
+def protect_archives(archives, queries, blocked, lab, deadline):
+    """Previous raw identities are canonical. Expand recorded dice in the original view."""
+    counts = {}
+    for name, spec in archives.items():
+        source = protocol.LOG / name
+        before = len(blocked)
+        count = 0
+
+        def rolls(path):
+            nonlocal count
+            for row in games.historical_rolls(path):
+                count += 1
+                yield row
+
+        print("Checking archive", name, flush=True)
+        if source.name == "queries.bin":
+            for value in keys(source):
+                count += 1
+                if value in queries:
+                    blocked.add(value)
+        elif source.name == "roots.bin":
+            for value in games.identities(lab, rolls(source), deadline):
+                if value in queries:
+                    blocked.add(value)
+        else:
+            raise ValueError("Unknown protection format")
+        if count != spec["records"]:
+            raise ValueError(f"Incomplete expansion of {name}")
+        counts[name] = {"records": count, "additional_hits": len(blocked) - before}
+        print(name, counts[name], flush=True)
+    return counts
+
+
+def checked_inputs(experiment=protocol.CONTACT02):
     paths, _, _ = protocol.inputs()
     dojo = Path(os.environ["SUITE_DOJO"]).resolve()
     revision = subprocess.check_output(
@@ -77,6 +126,7 @@ def checked_inputs():
         if p.is_file()
     }
     return {
+        "additional_exclusions": additional_inputs(experiment),
         "history": previous["history_sha256"],
         "prior_raw": queries["raw"],
         "prior_keys": queries["keys"],
@@ -88,7 +138,7 @@ def checked_inputs():
     }
 
 
-def intersect(out, sources, queries, deadline):
+def intersect(out, sources, queries, deadline, experiment=protocol.CONTACT02):
     data = Path(sources["data"])
     old = data / study.SPLIT["run"]
     history = study.load(old / "history.json", sources["history"])
@@ -147,6 +197,13 @@ def intersect(out, sources, queries, deadline):
             raise ValueError("Out-of-scope historical intersection")
         counts[name] = len(hits)
         blocked.update(hits)
+    archives = experiment.plan.get("additional_exclusions", {})
+    if sources["additional_exclusions"] != archives:
+        raise ValueError("Wrong exclusion catalogue")
+    if archives:
+        counts["additional_exclusions"] = protect_archives(
+            archives, queries, blocked, sources["lab"], deadline
+        )
     with (out / "blocked.bin").open("xb") as stream:
         stream.writelines(sorted(blocked))
     return blocked, counts

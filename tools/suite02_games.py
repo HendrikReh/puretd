@@ -6,6 +6,7 @@ import random
 import subprocess
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
+from functools import partial
 from itertools import batched
 
 import suite02 as protocol
@@ -52,8 +53,8 @@ def init():
     slot.restype = ctypes.c_size_t
 
 
-def parent_game(index):
-    seed = protocol.PART["seed_base"] + index
+def parent_game(index, *, base):
+    seed = base + index
     state = BoardState.initial()
     rows = []
     for turn, dice in enumerate(rolls(seed)):
@@ -89,13 +90,13 @@ def parent_game(index):
     raise ValueError("Truncated parent game")
 
 
-def generate(binary, raw, deadline):
+def generate(binary, raw, deadline, experiment=protocol.CONTACT02):
     with raw.open("xb") as stream:
         subprocess.run(
             [
                 binary,
                 "propose",
-                str(protocol.PART["seed_base"]),
+                str(experiment.seed_base),
                 str(len(game_ids("test"))),
             ],
             stdout=stream,
@@ -107,14 +108,17 @@ def generate(binary, raw, deadline):
         ) as pool:
             for part in PARTS[1:]:
                 for line in pool.map(
-                    parent_game, game_ids(part), chunksize=8, buffersize=18
+                    partial(parent_game, base=experiment.seed_base),
+                    game_ids(part),
+                    chunksize=8,
+                    buffersize=18,
                 ):
                     protocol.remaining(deadline)
                     stream.write(line)
                 print("Generated", part, flush=True)
 
 
-def games(raw, terminal_counts=None):
+def games(raw, terminal_counts=None, *, experiment=protocol.CONTACT02):
     with raw.open("rb") as stream:
         for part in PARTS:
             for i in game_ids(part):
@@ -122,7 +126,7 @@ def games(raw, terminal_counts=None):
                 if (
                     set(game) != {"game", "seed", "rows"}
                     or game["game"] != i
-                    or game["seed"] != protocol.PART["seed_base"] + i
+                    or game["seed"] != experiment.seed_base + i
                     or not 1 <= len(game["rows"]) <= 1024
                 ):
                     raise ValueError("Unexpected game or seed")

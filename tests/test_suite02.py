@@ -85,7 +85,8 @@ def test_audit_catches_dropped_test_rows_and_exact_training_endings(
             "dice": [5, 1],
         }
 
-    def sample(_):
+    def sample(_, *, experiment):
+        assert experiment == protocol.CONTACT02
         yield (
             "test",
             {

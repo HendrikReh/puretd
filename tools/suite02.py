@@ -1,10 +1,11 @@
-"""Run receipts and shared inputs for the second paired contact experiment."""
+"""Run receipts and shared inputs for the paired contact experiments."""
 
 import argparse
 import os
 import platform
 import subprocess
 import time
+from dataclasses import dataclass
 
 import suite_contact as study
 import suite_evaluate as evaluation
@@ -53,8 +54,29 @@ def inputs():
     return paths, tachi, home
 
 
-def previous(phase):
-    prefix = "suite-contact-" + phase + "-02"
+@dataclass(frozen=True)
+class Experiment:
+    plan: dict
+    sha: str
+    owner: str
+
+    @property
+    def name(self):
+        return self.plan["protocol"]
+
+    @property
+    def seed_base(self):
+        return self.plan["partition"]["seed_base"]
+
+    def run_id(self, phase):
+        return f"suite-contact-{phase}-{self.name.rsplit('-', 1)[1]}"
+
+
+CONTACT02 = Experiment(PLAN, PLAN_SHA, OWNER)
+
+
+def previous(phase, experiment=CONTACT02):
+    prefix = experiment.run_id(phase)
     record = next(
         (
             x
@@ -63,13 +85,19 @@ def previous(phase):
         ),
         None,
     )
-    if not record or record["owner"] != OWNER or record["decision"] != "continue":
+    if (
+        not record
+        or record["owner"] != experiment.owner
+        or record["decision"] != "continue"
+    ):
         raise ValueError(f"No successful predecessor for {phase}")
     out = LOG / record["run_id"]
     plan = study.load(out / "plan.json", record["plan_sha256"])
     report = study.load(out / "report.json", record["report_sha256"])
     if (
-        plan["protocol_sha256"] != PLAN_SHA
+        plan["protocol_sha256"] != experiment.sha
+        or plan["protocol"] != experiment.plan
+        or plan["owner"] != experiment.owner
         or report["plan_sha256"] != record["plan_sha256"]
         or report["decision"] != "continue"
         or plan["run_id"] != out.name
@@ -81,29 +109,32 @@ def previous(phase):
 def remaining(deadline):
     left = deadline - time.monotonic()
     if left <= 0:
-        raise TimeoutError("Contact 02 phase budget exhausted")
+        raise TimeoutError("Contact phase budget exhausted")
     return left
 
 
-def run(phase, minutes, details, work, retry=0):
+def run(phase, minutes, details, work, retry=0, *, experiment=CONTACT02):
     """Claim the single slot, close only after work has drained its worker pools."""
     if queue.status()["active"] or suite_fit.other_work():
         raise ValueError("Shared Mac busy")
     os.environ.update(ENV)
-    run_id = "suite-contact-" + phase + "-02" + (f"-retry{retry}" if retry else "")
+    run_id = experiment.run_id(phase) + (f"-retry{retry}" if retry else "")
     out = LOG / run_id
+    tools = ROOT / "tools"
+    sources = list(tools.glob("suite02*.py"))
+    if experiment != CONTACT02:
+        sources.extend(tools.glob("suite03*.py"))
+        sources.append(tools / "suite_audit_review_02.py")
     plan = {
-        "protocol_sha256": PLAN_SHA,
+        "protocol_sha256": experiment.sha,
         "run_id": run_id,
-        "owner": OWNER,
+        "owner": experiment.owner,
         "revision": subprocess.check_output(
             ["git", "rev-parse", "HEAD"], text=True, cwd=ROOT
         ).strip(),
-        "source_sha256": {
-            p.name: study.digest(p) for p in (ROOT / "tools").glob("suite02*.py")
-        },
+        "source_sha256": {p.name: study.digest(p) for p in sorted(sources)},
         "inputs": PIN,
-        "protocol": PLAN,
+        "protocol": experiment.plan,
         "python": platform.python_version(),
         "environment": ENV,
         "minutes": minutes,
@@ -114,7 +145,10 @@ def run(phase, minutes, details, work, retry=0):
     labels.write_json(out / "plan.json", plan)
     receipt = queue.update(
         argparse.Namespace(
-            command="reserve", run_id=run_id, owner=OWNER, plan=out / "plan.json"
+            command="reserve",
+            run_id=run_id,
+            owner=experiment.owner,
+            plan=out / "plan.json",
         )
     )
     start = time.monotonic()
@@ -141,7 +175,7 @@ def run(phase, minutes, details, work, retry=0):
             argparse.Namespace(
                 command="finish",
                 run_id=run_id,
-                owner=OWNER,
+                owner=experiment.owner,
                 decision=report["decision"],
                 report=out / "report.json",
             )
