@@ -1,0 +1,128 @@
+<div class="front" id="home">
+  <a class="skip" href="#headline">Skip to content</a>
+  <header class="mast">
+    <div class="frame rail">
+      <a class="mark" href="#home"><img src="assets/cover/puretd-full-transparent-for-dark.svg" width="172" height="43" alt="PureTD"></a>
+      <nav class="menu" aria-label="Main">
+        <a href="#how-it-works">How it works</a>
+        <a href="#quickstart">Quickstart</a>
+        <a href="#docs">Documentation</a>
+      </nav>
+      <a class="repo" href="{{ config.repo_url }}">
+        <svg viewBox="0 0 24 24" fill="currentColor" width="20" height="20" aria-hidden="true"><path d="M12 .7a11.6 11.6 0 0 0-3.67 22.61c.58.1.79-.25.79-.56v-2.16c-3.22.7-3.9-1.37-3.9-1.37-.52-1.34-1.28-1.69-1.28-1.69-1.05-.72.08-.71.08-.71 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.97.1-.75.4-1.26.74-1.55-2.57-.29-5.28-1.29-5.28-5.73 0-1.26.45-2.3 1.19-3.11-.12-.29-.52-1.47.11-3.19 0 0 .98-.31 3.19 1.19a11 11 0 0 1 5.8 0c2.21-1.5 3.18-1.19 3.18-1.19.64 1.72.24 2.9.12 3.19 1.19.81 1.75 1.85 1.75 3.11 0 4.45-2.71 5.43-5.3 5.72.42.36.79 1.06.79 2.14v3.18c0 .31.21.67.8.56A11.6 11.6 0 0 0 12 .7Z"/></svg>
+        GitHub <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg>
+      </a>
+    </div>
+  </header>
+
+  <main>
+    <section class="frame intro-grid" aria-labelledby="headline">
+      <div class="pitch">
+        <a class="tag" href="{{ config.repo_url }}/releases/tag/{{ config.extra.release_version }}">{{ config.extra.release_version }}<span>What’s new</span></a>
+        <h1 id="headline" tabindex="-1">Backgammon AI<br> from <span>self-play<svg viewBox="0 0 310 20" preserveAspectRatio="none" aria-hidden="true">
+          <path fill="currentColor" d="M1 14Q122-5 271 4q26 2 38 7l-6 2 4 3C212 4 81 10 8 19l-7-2 5-2Z"/>
+          <path fill="none" stroke="currentColor" stroke-width="2" d="M25 19Q147 2 277 11"/>
+        </svg></span>.</h1>
+        <p>PureTD plays both sides of the board to learn which checkers to move and when to double. Train your own network on your Mac or try a model that’s ready to play.</p>
+        <div class="buttons">
+          <a class="cta main-action" href="#quickstart">Get started <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></a>
+          <a class="cta" href="#handbook"><svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1Zm0 0v14"/></svg> Read the docs</a>
+        </div>
+        <div class="hint"><svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18v13H3zM1 20h22M8 17l-1 3m9-3 1 3"/></svg> macOS · Apple Silicon</div>
+      </div>
+      <div class="art"><img src="assets/puretd-banner.svg" width="1600" height="400" fetchpriority="high" alt=""></div>
+    </section>
+
+    <section class="walk" id="how-it-works" aria-labelledby="walk-title">
+      <div class="frame">
+        <h2 id="walk-title">How it works</h2>
+        <ol>
+          <li>
+            <div class="pieces">
+              <img src="assets/cover/checker-sky.svg" width="66" height="66" alt="">
+              <img src="assets/cover/checker-amber.svg" width="66" height="66" alt="">
+            </div>
+            <h3><a href="training-guide/">Play both sides</a></h3>
+            <p>PureTD plays thousands of games against itself. It learns from how its predictions change from one turn to the next.</p>
+          </li>
+          <li>
+            <img src="assets/cover/doubling-cube.svg" width="84" height="84" alt="">
+            <h3><a href="training-guide/#2-model-families--ply-numbering">Decide when to double</a></h3>
+            <p>The points won and lost in money games teach the network when to double, take or pass.</p>
+          </li>
+          <li>
+            <svg class="chart" viewBox="0 0 100 84" width="100" height="84" fill="none" aria-hidden="true">
+              <defs>
+                <linearGradient id="bars" x2="0" y2="1"><stop stop-color="#91f5ff"/><stop offset="1" stop-color="#248afa"/></linearGradient>
+              </defs>
+              <g fill="url(#bars)">
+                <rect x="10" y="52" width="16" height="21" rx="3"/><rect x="32" y="39" width="16" height="34" rx="3"/>
+                <rect x="54" y="46" width="16" height="27" rx="3"/><rect x="76" y="26" width="16" height="47" rx="3"/>
+              </g>
+              <path d="m12 39 28-17 21 7L86 8m-15 1 15-1-2 14" stroke="currentColor" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <h3><a href="evaluation-and-gates/">Measure progress</a></h3>
+            <p>Play the new model against a fixed opponent. Swap sides and replay the dice to reduce the effect of luck.</p>
+          </li>
+        </ol>
+      </div>
+    </section>
+
+    <section class="frame split" id="quickstart" aria-labelledby="start-title">
+      <div>
+        <h2 id="start-title">Export a trained model</h2>
+        <p>Start with the included network for money games. These commands convert it to a file the Rust engine can load. You’ll need Git and Python 3.12 on an Apple Silicon Mac.</p>
+        <p><a href="getting-started/">Set up training and play your first games →</a></p>
+      </div>
+      <div class="terminal">
+        <div class="bar">
+          <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 5 7 7-7 7m9-1h6"/></svg> Terminal
+          <button type="button" hidden aria-live="polite">Copy commands</button>
+        </div>
+        <pre><code>git clone --depth 1 --branch {{ config.extra.release_version }} \
+  {{ config.repo_url }}
+cd puretd
+python3 tools/export_bgnv_stdlib.py \
+  best_models/<wbr>cubeful_money_<wbr>512_512_256_256.pt</code></pre>
+        <p>Look for <code>mode=equity params=562,945</code>. The exported file is in <code>local-exports/</code>.</p>
+      </div>
+    </section>
+
+    <section class="frame split" aria-labelledby="dashboard-title">
+      <div>
+        <h2 id="dashboard-title">Follow a training run</h2>
+        <p>Track games per second, inspect training loss and compare saved models in the Grandmaster Control Room. The dashboard runs locally in your browser.</p>
+        <p><a href="dashboard/">Open the dashboard guide →</a></p>
+      </div>
+      <a class="preview" href="assets/dashboard-command-center.png">
+        <img src="assets/dashboard-command-center.png" alt="Enlarge the PureTD dashboard showing training progress, loss and throughput" loading="lazy" width="1024" height="640">
+      </a>
+    </section>
+
+    <section class="frame split" id="docs" aria-labelledby="docs-title">
+      <div>
+        <h2 id="docs-title">Documentation</h2>
+        <p>Train a network, check its playing strength or embed PureTD in your own app.</p>
+        <p><a href="#handbook">Browse the training handbook →</a></p>
+      </div>
+      <div class="shelf">
+        <a href="getting-started/">Getting started</a>
+        <a href="training-guide/">Training guide</a>
+        <a href="dashboard/">Control Room</a>
+        <a href="evaluation-and-gates/">Evaluation</a>
+        <a href="developer-guide/">Architecture</a>
+        <a href="integration-guide/">Rust, Python and C</a>
+      </div>
+    </section>
+  </main>
+
+  <footer class="base">
+    <div class="frame foot">
+      <span>A fork of <a href="https://github.com/alexstrehl/puretd">Alex Strehl’s PureTD</a></span>
+      <a href="{{ config.repo_url }}/releases">Releases</a>
+      <a href="{{ config.repo_url }}/blob/main/LICENSE">License</a>
+      <a href="#home">Back to top ↑</a>
+    </div>
+  </footer>
+</div>
+<div id="handbook" tabindex="-1"></div>
