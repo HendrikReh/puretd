@@ -86,3 +86,46 @@ The driver checks the reservation against the owner's plan and takes an exclusiv
 After both splits pass coverage checks, `reviews.jsonl` records the selected **training** decisions, original move indices, matched seeds, paired equities and confirmations. The final `train.jsonl` includes the shared shortlist, original indices, remapped parent and both ranking weights. The final `valid.jsonl` retains every alternative and has no ranking weights.
 
 Before fitting, verify the queue's `continue` decision and report digest, the report's `manifest.json` digest, the manifest's plan and file digests, and all three confirmation counts. The driver joins workers, writes the report and closes its own reservation on success or handled failure. A stopped or interrupted run supplies no fit input. For an abrupt shutdown follow the [interruption procedure](README.md#reserve-the-mac). Reserve fitting separately.
+
+## Paired training
+
+The [fit driver](../../tools/suite_fit.py) owns the second reservation. It can wait for the registered label job without claiming the Mac. The [input verifier](../../tools/suite_fit_data.py) checks the queue and report, recomputes the original split and source digests and compares every scored row with its frozen development input. It reconstructs the review sample, paired confirmations, shortlists and ranking weights. An incomplete report, a different plan or a changed grade stops the handoff.
+
+These commands document the single-use launch from the owning PureTD worktree with the pinned Python environment. Check the [register](README.md#experiments-to-run) and queue before acting. The existing run needs no second invocation.
+
+```sh
+set -e
+tools=logs/suite-contact-fit-tools-01
+bash tools/build_suite_fit.sh "$DOJO_REPO" "$tools"
+caffeinate -i python3 -Bu tools/suite_fit.py --owner codex/suite-contact-fit \
+  --validator "$tools/suite_contact_validate" \
+  --label-plan-sha256 7111ea08dbddc083fb8ac7152211e5c514ac42e353aa7c972d2608cd7adf66c5
+```
+
+The driver checks the Control Room and engine processes, writes the verified input digests to `plan.json` and reserves the Mac. The [trainer](../../tools/suite_fit_train.py) re-exports the parent, verifies its binary digest and reproduces every validation pick with the [native scorer](../../tools/suite_contact_validate.rs). Each epoch uses that same executable and frozen legal order. Exact outcomes enter checker PR. Probability RMSE uses all five raw sigmoid outputs on nonterminal plays.
+
+Read `logs/suite-contact-fit-01/progress.json` for the current stage and `curve.json` for completed epochs. Each seed starts with fresh model and optimizer state for both arms. A failure stops both. After all 24 epochs and both export checks, verify the queue's report digest and its `fit.json` digest. The summary records the baseline, curves, selected checkpoints, BGNV digests and active seconds for each arm. Checkpoints and exports remain in the private `broad/` and `targeted/` directories. This driver never opens the test partition or changes an engine profile.
+
+## Development results
+
+**December 17, 2026. Keep both candidates for separate evaluation.** The parent scored **0.869271** validation checker PR. The table shows unweighted PR by epoch in execution order. Lower is better. Each pass scored 275,832 legal plays over 12,888 decisions with the raw PureTD 0-ply evaluator against the same GNUbg native 2-ply teacher.
+
+| Arm | Seed | Epoch 1 | Epoch 2 | Epoch 3 | Epoch 4 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Broad | 1306709 | 0.846622 | 0.844473 | 0.839424 | **0.830347** |
+| Targeted | 1306709 | 0.846421 | 0.837308 | 0.835473 | **0.826978** |
+| Targeted | 1306719 | 0.846974 | 0.837943 | 0.833134 | 0.828722 |
+| Broad | 1306719 | 0.847683 | 0.837901 | 0.836870 | 0.831270 |
+| Broad | 1306729 | 0.846995 | 0.842131 | 0.836571 | 0.838363 |
+| Targeted | 1306729 | 0.846317 | 0.842280 | 0.835019 | 0.835969 |
+
+Both experiments completed 954,036 decision visits, 3,732 updates and 3,309,984 validation play scores each. Active fitting and validation took 23.04 seconds for broad and 22.88 seconds for targeted on the M4 Pro. Broad changed 230 parent picks with probability RMSE 0.0010671. Targeted changed 235 with RMSE 0.0010639. The selected PR differences were −0.038924 and −0.042293 against the parent and −0.003368 for targeted minus broad. These are selection scores on the same development games. The uncertainty of the difference and playing strength remain open until the [independent evaluation](#selection-and-independent-evaluation).
+
+Both selected checkpoints reloaded exactly. Only the last two hidden layers and output changed. The re-exported BGNV binaries matched the scored digests. The private run folder is `logs/suite-contact-fit-01/`. Its `report.json` SHA-256 is `fa6415e0ae3ea912c90eb69d39c65f1b619fa43ec72ef3dcb968bfb3d6b2f6db` and its `fit.json` SHA-256 is `56554d5d64f72f9d8337f815d8ee494adceedff3faa3f59f8974d15973ad3f21`.
+
+| File in run folder | SHA-256 |
+| --- | --- |
+| `broad/selected.pt` | `513d5515e94da350216f12104206cab0a5b190caf16378a567e15661aa89c46a` |
+| `broad/selected.bin` | `84e5dfc63e92bb23db11c39d31a4f80269aa65d1da3da5641e6091e83245064c` |
+| `targeted/selected.pt` | `cbe01887d4a8cb24e5d64ec2a562e90921dc79d81ccb697b48428117fdf4e25e` |
+| `targeted/selected.bin` | `be187016a9e4098ddf9af35ef2f280e774fdd0940560e919eb305651e9b24ff4` |

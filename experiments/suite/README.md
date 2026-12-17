@@ -12,12 +12,25 @@ PureTD, [NeonGammon](https://github.com/HendrikReh/neongammon) and [NeonDojo](ht
 | P0 scoring | NeonDojo | Throughout the work, check eligibility, played and best move depth, PR convention and aggregation. Keep standalone play and analysis working without GNUbg. |
 | P0 latency | NeonDojo | [Grouped evaluation](#four-ply-checker-latency) merged in [NeonDojo #769](https://github.com/HendrikReh/neondojo/pull/769). Keep double threes as a regression case. |
 | P1 data | PureTD with both consumers | [Shared contact games](#shared-contact-games) frozen and audited. Keep the 3,072 test games sealed until the policy and exports are frozen. |
-| P1 contact | PureTD | The [shared label run](suite-contact-01.md#development-label-run) started December 17. Check `suite-contact-labels-01` in the queue. Review the completed manifest and per-slot confirmations before reserving either fit. |
+| P1 contact | PureTD | [Paired development complete](suite-contact-01.md#development-results). Retain both candidates and the original parent for independent evaluation. Keep the test sealed until the evaluation settings and routing are frozen with the exports. |
 | P2 snake | NeonGammon with NeonDojo | Keep narrow routing offline. Check prime holders with the opponent on the bar and transfer to search before considering a new specialist. |
 | P2 money | PureTD | Open a separate cubeful pilot only for a confirmed residual model error after the P0 checks. |
 | P3 transfer | NeonDojo with both engines | Test search, rollouts, difficulty and idle latency. Record a separate adoption decision for each consumer. |
 
 ### Decisions already made
+
+**December 17, 2026. Both contact fits completed.** The [paired experiment](suite-contact-01.md#development-results) selected seed 1306709, epoch 4 for each arm. On the 12,888 development validation decisions the parent scored 0.869271 checker PR, broad 0.830347 and targeted 0.826978. Both exported binaries matched the scored candidates. Carry both forward. The small targeted advantage needs a paired test on unseen games. No model or routing change is authorized by selection.
+
+**December 17, 2026. Shared development labels passed.** The `suite-contact-labels-01` run took 5,137.77 seconds. GNUbg native 2-ply graded 1,964,923 plays and six plays received exact outcomes. Both arms use the same 79,503 trainable decisions, 307,108 shortlisted plays and 12,888 validation decisions with 275,832 legal alternatives. The paired driver reconstructed the bank, reviews and weights and reproduced every parent pick on validation. The sealed evaluation remains separate.
+
+| Target slot | Eligible | Reviewed | Confirmed |
+| --- | ---: | ---: | ---: |
+| 8 attacking vs anchoring | 949 | 512 | 237 |
+| 13 anchoring vs racing | 711 | 512 | 202 |
+| 1 racing vs racing with contact | 949 | 512 | 195 |
+| Total | 2,609 | 1,536 | 634 |
+
+Each arm has 79,503 total ranking weight. The targeted arm doubles the relative weight of those 634 decisions. See the [paired review rule](suite-contact-01.md#which-errors-receive-extra-weight). The private report is `logs/suite-contact-labels-01/report.json` with SHA-256 `d279fbc43a7199a5e3e7d74c58c6430f7a27b37ddcfcacb15b0e1725b9f1fcc4`. Its manifest SHA-256 is `ce3d9de28014ede211e46035877bfa41669491ea060787c300ba4cc096c5c9b4`.
 
 [12.4](../grandmaster/STAGE124.md) and [12.5](../grandmaster/STAGE125.md) stopped after screening. Luck-adjusted gains were +0.13 mEq/game against the original parent and −0.118 against 12.4 respectively. The [final Stage 12.6 report](https://github.com/HendrikReh/neondojo/blob/e5b4fc70fa088e01960d58384db2d098d35e8d2a/docs/development/stage126.md) supports keeping the original Stage 12 exports and Stage 11R default. Signed PR differences below are candidate minus baseline. Negative favors the candidate. Intervals are 95%.
 
@@ -115,7 +128,7 @@ Give the teacher only `train.jsonl` for fitting and `valid.jsonl` for selection.
 
 **Contact.** Follow the [matched experiment](suite-contact-01.md) and its [pinned settings](suite-contact-01.json). Use GNUbg native 2-ply once for both arms. Give confirmed mistakes twice the relative ranking weight in the targeted arm only. Each arm gets the same 3,732 updates. Keep the original 5L-Wide Prob5 parent as a control.
 
-**December 17, 2026. Development labels started.** Owner `codex/suite-contact-labels` reserved the shared Mac with plan SHA-256 `7111ea08dbddc083fb8ac7152211e5c514ac42e353aa7c972d2608cd7adf66c5`. The queue records the absolute plan path. Check `progress.json` beside it during the run and `report.json` when the workers exit. Keep all artifacts in the owning worktree until archived. This reservation covers labeling and paired review only.
+**December 17, 2026. Completed reservations.** Owner `codex/suite-contact-labels` ran `suite-contact-labels-01` with plan SHA-256 `7111ea08dbddc083fb8ac7152211e5c514ac42e353aa7c972d2608cd7adf66c5`. After verification, `codex/suite-contact-fit` ran `suite-contact-fit-01` with plan SHA-256 `88580ca8b8d604b98253ea29ef57317677d8659a84353888fe5665a245957be3`. Both reservations closed with `continue`. The queue records the absolute report paths. Keep all artifacts in the owning worktree until archived.
 
 The three target categories are attacking vs anchoring, anchoring vs racing, and racing vs racing with contact, mover first. Together they contributed about 27% of the parent's measured loss under each referee on the 12,288 matched 12.4 and 12.5 decisions. Those games inform priorities only. Keep them out of training. Report each category, the rest and overall results against both controls.
 
