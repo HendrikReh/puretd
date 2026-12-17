@@ -1,6 +1,6 @@
 # Contact 03 · Can confirmed moves improve whole-game strength?
 
-**Both fourth-epoch candidates were frozen on December 17, 2026.** The [run log](suite-contact-run-03.md) records 1,141 confirmed changes from 5,931 decisions. See the [fit results and prepared comparison](suite-contact-fit-03.md) for the next step. The original proposal follows.
+**Contact 03 stopped in development on December 17, 2026.** The [review](suite-contact-run-03.md) confirmed 1,141 changes from 5,931 decisions. Both [fourth-epoch candidates](suite-contact-fit-03.md) fell short in the [paired games](suite-contact-games-03.md). The independent games and checker bank remain sealed. The original proposal follows.
 
 PureTD will compare uniform contact training with assigning 15% of the ranking weight to moves confirmed by paired parent play. [Contact 02 stopped before fitting](suite-contact-run-02.md#development-results). Its 797 confirmations could support only 11.67% at the 9.6 limit. Keep the 15% objective and the limit. Increase the number of fresh training choices reviewed.
 

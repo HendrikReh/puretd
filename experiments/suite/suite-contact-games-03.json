@@ -1,0 +1,100 @@
+{
+  "arms": {
+    "broad": {
+      "corrected": 553201,
+      "games": 10000,
+      "plan_sha256": "c22de535713458f077f394fc93d28287cf60676e39ae067f6d885363b4c0289b",
+      "report_sha256": "3eb1e6a7c4bd85f071dbe12754b88cc23d1c012c9808a497b39dfb361d0f8013",
+      "run": "suite-contact-development-broad-03",
+      "scores": {
+        "adjusted": {
+          "ci95_mEq": [
+            -1.2912389352919804,
+            0.344527160293727
+          ],
+          "mean_mEq": -0.4733558874991267,
+          "se_mEq": 0.4172872692820682
+        },
+        "healthy": true,
+        "luck_z": -1.1408555478659856,
+        "max_abs_adjusted": 0.8372176571024803,
+        "max_abs_raw": 3.0,
+        "pairs": 5000,
+        "pairs_sha256": "4204175fc2d1816dfdde8986adbfa05498d3528b7797eb8bcba100b428d0a5c5",
+        "raw": {
+          "ci95_mEq": [
+            -16.352970397945295,
+            3.752970397945295
+          ],
+          "mean_mEq": -6.3,
+          "se_mEq": 5.129066529563926
+        },
+        "stage124_positive_lower_bound": false,
+        "summary_sha256": "6adb2b52589f147a16d511130be30773e8fa55eb3a43368c8b5909cbad809736",
+        "tier1": false
+      },
+      "seconds": 102.52837166600511,
+      "turns": 563201
+    },
+    "targeted": {
+      "corrected": 554275,
+      "games": 10000,
+      "plan_sha256": "bc636a904e02d12bc5270744efc6afe3c43b0e8c5d8781944d2435e28425bc97",
+      "report_sha256": "e9ba6f9488e62d69ddcc4a306ba2f2651d1194c0739aeeca52c9ad44c72b2ff3",
+      "run": "suite-contact-development-targeted-03",
+      "scores": {
+        "adjusted": {
+          "ci95_mEq": [
+            -1.8552995903966663,
+            -0.2836601687460124
+          ],
+          "mean_mEq": -1.0694798795713394,
+          "se_mEq": 0.40092842389047295
+        },
+        "healthy": true,
+        "luck_z": -1.5018839338654755,
+        "max_abs_adjusted": 0.8372176571024803,
+        "max_abs_raw": 3.0,
+        "pairs": 5000,
+        "pairs_sha256": "3532ba47beae3cdacd66f0f1dfc6372f307098cadbaa3fbc08481db40b9313c2",
+        "raw": {
+          "ci95_mEq": [
+            -18.020127686893893,
+            1.2201276868938926
+          ],
+          "mean_mEq": -8.4,
+          "se_mEq": 4.9082284116805575
+        },
+        "stage124_positive_lower_bound": false,
+        "summary_sha256": "931ad6544795505433280dfe1bd470eb0ba8c00eb2c0fa689a6a7a98117b19d0",
+        "tier1": false
+      },
+      "seconds": 110.10693562499364,
+      "turns": 564275
+    }
+  },
+  "decision": "stop",
+  "freeze_sha256": "c0c26e1ce73b322e39f15a86e5d629770ab0a0261bd8fecef3a55201960d335b",
+  "pair_seeds_sha256": "807b97d79ed451d0f66ceb973404a83e2355587eae1facee1f5b04896ddcfa6a",
+  "passers": [],
+  "seed": 13387903,
+  "stage": "development",
+  "targeted_minus_broad": {
+    "adjusted": {
+      "ci95_mEq": [
+        -1.2811948362851593,
+        0.08894685214073417
+      ],
+      "mean_mEq": -0.5961239920722126,
+      "se_mEq": 0.3495259409249728
+    },
+    "raw": {
+      "ci95_mEq": [
+        -10.740244815680569,
+        6.54024481568057
+      ],
+      "mean_mEq": -2.1,
+      "se_mEq": 4.408288171265597
+    }
+  }
+}

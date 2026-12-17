@@ -2,7 +2,7 @@
 
 PureTD owns this run under `codex/suite-contact-03`. The [proposal](suite-contact-03.md) merged in [PR #88](https://github.com/HendrikReh/puretd/pull/88) at `135fa130a155e9061592db3f5ffa0477c79b988b`. The [settings](suite-contact-03.json) have SHA-256 `a7d35fc3661b8f6651f927190299f0a4e9909c30ab1c601875f644f46f2a76f3`. The queue records the plan and source hashes for each phase. Keep the original Prob5 model, Stage 11R default and current routing.
 
-**The review passed on December 17, 2026.** Paired continuations confirmed 1,141 of 5,931 choices. The targeted arm can allocate 15% of the ranking weight without exceeding 9.6 on any decision. [Both matched fits have since completed](suite-contact-fit-03.md). Whole-game strength remains untested.
+**The review passed on December 17, 2026.** Paired continuations confirmed 1,141 of 5,931 choices. The targeted arm can allocate 15% of the ranking weight without exceeding 9.6 on any decision. [Both matched fits have since completed](suite-contact-fit-03.md). [Neither candidate passed the development games](suite-contact-games-03.md).
 
 See the [aggregate receipts](suite-contact-results-03.json) for the frozen split, seed settings hash, label counts, per-slot coverage, checksums and review decision. The three reservations used 2 h 16 min 27 s of shared Mac time.
 
@@ -52,7 +52,7 @@ The minimum of 1,024 was exceeded by 117. The independent audit rebuilt the samp
 | Broad | 1 | 1 | 65,536 | 65,536 |
 | Targeted | 8.615600 | 0.865061 | 65,536 | 32,321.29 |
 
-The [fit driver](../../tools/suite03_fit.py) used the full-precision weights derived from the recorded counts. The weights shown here are rounded. Keep the Contact 03 test sealed until a development arm passes its screen and the second receipt is frozen. Keep the Contact 02 test closed throughout. A lower validation PR alone cannot advance an arm.
+The [fit driver](../../tools/suite03_fit.py) used the full-precision weights derived from the recorded counts. The weights shown here are rounded. The development screen stopped both arms. Keep both Contact 02 and Contact 03 tests sealed. A lower validation PR alone cannot advance an arm.
 
 **Incidental recurrences.** After the comparison moves, 478,432 pure-race and 45,960 contact visits matched the combined identity index of the raw validation and test games. These are repeated occurrences during simulated play. No held-out grades entered the review. Protect all 23,214,064 board-roll records in `logs/suite-contact-review-03/roots.bin` in later studies. Expand each 26-byte roller-relative board and two dice through every legal successor, and protect both orientations. Reserve the complete raw identity set in `logs/suite-contact-splits-03/queries.bin` as well.
 

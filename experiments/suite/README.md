@@ -12,14 +12,16 @@ PureTD, [NeonGammon](https://github.com/HendrikReh/neongammon) and [NeonDojo](ht
 | P0 scoring | NeonDojo | Throughout the work, check eligibility, played and best move depth, PR convention and aggregation. Keep standalone play and analysis working without GNUbg. |
 | P0 latency | NeonDojo | [Grouped evaluation](#four-ply-checker-latency) merged in [NeonDojo #769](https://github.com/HendrikReh/neondojo/pull/769). Keep double threes as a regression case. |
 | P1 data | PureTD with both consumers | [Contact 01](#shared-contact-games) is spent. Keep [Contact 02](suite-contact-run-02.md#whole-game-split-audit) closed. Protect [Contact 03](suite-contact-run-03.md#whole-game-splits) and keep its 58,528 test choices sealed. |
-| P1 contact | PureTD | [Contact 03 exports are frozen](suite-contact-fit-03.md). Next, screen both against the parent on the same development streams. Keep independent games sealed pending a pass. |
+| P1 contact | PureTD | [Contact 03 stopped in development](suite-contact-games-03.md). Retain the parent and keep the independent streams sealed. Use the archived development games for any diagnosis. |
 | P2 snake | NeonGammon with NeonDojo | Keep narrow routing offline. Check prime holders with the opponent on the bar and transfer to search before considering a new specialist. |
 | P2 money | PureTD | Open a separate cubeful pilot only for a confirmed residual model error after the P0 checks. |
 | P3 transfer | NeonDojo with both engines | Test search, rollouts, difficulty and idle latency. Record a separate adoption decision for each consumer. |
 
 ### Decisions already made
 
-**December 17, 2026. Contact 03 fits completed.** The [fourth-epoch exports](suite-contact-fit-03.md#training-and-verification) reproduced all validation picks. On 8,192 GNUbg development choices the parent scored 0.83903 checker PR, broad 0.83579 and targeted 0.86264. Targeted minus broad was +0.02686 PR [95% interval +0.00650 to +0.04839]. Keep both prespecified exports for comparison. No strength games have run.
+**December 17, 2026. Contact 03 stopped after 20,000 development games.** In [5,000 common swapped-seat pairs per arm](suite-contact-games-03.md), broad scored −0.473 adjusted mEq/game against the parent and targeted scored −1.069. Targeted minus broad was −0.596 [95% interval −1.281 to +0.089]. Neither arm reached +1.5. Both reservations closed. No independent games or sealed checker evaluations ran.
+
+**December 17, 2026. Contact 03 fits completed.** The [fourth-epoch exports](suite-contact-fit-03.md#training-and-verification) reproduced all validation picks. On 8,192 GNUbg development choices the parent scored 0.83903 checker PR, broad 0.83579 and targeted 0.86264. Targeted minus broad was +0.02686 PR [95% interval +0.00650 to +0.04839]. Keep both prespecified exports for comparison.
 
 **December 17, 2026. Contact 03 review passed.** The [fresh split and paired review](suite-contact-run-03.md) covered 12,288 games with zero retained overlaps. GNUbg native 2-ply graded 1,574,003 development plays. Of 5,931 training comparisons across 379,584 pairs, 1,141 qualified. The 15% share needs 8.616 units per confirmed choice, below the 9.6 limit. All three reservations closed with `continue`.
 
@@ -138,7 +140,7 @@ Give the teacher only `train.jsonl` for fitting and `valid.jsonl` for selection.
 
 **Centered cube.** NeonDojo completed the cross-family and development timing checks. A future change still needs a frozen policy and new whole games against deeper opponents. Preserve the three adverse roots, saved scoring checks and unchanged controls for matches, beavers, caps, non-Jacoby play, Snake, races and bearoffs.
 
-**Contact.** Verify the [Contact 03 freeze](suite-contact-fit-03.md#reproduce-the-freeze) before play. The [prepared comparison](suite-contact-fit-03.md#prepared-comparison) starts with 5,000 common swapped-seat pairs per arm against the parent. Keep the checker test and independent Tier 1 streams sealed until a development pass and a second receipt. Keep Stage 11R, the original Prob5 exports and routing unchanged.
+**Contact.** The [Contact 03 development decision](suite-contact-games-03.md) closes both arms. Leave the 58,528 checker decisions and independent Tier 1 streams sealed. Preserve both development archives and the [frozen exports](suite-contact-fit-03.md) for exclusions. Keep Stage 11R, the original Prob5 exports and routing unchanged.
 
 **December 17, 2026. Completed reservations.** Owner `codex/suite-contact-labels` ran `suite-contact-labels-01` with plan SHA-256 `7111ea08dbddc083fb8ac7152211e5c514ac42e353aa7c972d2608cd7adf66c5`. After verification, `codex/suite-contact-fit` ran `suite-contact-fit-01` with plan SHA-256 `88580ca8b8d604b98253ea29ef57317677d8659a84353888fe5665a245957be3`. Both reservations closed with `continue`. The queue records the absolute report paths. Keep all artifacts in the owning worktree until archived.
 
@@ -193,6 +195,7 @@ Reserve entire games for training, validation or final testing. Keep all rolls o
 | [Contact 02 continuations](suite-contact-results-02.json) | PureTD `logs/suite-contact-review-02/roots.bin` | Exclude all 15,949,937 board-roll records, both orientations and every legal successor. Reuse for auditing only. |
 | [Contact 03](suite-contact-results-03.json) | PureTD `logs/suite-contact-splits-03/bank/manifest.json` and `logs/suite-contact-splits-03/queries.bin` | Use the two development partitions for this experiment only. Reserve all 10,395,626 raw identities against future banks. |
 | [Contact 03 continuations](suite-contact-run-03.md#weight-check-and-next-step) | PureTD `logs/suite-contact-review-03/roots.bin` | Protect 23,214,064 board-roll records, both orientations and every legal successor. Only confirmed decision IDs from the review may affect the fit. |
+| [Contact 03 development games](suite-contact-games-03.md#reservations-and-exclusions) | PureTD `logs/suite-contact-development-{broad,targeted}-03/pairs.npz` and `pairs.json` | Reserve seed 13387903, pair IDs 0–4,999, both seats and arms. Reconstruct and verify the streams before building future exclusions. |
 | [Contact 01 direct games and diagnosis](suite-contact-diagnosis-01.md#audit-trail) | PureTD `logs/suite-contact-{replay,continuation}-01/roots.bin` and `logs/suite-contact-diagnosis-01/` | Exclude all original and repeated streams, both orientations and every legal successor. Reuse for auditing only. |
 | Earlier games and specialists through 12.3 | [12.4 exclusion archive](https://github.com/HendrikReh/neondojo/blob/main/tools/neongammon/stage124_prepare.py) with `reserved/history.json` and `reserved/blocked.bin` | Verify inherited exclusions before adding new games |
 | [12.4 games](https://github.com/HendrikReh/neondojo/blob/main/docs/development/stage124.md) | `splits/test.jsonl`, digest in `evaluation/results.json` | Historical comparisons and exclusions |
