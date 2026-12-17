@@ -12,7 +12,7 @@ PureTD, [NeonGammon](https://github.com/HendrikReh/neongammon) and [NeonDojo](ht
 | P0 scoring | NeonDojo | Throughout the work, check eligibility, played and best move depth, PR convention and aggregation. Keep standalone play and analysis working without GNUbg. |
 | P0 latency | NeonDojo | [Grouped evaluation](#four-ply-checker-latency) merged in [NeonDojo #769](https://github.com/HendrikReh/neondojo/pull/769). Keep double threes as a regression case. |
 | P1 data | PureTD with both consumers | [Shared contact games](#shared-contact-games) frozen and audited. Keep the 3,072 test games sealed until the policy and exports are frozen. |
-| P1 contact | PureTD | **Next.** Review the development label plan, then reserve a separate job. Compare targeted weighting with matched broad contact and the original parent. |
+| P1 contact | PureTD | [Protocol frozen](suite-contact-01.md). **Next.** Prepare the development label driver, verify inputs and reserve the shared label job before either fit. |
 | P2 snake | NeonGammon with NeonDojo | Keep narrow routing offline. Check prime holders with the opponent on the bar and transfer to search before considering a new specialist. |
 | P2 money | PureTD | Open a separate cubeful pilot only for a confirmed residual model error after the P0 checks. |
 | P3 transfer | NeonDojo with both engines | Test search, rollouts, difficulty and idle latency. Record a separate adoption decision for each consumer. |
@@ -100,7 +100,7 @@ The three target categories account for 22,920 training and 3,808 validation dec
 
 The inherited archive, independent Snake roots, PureTD and NeonGammon pilot banks, local regression records, 500,000-game frequency screen and 81,296 paired dice streams all contribute exclusions. Pre-roll checks cover all 21 rolls. The two legacy collections each had a board with no checkers on either side. Both are recorded in the audit and have no legal expansion. The intersection of 1,095,043 identities applies only to the 6,556,674 queried identities in this proposal.
 
-Before any label job, verify the local bank from the PureTD checkout containing the files.
+For development, use the [read-only protocol check](suite-contact-01.md#read-only-check). For an archival integrity audit, the following command verifies the manifest and hashes all three files, including the sealed test file.
 
 ```sh
 bank=logs/suite-contact-splits-01/bank
@@ -113,7 +113,9 @@ Give the teacher only `train.jsonl` for fitting and `valid.jsonl` for selection.
 
 **Centered cube.** NeonDojo completed the cross-family and development timing checks. A future change still needs a frozen policy and new whole games against deeper opponents. Preserve the three adverse roots, saved scoring checks and unchanged controls for matches, beavers, caps, non-Jacoby play, Snake, races and bearoffs.
 
-**Contact.** Use new development games. The three target categories are attacking vs anchoring, anchoring vs racing, and racing vs racing with contact, mover first. Together they contributed about 27% of the parent's measured loss under each referee on the 12,288 matched 12.4 and 12.5 decisions. This is a prioritization signal. Keep those games out of the trainer. Compare a broad contact mix with the same mix upweighting mistakes confirmed by paired internal rollouts. Match starting weights, teacher, seeds, updates and compute budget. Report the three categories, remaining decisions and overall results. Check both trained arms against the parent and each other.
+**Contact.** Follow the [matched experiment](suite-contact-01.md) and its [pinned settings](suite-contact-01.json). Use GNUbg native 2-ply once for both arms. Give confirmed mistakes twice the relative ranking weight in the targeted arm only. Each arm gets the same 3,732 updates. Keep the original 5L-Wide Prob5 parent as a control.
+
+The three target categories are attacking vs anchoring, anchoring vs racing, and racing vs racing with contact, mover first. Together they contributed about 27% of the parent's measured loss under each referee on the 12,288 matched 12.4 and 12.5 decisions. Those games inform priorities only. Keep them out of training. Report each category, the rest and overall results against both controls.
 
 **Snake.** On fresh roots compare original Snake, v5 and pinned Prob5 as move selectors, with v4 as an optional control. Run raw checker play first, then 2-ply with the same money rules and cube treatment. Identify the route from the board at the root. Separate positions with only the opponent on the bar, including prime holders, from empty-bar primes and other controls. Report generated stress cases and natural games separately. Preserve the selected network during contact search and check transitions to races and bearoffs.
 
