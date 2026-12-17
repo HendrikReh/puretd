@@ -1,4 +1,4 @@
-"""Paired phase ablations on the already opened suite-contact-01 dice. Never a qualification run."""
+"""Paired phase ablations on archived dice. Never a qualification run."""
 
 import argparse
 import ctypes
@@ -63,12 +63,13 @@ def correction(values, dice):
 
 
 class Replay:
-    def __init__(self, out):
+    def __init__(self, out, models, seed):
         from c_api import puretd_py as api
 
+        self.seed = seed
         self.api = api
         self.players = {
-            k: api.Engine(str(FROZEN / "models" / (k + ".bin")), backend="neon")
+            k: api.Engine(str(models / (k + ".bin")), backend="neon")
             for k in stats.MODELS
         }
         self.reference = api.Engine(str(out / "reference.bin"), backend="neon")
@@ -87,7 +88,7 @@ class Replay:
         self.plays = (api._CPlay * api.MAX_PLAYS)()
 
     def game(self, cache, changes, counts, pid, leg, arm, mode):
-        rng = random.Random(pair_seed(evaluation.GAMES["seed"], pid))
+        rng = random.Random(pair_seed(self.seed, pid))
         state, dice = opening_roll(rng)
         luck = 0.0
         turn = 0
@@ -157,9 +158,9 @@ class Replay:
         return raw, luck, turn
 
 
-def init(out):
+def init(out, models, seed):
     global worker
-    worker = Replay(out)
+    worker = Replay(out, models, seed)
 
 
 def replay_pair(pid):
@@ -200,10 +201,19 @@ def contrasts(values):
     }
 
 
-def replay(out, deadline):
+def replay(
+    out,
+    deadline,
+    *,
+    inputs=None,
+    models=FROZEN / "models",
+    assets=None,
+    seed=evaluation.GAMES["seed"],
+):
     expected = {}
     for arm in ARMS:
-        with np.load(FROZEN / arm / "pairs.npz", allow_pickle=False) as archive:
+        path = FROZEN / arm if inputs is None else inputs[arm]
+        with np.load(path / "pairs.npz", allow_pickle=False) as archive:
             expected[arm] = np.stack(
                 [archive[k] for k in ("raw", "luck", "turns")], axis=-1
             )
@@ -213,7 +223,9 @@ def replay(out, deadline):
         (out / "changes.jsonl").open("x") as stream,
         (out / "roots.bin").open("xb") as roots,
         ProcessPoolExecutor(
-            max_workers=WORKERS, initializer=init, initargs=(out,)
+            max_workers=WORKERS,
+            initializer=init,
+            initargs=(assets or out, models, seed),
         ) as pool,
     ):
         for i, (pid, games, counts, changes, keys) in enumerate(

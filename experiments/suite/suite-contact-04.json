@@ -1,0 +1,181 @@
+{
+  "protocol": "suite-contact-04",
+  "status": "proposed",
+  "date": "2026-12-17",
+  "owner": "PureTD",
+  "queue_owner": "codex/suite-contact-04",
+  "base": "0ebefdfd53c0a06d580707d901cca7e9bca2fbbe",
+  "question": "Does using negative paired parent continuations in the training target improve adjusted playing strength beyond softening the same teacher margins?",
+  "previous_protocol_sha256": "a7d35fc3661b8f6651f927190299f0a4e9909c30ab1c601875f644f46f2a76f3",
+  "pinned_inputs": {
+    "parent_pt": "b9fdc130418fcac99d01ccfbb7f0b3c91b93233e9617ea367187acf160af36f3",
+    "parent_bin": "8acaf7315f8a4640fbae74cd24380a123e13ae7cfd271c2458c0bf785fd9b37f",
+    "reference_pt": "fbb8a9b89efc83b4cd0eb6381d9c57141a5b0334890ecce917774ebe35dcce7f",
+    "teacher": "suite-contact-01.json#teacher",
+    "referees": "suite-contact-evaluation-01.json#artifacts",
+    "routing": "04169f978a5d8328ccda9276b9f7044ff637ef44"
+  },
+  "partition": {
+    "seed_base": 13400000000,
+    "test": {
+      "first": 0,
+      "games": 3072,
+      "generator": "Stage 11R"
+    },
+    "validation": {
+      "first": 3072,
+      "games": 1024,
+      "generator": "parent",
+      "decisions": 8192
+    },
+    "train": {
+      "first": 4096,
+      "games": 8192,
+      "generator": "parent",
+      "decisions": 65536
+    },
+    "minimum_test_decisions": 32768
+  },
+  "review": {
+    "gap_mEq_inclusive": 5,
+    "maximum_changes": 6144,
+    "paired_trials": 64,
+    "slot_range_inclusive": [
+      1,
+      16
+    ],
+    "max_paired_trials": 393216,
+    "max_trial_plays": 786432,
+    "selection": "First min(eligible,6144) by SHA-256 of ASCII suite-contact-04/review/{game}/{turn}. No extensions.",
+    "trial_seed": "SHA-256 as little-endian integer of ASCII suite-contact-04/rollout/{game}/{turn}/{trial}",
+    "target_trials_inclusive": [
+      0,
+      31
+    ],
+    "check_trials_inclusive": [
+      32,
+      63
+    ],
+    "check": "Paired conditional log loss in nats on the reserved second block. Stop before fitting unless guarded minus softened and guarded minus broad both have upper 95% limit below zero. Cluster by all 8192 source games."
+  },
+  "fit": {
+    "arms": [
+      "broad",
+      "softened",
+      "guarded"
+    ],
+    "recipe": "suite-contact-01.json#fit (optimizer, loss coefficients, temperature, shortlist and frozen layers only)",
+    "order_seed": 1346709,
+    "shuffle_sha256": "05741fbc4b6d73e6629b54fe77af28ff1ffb76a45934b323ed4e9fd97b21ad40",
+    "batch": 256,
+    "epochs": 4,
+    "selected_epoch": 4,
+    "updates_per_arm": 1024,
+    "visits_per_arm": 262144,
+    "objective": "Keep unit rank weights. Preserve combined GNUbg winner and parent target probability. Change only the conditional split within that pair on reviewed training rows.",
+    "gap_unit": "mEq",
+    "temperature_mEq": 20,
+    "margins": {
+      "broad": "g",
+      "softened": "g/2",
+      "guarded": "(g+min(0,A))/2"
+    },
+    "g": "GNUbg native 2-ply mover advantage of teacher over parent",
+    "A": "mean mover advantage with paired parent continuations on trials 0 through 31",
+    "rank_weight": 1,
+    "conditional_target": "Redistribute only the teacher/parent pair's original probability mass using sigmoid(margin / 20) for the teacher and the complement for the parent. Leave the logits used for prediction and every non-pair target unchanged."
+  },
+  "paired_games": {
+    "development": {
+      "seed": 13487903,
+      "pairs": 5000
+    },
+    "tier1": {
+      "seed": 13487904,
+      "pairs": 5000
+    },
+    "minimum_mean_mEq": 1.5,
+    "maximum_absolute_luck_z_exclusive": 3,
+    "backend": "neon",
+    "plies": [
+      0,
+      0
+    ],
+    "cube": false,
+    "bearoff": false,
+    "opening_correction": false,
+    "every": 1,
+    "beta": 1,
+    "primary": "guarded minus softened against common parent",
+    "secondary": [
+      "guarded minus broad",
+      "softened minus broad"
+    ],
+    "gate": "Complete all three per stage. Stop if none pass development. Otherwise freeze a second receipt and test all three on fresh pairs. Only two-stage passers may advance. Claim a guard benefit only if guarded passes both stages and the fresh primary lower 95% limit exceeds zero.",
+    "guardrails": [
+      "Both seats complete for all three models. Absolute luck z below 3 per arm. Adjusted mean at least +1.5 mEq/game with positive upper 95% confidence bound to pass.",
+      "No selection by PR or retrospective continuation scores. No production change."
+    ]
+  },
+  "checker": {
+    "game_bootstraps": 10000,
+    "bootstrap_seed": 1349101,
+    "independent_decisions": 8192,
+    "referee_selection": "ASCII SHA-256 ascending suite-contact-04/referee/{game}/{turn}",
+    "referees": [
+      "GNUbg native 2-ply full plus matched sample",
+      "TachiAI BGBlitz 2-ply matched sample"
+    ],
+    "slot1_timing": "Report slot 1 on root turns 0-19 vs 20+, count both seats. Also report pure races separately on development game paths."
+  },
+  "limits": {
+    "worker_threads": 1,
+    "label_workers": 6,
+    "game_workers": 9,
+    "split_minutes": 180,
+    "development_label_minutes": 180,
+    "review_minutes": 120,
+    "fit_minutes_per_arm": 30,
+    "game_minutes_per_arm_per_stage": 30,
+    "referee_minutes_each": 180,
+    "maximum_development_plays": 2000000
+  },
+  "evidence": {
+    "suite-contact-results-03.json": "fce6a6d2abe13ed6b29eaee49cc86e9d9649de13961552419526615302e277e6",
+    "suite-contact-fit-03.json": "27a18bf76bd276e3678c15d0a3c78b6ed5814d6e0912b71b194def43da88be9d",
+    "suite-contact-games-03.json": "1adb345fd8c3b9a84d559ba948536ee7238f5b0bff924ec7d57ed07fb78cdc35",
+    "suite-contact-diagnosis-03.json": "f6630b8b5051038ee0ba80b9c25ca5ec048a75e6889bf9a0e02329fa79225489"
+  },
+  "additional_exclusions": {
+    "suite-contact-splits-02-retry2/queries.bin": {
+      "records": 10372948,
+      "bytes_per_record": 26,
+      "sha256": "f74933494062a5b8a56ee362629c1d24d321e30b61516f4e05e8ceadc483ff4a"
+    },
+    "suite-contact-review-02/roots.bin": {
+      "records": 15949937,
+      "bytes_per_record": 28,
+      "sha256": "a95e04993b7b29915f25d732fd10da0b16ac6ef147f5fc75bd72e876cdf4d833"
+    },
+    "suite-contact-splits-03/queries.bin": {
+      "records": 10395626,
+      "bytes_per_record": 26,
+      "sha256": "2298974e614ab70a66abd49a71129fc681478d4e081bd272903ab8b322381b65"
+    },
+    "suite-contact-review-03/roots.bin": {
+      "records": 23214064,
+      "bytes_per_record": 28,
+      "sha256": "cd70dde666f86a0c575cdf48b52d45fcb72a30d135bec7eb295ff908cc9c2c82"
+    },
+    "suite-contact-continuation-03/roots.bin": {
+      "records": 1796384,
+      "bytes_per_record": 28,
+      "sha256": "f8fc042a4ff2f99a2e9d2c02719c4a5d7fae72ccaa61ce256f14b9ff343265ff"
+    },
+    "suite-contact-replay-03/roots.bin": {
+      "records": 373231,
+      "bytes_per_record": 28,
+      "sha256": "b3d6bbb3d7beb58c2c0844b4b34a3a3c19486d05024e3570b64cd875adee9fd4"
+    }
+  }
+}

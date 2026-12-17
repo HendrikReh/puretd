@@ -27,7 +27,7 @@ The [driver](../../tools/suite03_play.py) ran at [PR #91's merge](https://github
 | `suite-contact-development-broad-03` | 102.53 | continue | `3eb1e6a7c4bd85f071dbe12754b88cc23d1c012c9808a497b39dfb361d0f8013` |
 | `suite-contact-development-targeted-03` | 110.11 | stop | `e9ba6f9488e62d69ddcc4a306ba2f2651d1194c0739aeeca52c9ad44c72b2ff3` |
 
-The [aggregate receipt](suite-contact-games-03.json) records the freeze, dice schedule, plans, reports and pair archive digests. Preserve each private `logs/<run ID>/` directory with the [frozen models](suite-contact-fit-03.md#training-and-verification). The archives contain pair results and replay settings. For future exclusions, reconstruct both seats with the exact frozen models and verify the saved payoffs, turn counts and luck before indexing roots and every legal successor in both orientations. Reserve these streams against future evaluation.
+The [aggregate receipt](suite-contact-games-03.json) records the freeze, dice schedule, plans, reports and pair archive digests. Preserve each private `logs/<run ID>/` directory with the [frozen models](suite-contact-fit-03.md#training-and-verification). The [subsequent diagnosis](suite-contact-diagnosis-03.md) verified both seats against the saved payoffs, turn counts and luck. Use the resulting replay and continuation archives for future exclusions. Reserve these streams against future evaluation.
 
 ## Verify the archived results
 

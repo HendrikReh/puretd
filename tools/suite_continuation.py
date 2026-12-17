@@ -5,6 +5,7 @@ import os
 import random
 import time
 from concurrent.futures import ProcessPoolExecutor
+from functools import partial
 
 import numpy as np
 import suite_contact as study
@@ -33,11 +34,11 @@ def after(board, mover):
     return BoardState(points, bar, off, 1 - mover)
 
 
-def stream(pair, leg, turn, rep, original):
+def stream(pair, leg, turn, rep, original, seed=SEED, namespace=NAMESPACE):
     if rep:
-        token = f"{NAMESPACE}/{pair}/{leg}/{turn}/{rep}".encode("ascii")
+        token = f"{namespace}/{pair}/{leg}/{turn}/{rep}".encode("ascii")
         return random.Random(int.from_bytes(hashlib.sha256(token).digest(), "little"))
-    rng = random.Random(replay.pair_seed(SEED, pair))
+    rng = random.Random(replay.pair_seed(seed, pair))
     state, dice = replay.opening_roll(rng)
     for _ in range(turn):
         dice = rng.randint(1, 6), rng.randint(1, 6)
@@ -46,17 +47,17 @@ def stream(pair, leg, turn, rep, original):
     return rng
 
 
-def start():
+def start(model, ref):
     global parent, reference
     from c_api.puretd_py import Engine
 
-    parent = Engine(str(replay.FROZEN / "models/parent.bin"), backend="neon")
-    reference = Engine(str(diagnosis.REPLAY / "reference.bin"), backend="neon")
+    parent = Engine(str(model), backend="neon")
+    reference = Engine(str(ref), backend="neon")
 
 
-def difference(row, rep, roots):
+def difference(row, rep, roots, seed, namespace):
     leg = row["leg"]
-    rng = stream(row["pair"], leg, row["turn"], rep, row["dice"])
+    rng = stream(row["pair"], leg, row["turn"], rep, row["dice"], seed, namespace)
     a, b = (after(row[name], leg) for name in ("candidate", "parent"))
     luck = 0.0
 
@@ -85,9 +86,11 @@ def difference(row, rep, roots):
     raise ValueError("Continuation exceeded 1024 turns")
 
 
-def simulate(row):
+def simulate(row, *, seed, namespace):
     roots = bytearray()
-    return [difference(row, rep, roots) for rep in range(REPEATS + 1)], roots
+    return [
+        difference(row, rep, roots, seed, namespace) for rep in range(REPEATS + 1)
+    ], roots
 
 
 def identity(row):
@@ -104,9 +107,9 @@ def validate(samples, original):
         raise ValueError("Continuation sums do not reproduce the archived pair")
 
 
-def summary(rows, values):
+def summary(rows, values, folder=diagnosis.REPLAY):
     output = {}
-    with np.load(diagnosis.REPLAY / "games.npz", allow_pickle=False) as archive:
+    with np.load(folder / "games.npz", allow_pickle=False) as archive:
         for arm in replay.ARMS:
             samples = np.zeros((replay.PAIRS, 24, 1 + REPEATS, 2))
             for row, delta in zip(rows, values, strict=True):
@@ -127,16 +130,30 @@ def summary(rows, values):
     return output
 
 
-def run(out, deadline):
-    rows = list(data.rows(diagnosis.REPLAY / "changes.jsonl"))
+def run(
+    out,
+    deadline,
+    *,
+    folder=diagnosis.REPLAY,
+    seed=SEED,
+    namespace=NAMESPACE,
+    model=replay.FROZEN / "models/parent.bin",
+    ref=diagnosis.REPLAY / "reference.bin",
+):
+    rows = list(data.rows(folder / "changes.jsonl"))
     unique = {identity(row): row for row in rows}
     answers = {}
     with (
         (out / "roots.bin").open("xb") as roots,
-        ProcessPoolExecutor(max_workers=replay.WORKERS, initializer=start) as pool,
+        ProcessPoolExecutor(
+            max_workers=replay.WORKERS, initializer=start, initargs=(model, ref)
+        ) as pool,
     ):
         tasks = pool.map(
-            simulate, unique.values(), chunksize=2, buffersize=2 * replay.WORKERS
+            partial(simulate, seed=seed, namespace=namespace),
+            unique.values(),
+            chunksize=2,
+            buffersize=2 * replay.WORKERS,
         )
         for key, (scores, positions) in zip(unique, tasks, strict=True):
             if time.monotonic() > deadline:
@@ -152,7 +169,7 @@ def run(out, deadline):
     return {
         "unique": len(unique),
         "changes": len(rows),
-        "estimates": summary(rows, values),
+        "estimates": summary(rows, values, folder),
     }
 
 
