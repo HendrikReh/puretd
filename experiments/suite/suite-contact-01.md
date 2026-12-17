@@ -59,4 +59,30 @@ python3 -B tools/suite_contact.py --dojo-data "$DOJO_DATA" \
   --gnubg "$(command -v gnubg)" --gnubg-data "$GNUBG_DATA"
 ```
 
-This checks the two development files, audit receipt, model and teacher assets, data counts, shuffles and compute limits. It opens no test games, starts no engine and makes no reservation. The earlier Stage 12.4 driver expects different games, seeds and target adjustments. Use the new protocol functions for the future label and fit drivers.
+This checks the two development files, audit receipt, model and teacher assets, data counts, shuffles and compute limits. It opens no test games, starts no engine and makes no reservation.
+
+## Development label run
+
+The [driver](../../tools/suite_labels.py) runs a single pass for both arms. Check the [Mac queue](README.md#reserve-the-mac) first. The commands below document the original launch. The run ID is single-use. To inspect an existing run, locate the plan with `status` and read the files beside it. Leave the source files, private bank, binaries and worktree intact until the workers stop.
+
+Use the PureTD Python environment with Python 3.14 and the pinned NumPy. Set `DOJO_REPO` to a NeonDojo checkout containing the pinned revision and use the same local asset directories as above. The [build script](../../tools/build_suite_labels.sh) extracts the two recorded engine revisions into an ignored directory. It builds the legal-list and raw parent evaluator and a [paired reviewer](../../tools/suite_contact_review.rs) with a private Cargo target. The plan command verifies the development inputs, evaluates opening 3–1 and checks that swapping the review boards swaps every seeded result.
+
+```sh
+set -e
+tools=logs/suite-contact-tools-01
+out=logs/suite-contact-labels-01
+owner=codex/suite-contact-labels
+bash tools/build_suite_labels.sh "$DOJO_REPO" "$tools"
+python3 -B tools/suite_labels.py plan --owner "$owner" --tools "$tools" \
+  --dojo-data "$DOJO_DATA" --gnubg "$(command -v gnubg)" \
+  --gnubg-data "$GNUBG_DATA" --out "$out"
+python3 -B tools/suite_queue.py reserve suite-contact-labels-01 \
+  --owner "$owner" --plan "$out/plan.json"
+caffeinate -i python3 -Bu tools/suite_labels.py run --out "$out" > "$out/driver.log" 2>&1
+```
+
+The driver checks the reservation against the owner's plan and takes an exclusive claim by creating `shards/`. It verifies candidate order and routing, writes full scored lists in batches of 128 decisions and updates `progress.json`. The [GNUbg worker](../../tools/suite_teacher.py) runs inside the pinned executable. The [engine bindings](../../tools/suite_label_engines.py) apply the original Stage 12.4 probability checks. Each audit row preserves the parent index, next-roller probabilities, mover equities, exact status and any original values changed by rounding.
+
+After both splits pass coverage checks, `reviews.jsonl` records the selected **training** decisions, original move indices, matched seeds, paired equities and confirmations. The final `train.jsonl` includes the shared shortlist, original indices, remapped parent and both ranking weights. The final `valid.jsonl` retains every alternative and has no ranking weights.
+
+Before fitting, verify the queue's `continue` decision and report digest, the report's `manifest.json` digest, the manifest's plan and file digests, and all three confirmation counts. The driver joins workers, writes the report and closes its own reservation on success or handled failure. A stopped or interrupted run supplies no fit input. For an abrupt shutdown follow the [interruption procedure](README.md#reserve-the-mac). Reserve fitting separately.

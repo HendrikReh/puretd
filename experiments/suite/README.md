@@ -12,7 +12,7 @@ PureTD, [NeonGammon](https://github.com/HendrikReh/neongammon) and [NeonDojo](ht
 | P0 scoring | NeonDojo | Throughout the work, check eligibility, played and best move depth, PR convention and aggregation. Keep standalone play and analysis working without GNUbg. |
 | P0 latency | NeonDojo | [Grouped evaluation](#four-ply-checker-latency) merged in [NeonDojo #769](https://github.com/HendrikReh/neondojo/pull/769). Keep double threes as a regression case. |
 | P1 data | PureTD with both consumers | [Shared contact games](#shared-contact-games) frozen and audited. Keep the 3,072 test games sealed until the policy and exports are frozen. |
-| P1 contact | PureTD | [Protocol frozen](suite-contact-01.md). **Next.** Prepare the development label driver, verify inputs and reserve the shared label job before either fit. |
+| P1 contact | PureTD | The [shared label run](suite-contact-01.md#development-label-run) started December 17. Check `suite-contact-labels-01` in the queue. Review the completed manifest and per-slot confirmations before reserving either fit. |
 | P2 snake | NeonGammon with NeonDojo | Keep narrow routing offline. Check prime holders with the opponent on the bar and transfer to search before considering a new specialist. |
 | P2 money | PureTD | Open a separate cubeful pilot only for a confirmed residual model error after the P0 checks. |
 | P3 transfer | NeonDojo with both engines | Test search, rollouts, difficulty and idle latency. Record a separate adoption decision for each consumer. |
@@ -114,6 +114,8 @@ Give the teacher only `train.jsonl` for fitting and `valid.jsonl` for selection.
 **Centered cube.** NeonDojo completed the cross-family and development timing checks. A future change still needs a frozen policy and new whole games against deeper opponents. Preserve the three adverse roots, saved scoring checks and unchanged controls for matches, beavers, caps, non-Jacoby play, Snake, races and bearoffs.
 
 **Contact.** Follow the [matched experiment](suite-contact-01.md) and its [pinned settings](suite-contact-01.json). Use GNUbg native 2-ply once for both arms. Give confirmed mistakes twice the relative ranking weight in the targeted arm only. Each arm gets the same 3,732 updates. Keep the original 5L-Wide Prob5 parent as a control.
+
+**December 17, 2026. Development labels started.** Owner `codex/suite-contact-labels` reserved the shared Mac with plan SHA-256 `7111ea08dbddc083fb8ac7152211e5c514ac42e353aa7c972d2608cd7adf66c5`. The queue records the absolute plan path. Check `progress.json` beside it during the run and `report.json` when the workers exit. Keep all artifacts in the owning worktree until archived. This reservation covers labeling and paired review only.
 
 The three target categories are attacking vs anchoring, anchoring vs racing, and racing vs racing with contact, mover first. Together they contributed about 27% of the parent's measured loss under each referee on the 12,288 matched 12.4 and 12.5 decisions. Those games inform priorities only. Keep them out of training. Report each category, the rest and overall results against both controls.
 
