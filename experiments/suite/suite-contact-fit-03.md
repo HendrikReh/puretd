@@ -1,6 +1,6 @@
 # Contact 03 · Fourth-epoch exports and comparison plan
 
-**December 17, 2026. Both candidates are frozen.** The broad arm scored slightly better than the parent on teacher validation, with an interval spanning zero. The targeted arm scored worse than both. The [approved design](suite-contact-03.md#development) fixes epoch four for each arm. Keep both exports for the matched comparison. No development or independent strength games have run, and all 58,528 checker test choices remain sealed.
+**December 17, 2026. Both candidates are frozen.** The broad arm scored slightly better than the parent on teacher validation, with an interval spanning zero. The targeted arm scored worse than both. The [approved design](suite-contact-03.md#development) fixes epoch four for each arm. [Both arms subsequently stopped in development](suite-contact-games-03.md). All 58,528 checker test choices remain sealed.
 
 ## Training and verification
 
@@ -32,7 +32,7 @@ GNUbg native 2-ply graded 174,431 alternatives. PureTD chose moves at raw native
 | Targeted minus parent | +0.02362 | +0.00023 to +0.04568 |
 | Targeted minus broad | +0.02686 | +0.00650 to +0.04839 |
 
-The two candidates disagreed on 78 decisions. Across the full validation denominator the broad arm gained 0.05001 PR from improvements and gave back 0.04677 in regressions relative to the parent. Targeted gained 0.02588 and gave back 0.04949. The smaller gains account for most of the gap. These are development results against the same teacher used for training, with one fit seed. Whole-game strength remains unknown.
+The two candidates disagreed on 78 decisions. Across the full validation denominator the broad arm gained 0.05001 PR from improvements and gave back 0.04677 in regressions relative to the parent. Targeted gained 0.02588 and gave back 0.04949. The smaller gains account for most of the gap. These are development results against the same teacher used for training, with one fit seed.
 
 ## Prepared comparison
 
@@ -40,8 +40,8 @@ The [comparison driver](../../tools/suite03_play.py) verified the frozen models 
 
 | Stage | Seed | Work per arm | Condition |
 | --- | ---: | --- | --- |
-| Development | 13387903 | 5,000 pairs, 10,000 games | Ready for separate reservations |
-| Independent Tier 1 | 13387904 | 5,000 fresh pairs, 10,000 games | Requires a development pass and a separate verified qualification receipt |
+| Development | 13387903 | 5,000 pairs, 10,000 games | [Completed, neither qualified](suite-contact-games-03.md) |
+| Independent Tier 1 | 13387904 | 5,000 fresh pairs, 10,000 games | Sealed after the development stop |
 
 Both candidates play the same parent on common dice, once in each seat per pair. Use raw cubeless-money NEON at native 0-ply on both sides, no table lookup, and the frozen 4L reference for luck correction on every post-opening roll. Report raw and adjusted mEq/game and paired 95% intervals over the 5,000 pair means, separately by stage. The primary contrast is adjusted targeted minus broad against the parent. Positive favors targeting.
 
@@ -58,7 +58,7 @@ py="${VIRTUAL_ENV:?Activate the experiment environment}/bin/python"
 "$py" -B tools/suite03_play.py prepare
 ```
 
-For a subsequent game run, check the [queue and dashboard](README.md#reserve-the-mac) first. Each command below launches **one** job with its own reservation, nine single-threaded workers and a 30-minute cap. Require the previous command to finish successfully and check its decision before proceeding.
+The following is the original launch order for the [shared Mac](README.md#reserve-the-mac). Each command uses its own reservation, nine single-threaded workers and a 30-minute cap. The development runs are complete. **Do not rerun them or start Tier 1.** Use the [read-only archive check](suite-contact-games-03.md#verify-the-archived-results) to reproduce the scores.
 
 1. Run `"$py" -B tools/suite03_play.py development broad`.
 2. Run `"$py" -B tools/suite03_play.py development targeted` against the same streams.
