@@ -1,0 +1,118 @@
+{
+  "protocol": "suite-contact-01",
+  "date": "2026-12-17",
+  "owner": "PureTD",
+  "runs": {
+    "development_labels": "suite-contact-labels-01",
+    "paired_fit": "suite-contact-fit-01"
+  },
+  "revisions": {
+    "puretd_base": "87dd8457777e50a8d5b308b6574a2747e7093bd3",
+    "neondojo": "04169f978a5d8328ccda9276b9f7044ff637ef44",
+    "neondojo_puretd_build": "1ee867cde9af5d30f75632e0949490af08ed47b3"
+  },
+  "split": {
+    "receipt": "suite-contact-splits-01.json",
+    "sha256": "e498c42c994a43f1f0ae382bcbb3c838befff17267181c6a50bb90dd0f823fe9",
+    "training": "train.jsonl",
+    "validation": "valid.jsonl"
+  },
+  "parent": {
+    "checkpoint": "best_models/experimental/cubeless_prob5_768_768_512_256_256.pt",
+    "sha256": "b9fdc130418fcac99d01ccfbb7f0b3c91b93233e9617ea367187acf160af36f3",
+    "export": "cubeless_prob5_768_768_512_256_256.bin",
+    "export_sha256": "8acaf7315f8a4640fbae74cd24380a123e13ae7cfd271c2458c0bf785fd9b37f",
+    "puretd_ply": 0,
+    "bearoff": false
+  },
+  "teacher": {
+    "engine": "GNU Backgammon 1.08.003 20261117",
+    "sha256": "31238e3a9f81fbafc91c8cd5c4ce755d41de8003818eab717d153e25d845f8ca",
+    "data_sha256": {
+      "gnubg.wd": "bb045bb416c70706ba34ad64595af2b43cac3722560b6ab01829eb719417153b",
+      "gnubg_os0.bd": "38089567e87a681682bb4ff53f30d781af215fc04debbdff3f61b6db68547a49",
+      "gnubg_ts0.bd": "9eac8a2c697dae8a09f2e5653022084b9e725df6c32950cb5299b273fc64500f"
+    },
+    "cubeful": false,
+    "jacoby": false,
+    "native_ply": 2,
+    "deterministic": true,
+    "prune": true,
+    "noise": 0,
+    "root_filter": false,
+    "probability_perspective": "next roller",
+    "workers": 6,
+    "threads_per_worker": 1
+  },
+  "review": {
+    "engine": "NeonGammon 5.0.0 Stage 11R",
+    "asset_set_sha256": "49e342ef8691c34648a28c744f7a2921f6249eb9b4987287548d746334d75d67",
+    "slots": [
+      8,
+      13,
+      1
+    ],
+    "min_meq": 5,
+    "exclude_from_meq": 80,
+    "per_slot_cap": 512,
+    "order_key": "suite-contact-01/review",
+    "seed_base": 130800000,
+    "blocks": 18,
+    "trials_per_block": 36,
+    "half_moves": 10,
+    "decision_ply": 1,
+    "truncation_ply": 1,
+    "cubeful_trial_moves": false,
+    "bearoff": false,
+    "variance_reduction": true,
+    "parallel_pairs": 6,
+    "threads_per_rollout": 1,
+    "min_paired_mean_meq": 5,
+    "se_multiplier": 2
+  },
+  "fit": {
+    "arms": [
+      "broad",
+      "targeted"
+    ],
+    "base_weight": 1,
+    "confirmed_weight": 2,
+    "normalize": "mean over training decisions",
+    "shortlist": 4,
+    "frozen_hidden_layers": 3,
+    "optimizer": "MLX Adam",
+    "bias_correction": true,
+    "learning_rate": 0.000004,
+    "clip_global_norm": 1,
+    "temperature": 0.02,
+    "bce": 0.5,
+    "parent_drift": 40,
+    "batch": 256,
+    "epochs": 4,
+    "shuffle_sha256": {
+      "1306709": "fe808b985e6b05c102e1f7964fe06199edf28f38255a6fbf2a749970891670d1",
+      "1306719": "79fc90ddafea3b3834c76fd0bdca8dff6b6fa08fc38298a62ae21fb1fd904ee7",
+      "1306729": "2dcda5b9c10f70a0680dc67da8e6e7bdc7b1560b73cee4353f21269e35239d51"
+    },
+    "selection": [
+      "pooled validation PR",
+      "probability RMSE from parent",
+      "seed",
+      "epoch"
+    ]
+  },
+  "limits": {
+    "shared_minutes": 180,
+    "minutes_per_arm": 30,
+    "teacher_nonterminal": 1964923,
+    "exact_plays": 6,
+    "review_trial_plays_max": 1990656,
+    "trainable_decisions": 79503,
+    "train_shortlist_plays": 307108,
+    "validation_nonterminal": 12887,
+    "updates_per_arm": 3732,
+    "decision_visits_per_arm": 954036,
+    "validation_passes_per_arm": 12,
+    "validation_plays_per_arm": 3309984
+  }
+}
