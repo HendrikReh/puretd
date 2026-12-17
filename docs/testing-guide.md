@@ -22,7 +22,7 @@ Run the tier matching the scope of your change:
 
 | Scope | Command | Typical Runtime (M4 Pro) |
 |---|---|---:|
-| **Fast Python default tier** (no CUDA; OMP/BLAS/VECLIB pinned to 4 threads) | `.venv/bin/pytest` | ~20–40 s |
+| **Fast Python default tier** (OMP/BLAS/VECLIB pinned to 4 threads) | `.venv/bin/pytest` | ~20–40 s |
 | **Full Python suite** (long training, 1-ply prod games, CLI subprocesses) | `.venv/bin/pytest --slow` *(or `BG_TESTS_SLOW=1`)* | ~3–5 min |
 | **Rust workspace suite** (unit, oracle parity, match play, rollouts, 3-ply cube) | `cargo test --release --manifest-path rust/Cargo.toml` | ~15–30 s |
 | **PyO3 `puretd_rs` harness** (skips cleanly if `puretd_rs` is not installed) | `rust/puretd-py/.venv/bin/pytest -v tests/test_rust_py.py` | ~10 s *(~60 s with `--slow`)* |

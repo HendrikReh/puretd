@@ -22,7 +22,7 @@ This guide is for **application developers and integrators** embedding PureTD in
 |---|---|---|---|
 | **Native Rust desktop app** *(recommended)* | Cargo crates `puretd-search` + `puretd-nn` (`rust/`) | Full 0–2 ply expectimax, **cube-only 3-ply** (`Analysis3PlyCube`), **match play** (`prob5` + Kazaross-XG2 MET + Janowski), **14-core VR rollouts**, `CancelToken`, streaming progress, 0-ULP determinism | Zero Python, zero PyTorch — just `.bin` weights + `bg_bearoff_c.bin` |
 | **Python analysis / 2-ply / match / rollouts** | `puretd_rs` (`RustAgent`, `RustEngine`) in `rust/puretd-py/` | Full Rust engine exposed to Python with GIL release, `Ctrl-C` cancellation, and auto `.pt → .bin` export | Python + NumPy (zero PyTorch required) |
-| **Python 0/1-ply money play or collection** | `c_api/puretd_py.py` (`Engine`, `CAgent`) | 0/1-ply money/DMP/Prob5Jan, seeded self-play, `bgc_collect` | `libpuretd_neon.so` (arm64) or `libpuretd_simd.so` (x86-64) |
+| **Python 0/1-ply money play or collection** | `c_api/puretd_py.py` (`Engine`, `CAgent`) | 0/1-ply money/DMP/Prob5Jan, seeded self-play, `bgc_collect` | `libpuretd_neon.so` (arm64) |
 | **C / C++ host program** | `c_api/puretd.h` + `libpuretd_<backend>.so` | 0/1-ply checker & money cube, VR dice luck, self-play (`ABI v7`) | Shared library + `.bin` weights |
 
 > **Ply Numbering Reminder:** PureTD APIs use **GNUbg / Tesauro numbering** (`0-ply` = raw NN evaluation, `1-ply` = 1 dice expansion, `2-ply` = 2 rolls ahead). If your UI displays **XG / NeonGammon numbering**, add `+1` at the presentation boundary (`PureTD 2-ply` → `XG 3-ply`).
@@ -149,7 +149,8 @@ let match_cube = match_engine.analyze_match_cube(
 )?;
 ```
 
-> **Lifecycle & Cancellation Notes:**
+> **Lifecycle & Cancellation Notes**
+>
 > - Share one `Arc<BearoffStore>` and one `Arc<Model>` across engines to avoid duplicating memory.
 > - Trigger `cancel.cancel()` from your UI thread to abort 2-ply expectimax or 14-core rollouts in **`< 5 ms`**.
 > - Ensure your host workspace Cargo profile keeps **`strip = "none"`** on macOS (see [Developer Guide](developer-guide.md#5-engineering-guardrails--gotchas)).
@@ -196,7 +197,7 @@ idx, next_state, value = eng.best_move(BoardState.initial(), (6, 5), MatchState(
 
 ## 5. Embedding in C (`libpuretd`, ABI v7)
 
-Link against `c_api/libpuretd_neon.so` (Apple Silicon) or `c_api/libpuretd_simd.so` (x86-64) and include `c_api/puretd.h`:
+Link against `c_api/libpuretd_neon.so` (Apple Silicon) and include `c_api/puretd.h`:
 
 ```c
 #include "puretd.h"

@@ -1,8 +1,9 @@
 # PureTD Grandmaster Control Room (Web App)
 
-The **PureTD Grandmaster Control Room** (`tools/training_dashboard.py`) is a zero-dependency local web application that visualizes your entire training pipeline, streams real-time telemetry, compares real checkpoints on a strength-vs-latency Pareto frontier, diagnoses bottlenecks, and lets you safely launch, pause, and resume runs with one click.
+The Grandmaster Control Room runs locally on your Mac. Use it to monitor training,
+compare checkpoint strength and latency, or pause and resume a run.
 
-> **New to PureTD?** Complete the 5-minute build in [Getting Started](getting-started.md) first, or browse the [Documentation Hub](README.md).
+> **First visit?** [Set up PureTD](getting-started.md) before launching the dashboard.
 
 ## Table of Contents
 
