@@ -1,0 +1,97 @@
+{
+  "audit": {
+    "below_minimum_gain": 2234,
+    "confirmed": 797,
+    "median_paired_se_mEq": 10.631418,
+    "roll_records": 15949937,
+    "sufficient_gain_but_imprecise": 1065
+  },
+  "labels": {
+    "decision": "continue",
+    "plan_sha256": "90aac88130f70b9a49729782981f7abd3e922e99e8916581726b239fcf97e1a6",
+    "report_sha256": "2378879a8e1e7bd652c9eea6234b7b8d90aec900cb016f3cb646da36ba6f6485",
+    "results": {
+      "bank_sha256": "7ac0e68594a40b6e2eef7be2b6eb740189ec45ba70ca1fdd5360d6bdaa0ed024",
+      "counts": {
+        "neural": 1565743,
+        "shortlist": 252849,
+        "train": 65536,
+        "train_plays": 1392788,
+        "validation": 8192,
+        "validation_plays": 172955
+      },
+      "files": {
+        "train.jsonl": "5ef5d9d2856882da3e2f9bf602c2640baf0ac84b5efef9d7776c2616e3944c78",
+        "valid.jsonl": "dbfcc7b61667c6c39db0024cd4f42a9dfb9be40dcb287f9d5b36303408563314"
+      }
+    },
+    "run": "suite-contact-labels-02",
+    "seconds": 3254.955021624999
+  },
+  "owner": "codex/suite-contact-02",
+  "protocol_sha256": "10621dbcf852533c1adb49409872ad9284ab5d1ec2b55ddcfa195be320cc7e0c",
+  "review": {
+    "decision": "stop",
+    "plan_sha256": "b817a7c66ca570580fb261343aac95b0fd5a95e3cfda526de1dea75dd30c12fc",
+    "report_sha256": "d56775c1dde22963c40b6bce543aded1aa37cbd1969ad8423ff560f218592f3f",
+    "results": {
+      "advance": false,
+      "confirmed": 797,
+      "confirmed_by_slot": {
+        "1": 107,
+        "10": 56,
+        "11": 26,
+        "12": 29,
+        "13": 81,
+        "14": 66,
+        "15": 41,
+        "16": 0,
+        "2": 44,
+        "3": 16,
+        "4": 46,
+        "5": 50,
+        "6": 46,
+        "7": 62,
+        "8": 97,
+        "9": 30
+      },
+      "eligible": 5979,
+      "files": {
+        "reviews.jsonl": "ed2f93a3e4f74f1ed29a7939b70333759099bc1005e2c9b595288dd9393f8bf9",
+        "roots.bin": "a95e04993b7b29915f25d732fd10da0b16ac6ef147f5fc75bd72e876cdf4d833",
+        "selected.jsonl": "12772bd12e1ff943918acec04cce36bb4d52b1ae7ec2e4dbaf5e67980747fe22"
+      },
+      "labels": {
+        "train.jsonl": "5ef5d9d2856882da3e2f9bf602c2640baf0ac84b5efef9d7776c2616e3944c78",
+        "valid.jsonl": "dbfcc7b61667c6c39db0024cd4f42a9dfb9be40dcb287f9d5b36303408563314"
+      },
+      "raw_heldout_and_validation_recurrences": {
+        "contact": 32813,
+        "pure_race": 318017
+      },
+      "reason": "Fewer training decisions confirmed than the preregistered minimum. Keep the parent and test seal.",
+      "reviewed": 4096,
+      "reviewed_by_slot": {
+        "1": 466,
+        "10": 380,
+        "11": 86,
+        "12": 167,
+        "13": 418,
+        "14": 367,
+        "15": 196,
+        "16": 2,
+        "2": 168,
+        "3": 77,
+        "4": 256,
+        "5": 159,
+        "6": 239,
+        "7": 327,
+        "8": 614,
+        "9": 174
+      },
+      "trial_plays": 524288
+    },
+    "run": "suite-contact-review-02",
+    "seconds": 2641.134647082996
+  }
+}

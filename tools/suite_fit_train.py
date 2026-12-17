@@ -1,4 +1,4 @@
-"""MLX paired training and native validation for suite-contact-01."""
+"""MLX paired training and native validation for the suite contact experiments."""
 
 import copy
 import hashlib
@@ -33,20 +33,24 @@ def schedule():
             yield arm, seed
 
 
-def shuffles(seed, size):
+def shuffles(seed, size, expected_sha=None):
     permutations = list(study.orders(seed, size))
     digest = hashlib.sha256(b"".join(x.tobytes() for x in permutations)).hexdigest()
-    if digest != FIT["shuffle_sha256"][str(seed)]:
+    if expected_sha is None:
+        expected_sha = FIT["shuffle_sha256"][str(seed)]
+    if digest != expected_sha:
         raise ValueError(f"Incorrect batch order for seed {seed}")
     return permutations
 
 
-def training_bank(parent, records):
+def training_bank(parent, records, *, limits=None):
+    if limits is None:
+        limits = LIMITS
     bank = fit.cache(parent, records)
     if (
         bank.terminals
-        or len(bank.labels) != LIMITS["train_shortlist_plays"]
-        or len(bank.starts) != LIMITS["trainable_decisions"]
+        or len(bank.labels) != limits["train_shortlist_plays"]
+        or len(bank.starts) != limits["trainable_decisions"]
     ):
         raise ValueError("Missing or terminal training plays")
     shape = (len(records), FIT["shortlist"])
@@ -68,7 +72,7 @@ def training_bank(parent, records):
     return (bank.x.numpy(), bank.probs.numpy(), ids, teacher, scores, mask), weights
 
 
-def epochs(parent, arrays, weights, seed, deadline):
+def epochs(parent, arrays, weights, seed, deadline, *, shuffle_sha=None):
     """Reset all mutable state. Reuse only the read-only cache and the objective."""
     mx, nn, optim = mlx._import_mlx()
     mx.set_default_device(mx.gpu)
@@ -112,7 +116,7 @@ def epochs(parent, arrays, weights, seed, deadline):
 
     step = mx.compile(update, inputs=state, outputs=state)
     batch = FIT["batch"]
-    for epoch, order in enumerate(shuffles(seed, len(weights)), 1):
+    for epoch, order in enumerate(shuffles(seed, len(weights), shuffle_sha), 1):
         loss_sum = 0.0
         updates = 0
         for start in range(0, len(order), batch):
@@ -193,6 +197,7 @@ class Validation:
             for r in records
         )
         self.reference = None
+        self.picks = None
 
     def score(self, binary, timeout):
         proc = subprocess.run(
@@ -209,7 +214,9 @@ class Validation:
             self.reference = raw
         if raw.shape != self.reference.shape:
             raise ValueError("Changed native probability coverage")
-        return metrics(self.records, picks, raw, self.reference)
+        result = metrics(self.records, picks, raw, self.reference)
+        self.picks = picks
+        return result
 
 
 def rank(stats):

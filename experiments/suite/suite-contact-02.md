@@ -1,8 +1,10 @@
 # Contact 02 · Does rollout confirmation improve playing strength?
 
-**Proposed on December 17, 2026. No reservation, data generation or fit has started.** PureTD owns this experiment. [Contact 01](suite-contact-diagnosis-01.md) changed few decisions and assigned very little extra weight to the confirmed subset. The next comparison tests one difference between two fresh fits. Does giving **15% of the ranking weight** to training moves that earn more points under parent play improve direct cubeless strength over uniform weighting?
+**Stopped before fitting on December 17, 2026.** PureTD's [paired review](suite-contact-run-02.md#development-results) confirmed 797 changes against a minimum of 1,024. Keep the parent and the checker test sealed. The original proposal follows.
 
-Read the [proposed settings](suite-contact-02.json) alongside the [original objective](suite-contact-01.md#which-errors-receive-extra-weight) and [frozen inputs](suite-contact-evaluation-01.json). The existing Contact 01 drivers are tied to the old banks and receipts. Build and verify new split, review and evaluation support before launch. No app, Snake, money, cube or release changes are planned.
+[Contact 01](suite-contact-diagnosis-01.md) changed few decisions and assigned very little extra weight to the confirmed subset. Does giving **15% of the ranking weight** to training moves that earn more points under parent play improve direct cubeless strength over uniform weighting?
+
+Read the [fixed settings](suite-contact-02.json) alongside the [original objective](suite-contact-01.md#which-errors-receive-extra-weight) and [frozen inputs](suite-contact-evaluation-01.json). The Contact 01 drivers are tied to the old banks and receipts. Use the [new workflow](suite-contact-run-02.md#development-workflow) for this pilot. No app, Snake, money, cube or release changes are planned.
 
 ## Build the exclusion index first
 
