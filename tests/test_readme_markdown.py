@@ -55,6 +55,8 @@ def test_headings_are_real_sections(doc):
     """If markdown_it is available, assert no shell comment became a heading."""
     md = pytest.importorskip("markdown_it", reason="markdown_it not installed")
     rendered = md.MarkdownIt("commonmark").render(doc.read_text())
+    # Keep both the alt text and path of image headings when stripping HTML.
+    rendered = re.sub(r'<img src="([^"]+)" alt="([^"]+)" />', r'![\2](\1)', rendered)
     # Rendering turns `code` into <code>code</code> and escapes &/</>, so
     # compare backtick-free, entity-unescaped text on both sides.
     headings = [html.unescape(re.sub(r"<[^>]+>", "", h))

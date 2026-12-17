@@ -1,4 +1,6 @@
-# PureTD: Self-Play Reinforcement Learning for Backgammon
+<a id="puretd-self-play-reinforcement-learning-for-backgammon"></a>
+
+# ![PureTD: Self-Play Reinforcement Learning for Backgammon](docs/assets/puretd-banner.svg)
 
 [![Paper: arXiv:2608.15146](https://img.shields.io/badge/paper-arXiv%3A2608.15146-B31B1B)](https://arxiv.org/abs/2608.15146)
 [![Handbook: GitHub Pages](https://img.shields.io/badge/handbook-GitHub%20Pages-3F51B5?logo=githubpages&logoColor=white)](https://hendrikreh.github.io/puretd/)
