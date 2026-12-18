@@ -54,16 +54,16 @@ def validate():
         study.checked(study.SUITE / name, digest)
 
 
-def check_split(manifest):
-    for name, spec in PLAN["additional_exclusions"].items():
+def check_split(manifest, plan=PLAN):
+    for name, spec in plan["additional_exclusions"].items():
         if (
             manifest["history"]["additional_exclusions"][name]["records"]
             != spec["records"]
         ):
-            raise ValueError("Incomplete Contact 02 exclusions")
+            raise ValueError(f"Incomplete historical exclusions for {name}")
     for name in ("test", "validation", "train"):
         part = manifest["partitions"][name]
-        config = PLAN["partition"][name]
+        config = plan["partition"][name]
         if (
             part["first"] != config["first"]
             or part["games"] != config["games"]
@@ -73,7 +73,7 @@ def check_split(manifest):
             raise ValueError("Wrong source population")
     if (
         manifest["partitions"]["test"]["retained"]
-        < PLAN["partition"]["minimum_test_decisions"]
+        < plan["partition"]["minimum_test_decisions"]
     ):
         raise ValueError("Insufficient sealed decisions")
 

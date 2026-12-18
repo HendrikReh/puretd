@@ -125,6 +125,17 @@ def run(phase, minutes, details, work, retry=0, *, experiment=CONTACT02):
     if experiment != CONTACT02:
         sources.extend(tools.glob("suite03*.py"))
         sources.append(tools / "suite_audit_review_02.py")
+    if experiment.name == "suite-contact-04":
+        sources.extend(tools.glob("suite04*.py"))
+        sources.extend(
+            tools / name
+            for name in (
+                "suite_replay.py",
+                "suite_continuation.py",
+                "suite_splits.py",
+                "suite_audit_diagnosis_03.py",
+            )
+        )
     plan = {
         "protocol_sha256": experiment.sha,
         "run_id": run_id,

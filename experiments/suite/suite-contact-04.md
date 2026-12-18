@@ -1,6 +1,6 @@
 # Contact 04 · Protect parent moves when continuations contradict the teacher
 
-**Proposed on December 17, 2026. No reservation or training has started.** PureTD owns [the proposed protocol](suite-contact-04.json), SHA-256 `67d9cea1399fbfaf9977bb033a804763b8ff3f87d9da6c3e3dc9bd4f068c402f`. Keep the original 5L-Wide Prob5, current routing and Stage 11R default. Contact 03 remains closed. This proposal requires fresh games, new labels and new experiment drivers.
+**December 17, 2026. [Both pre-training checks passed](suite-contact-run-04.md#pre-training-checks).** The [aggregate results](suite-contact-results-04.json) record the completed splits, labels, paired review and frozen targets. No candidate has trained. PureTD owns the [original protocol](suite-contact-04.json), SHA-256 `67d9cea1399fbfaf9977bb033a804763b8ff3f87d9da6c3e3dc9bd4f068c402f`. Keep the original 5L-Wide Prob5, current routing and Stage 11R default. Contact 03 remains closed.
 
 **Question.** When a teacher prefers a move but paired parent play favors the original choice, does reducing or reversing that preference improve whole-game strength beyond simply reducing confidence in the teacher?
 
