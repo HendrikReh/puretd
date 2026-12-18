@@ -1,6 +1,6 @@
 # Contact 04 · Fourth-epoch exports and comparison plan
 
-**December 18, 2026. All three fourth-epoch candidates are frozen.** Softened had the lowest validation checker PR. Every paired 95% interval includes zero. Guarded and Softened differed on just 15 of 8,192 choices. The [protocol](suite-contact-04.md#decide-by-playing-strength) takes all three candidates into development games. No candidate games or sealed checker evaluations have run.
+**December 18, 2026. All three fourth-epoch candidates are frozen.** Softened had the lowest validation checker PR. Every paired 95% interval includes zero. Guarded and Softened differed on just 15 of 8,192 choices. All three subsequently [stopped in development](suite-contact-games-04.md) under the [frozen protocol](suite-contact-04.md#decide-by-playing-strength). No sealed checker evaluation ran.
 
 ## Training and verification
 
@@ -53,8 +53,8 @@ The [comparison driver](../../tools/suite04_play.py) checked all checkpoint expo
 
 | Stage | Seed | Work per candidate | Condition |
 | --- | ---: | --- | --- |
-| Development | 13487903 | 5,000 swapped-seat pairs, 10,000 games | Ready for separate reservations |
-| Independent Tier 1 | 13487904 | 5,000 fresh pairs, 10,000 games | Requires an all-arm development receipt with at least one passer |
+| Development | 13487903 | 5,000 swapped-seat pairs, 10,000 games | [Completed, none qualified](suite-contact-games-04.md) |
+| Independent Tier 1 | 13487904 | 5,000 fresh pairs, 10,000 games | Sealed after the development stop |
 
 Run Broad, Softened and Guarded in order for each stage. The driver accepts `development` or `tier1` followed by the lowercase arm name. Each command reserves the shared Mac for one arm. All arms face the original parent on identical dice within a stage. Use raw cubeless-money NEON at native 0-ply, no table lookup, nine workers and the pinned 4L reference for luck correction on every post-opening roll. Report raw and adjusted mEq/game and paired 95% intervals over the 5,000 pair means for each arm and each contrast. Keep stages separate.
 
