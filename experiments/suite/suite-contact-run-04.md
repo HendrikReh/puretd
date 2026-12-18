@@ -1,6 +1,6 @@
 # Contact 04 paired review
 
-**December 17, 2026. Both pre-training checks passed.** On fresh training decisions, Guarded predicted the second set of continuations more accurately than either control. The difference from Softened shows that negative first-block results added information beyond reducing the teacher's confidence. The next step is to [train three matched candidates](suite-contact-04.md#matched-experiment). Playing strength remains untested. Keep the original Prob5 model, Stage 11R default and current routing.
+**December 17, 2026. Both pre-training checks passed.** On fresh training decisions, Guarded predicted the second set of continuations more accurately than either control. The difference from Softened shows that negative first-block results added information beyond reducing the teacher's confidence. The [three matched fits](suite-contact-fit-04.md) completed on December 18. Playing strength remains untested. Keep the original Prob5 model, Stage 11R default and current routing.
 
 ## Reservations
 

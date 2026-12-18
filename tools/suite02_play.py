@@ -17,20 +17,27 @@ ARMS = protocol.PLAN["fit"]["arms"]
 
 def check_freeze(folder, spec, result, experiment):
     _, manifest = teacher.development(experiment)
+    arms = experiment.plan["fit"]["arms"]
     expected_models = {
         "parent.bin",
         "parent.pt",
         "reference.pt",
-        *(a + s for a in ARMS for s in (".pt", ".bin")),
+        *(a + s for a in arms for s in (".pt", ".bin")),
     }
-    if set(spec["models"]) != expected_models or set(spec["arms"]) != set(ARMS):
+    if set(spec["models"]) != expected_models or set(spec["arms"]) != set(arms):
         raise ValueError("Missing or unexpected frozen models")
     if experiment != protocol.CONTACT02:
         _, receipt = protocol.previous("review", experiment)
+        if experiment.name == "suite-contact-04":
+            if not receipt["advance"] or spec["training"] != receipt["training"]:
+                raise ValueError("Different training targets")
+            weights = {"rank_weight": receipt["training"]["rank_weight"]}
+        else:
+            weights = receipt["targeted"]
         if (
             spec["comparison"] != comparison(experiment)
             or spec["protocol"] != experiment.name
-            or spec["weights"] != receipt["targeted"]
+            or spec["weights"] != weights
             or spec["labels"] != receipt["labels"]
             or spec["routing"] != protocol.PIN["routing"]
         ):
@@ -49,7 +56,7 @@ def check_freeze(folder, spec, result, experiment):
         raise ValueError("Frozen experiment changed")
     for name, digest in spec["models"].items():
         study.checked(folder / "models" / name, digest)
-    for arm in ARMS:
+    for arm in arms:
         selected = spec["arms"][arm]
         if (
             selected["epoch"] != experiment.plan["fit"]["selected_epoch"]
@@ -108,6 +115,17 @@ def comparison(experiment):
         stages[stage] = {
             "strength": opts,
             "pair_seeds_sha256": hashlib.sha256(b"".join(seeds)).hexdigest(),
+        }
+    if experiment.name == "suite-contact-04":
+        config = experiment.plan["paired_games"]
+        return {
+            "stages": stages,
+            "arms": experiment.plan["fit"]["arms"],
+            "primary": config["primary"],
+            "secondary": config["secondary"],
+            "units": "Raw and adjusted mEq/game. Paired 95% normal intervals over swapped-seat pair means.",
+            "gate": config["gate"],
+            "guardrails": config["guardrails"],
         }
     return {
         "stages": stages,

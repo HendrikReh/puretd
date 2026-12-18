@@ -12,12 +12,14 @@ PureTD, [NeonGammon](https://github.com/HendrikReh/neongammon) and [NeonDojo](ht
 | P0 scoring | NeonDojo | Throughout the work, check eligibility, played and best move depth, PR convention and aggregation. Keep standalone play and analysis working without GNUbg. |
 | P0 latency | NeonDojo | [Grouped evaluation](#four-ply-checker-latency) merged in [NeonDojo #769](https://github.com/HendrikReh/neondojo/pull/769). Keep double threes as a regression case. |
 | P1 data | PureTD with both consumers | [Contact 01](#shared-contact-games) is spent. Keep [Contact 02](suite-contact-run-02.md#whole-game-split-audit) closed. Keep the 58,528 [Contact 03](suite-contact-run-03.md#whole-game-splits) and 58,571 [Contact 04](suite-contact-run-04.md#whole-game-splits) test choices sealed. |
-| P1 contact | PureTD | [Contact 04 passed the pre-training checks](suite-contact-run-04.md#pre-training-checks). Next, fit Broad, Softened and Guarded on the frozen targets with matched budgets. Keep the parent active and Contact 03 independent streams sealed. |
+| P1 contact | PureTD | [Contact 04 exports are frozen](suite-contact-fit-04.md). Next, run the three development comparisons against the parent on the common schedule. Keep the parent active and Contact 03 independent streams sealed. |
 | P2 snake | NeonGammon with NeonDojo | Keep narrow routing offline. Check prime holders with the opponent on the bar and transfer to search before considering a new specialist. |
 | P2 money | PureTD | Open a separate cubeful pilot only for a confirmed residual model error after the P0 checks. |
 | P3 transfer | NeonDojo with both engines | Test search, rollouts, difficulty and idle latency. Record a separate adoption decision for each consumer. |
 
 ### Decisions already made
+
+**December 18, 2026. Contact 04 fits completed.** The [fourth-epoch exports](suite-contact-fit-04.md#training-and-verification) reproduced all validation picks. On 8,192 GNUbg development choices the parent scored 0.80622 checker PR, Broad 0.79193, Softened 0.78900 and Guarded 0.79117. Guarded minus Softened was +0.00217 PR [95% interval −0.00469 to +0.01022]. All six paired intervals include zero. The fit reservation closed with `continue`. Both game schedules passed preflight. No games have run.
 
 **December 17, 2026. Contact 04 review passed.** The [fresh split and paired review](suite-contact-run-04.md) covered 12,288 games with zero retained overlaps. GNUbg native 2-ply graded 1,566,204 development plays. On 5,929 training decisions with 379,456 paired trials, Guarded reduced mean log loss by 0.019634 nats against Softened and 0.069017 against Broad. Both paired 95% intervals exclude zero. All three reservations closed with `continue`. The ranking targets are frozen. No candidate has trained or played.
 
@@ -144,7 +146,7 @@ Give the teacher only `train.jsonl` for fitting and `valid.jsonl` for selection.
 
 **Centered cube.** NeonDojo completed the cross-family and development timing checks. A future change still needs a frozen policy and new whole games against deeper opponents. Preserve the three adverse roots, saved scoring checks and unchanged controls for matches, beavers, caps, non-Jacoby play, Snake, races and bearoffs.
 
-**Contact.** Use the [frozen Contact 04 inputs](suite-contact-run-04.md#frozen-inputs-and-exclusions) for [three matched fits](suite-contact-04.md#matched-experiment). Verify the common manifest, masks, shuffle and unit ranking weights. Keep the second trial block out of training. Freeze only epoch four and reproduce each export and all validation picks before reserving development games. Preserve the [Contact 03 stop](suite-contact-games-03.md), Stage 11R, original Prob5 exports and routing.
+**Contact.** Follow the [prepared comparison](suite-contact-fit-04.md#prepared-comparison). Play Broad, Softened and Guarded against the parent on 5,000 common swapped-seat pairs each. Finish all three development arms before deciding. Keep fresh Tier 1 games and checker tests sealed until a development pass and a second receipt. Preserve the [Contact 03 stop](suite-contact-games-03.md), Stage 11R, original Prob5 exports and routing.
 
 **December 17, 2026. Completed reservations.** Owner `codex/suite-contact-labels` ran `suite-contact-labels-01` with plan SHA-256 `7111ea08dbddc083fb8ac7152211e5c514ac42e353aa7c972d2608cd7adf66c5`. After verification, `codex/suite-contact-fit` ran `suite-contact-fit-01` with plan SHA-256 `88580ca8b8d604b98253ea29ef57317677d8659a84353888fe5665a245957be3`. Both reservations closed with `continue`. The queue records the absolute report paths. Keep all artifacts in the owning worktree until archived.
 

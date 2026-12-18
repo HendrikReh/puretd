@@ -85,13 +85,15 @@ def training_bank(parent, records):
     return bank, (ids, teacher, score, mask, weights)
 
 
-def objective(mx, nn, raw, prior, teacher, score, mask, weights):
+def objective(mx, nn, raw, prior, teacher, score, mask, weights, *, rank_target=None):
     # The five outputs describe the opponent on roll. Negate the opponent's
     # equity for the move distribution. Padded plays do not enter either loss.
     p = mx.sigmoid(raw)
     nested = mlx._prob5_postprocess_mx(mx, p.reshape(-1, 5)).reshape(raw.shape)
     mover = 1 - mx.sum(nested * mx.array([2.0, 1.0, 1.0, -1.0, -1.0]), axis=-1)
-    target = mx.softmax(mx.where(mask, score / TEMPERATURE, -1e6), axis=-1)
+    target = rank_target
+    if target is None:
+        target = mx.softmax(mx.where(mask, score / TEMPERATURE, -1e6), axis=-1)
     logp = nn.log_softmax(mx.where(mask, mover / TEMPERATURE, -1e6), axis=-1)
     ranking = -TEMPERATURE * mx.sum(target * logp, axis=-1)
     bce = mlx._bce_with_logits_mx(mx, nn, raw, teacher)
