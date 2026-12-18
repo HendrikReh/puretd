@@ -1,0 +1,199 @@
+{
+  "arms": {
+    "broad": {
+      "corrected": 557155,
+      "decision": "continue",
+      "games": 10000,
+      "plan_sha256": "a15666880c0159788900103c46dfe0bd93f0930c96ea2c25780f180c4d54b629",
+      "report_sha256": "84de7678758e358c93f716535f2948a58c7137e3b28dde1a0c31f26e3756cdb4",
+      "revision": "b5712b0dc7e44b5afb9142f131a7ff5294eb67d6",
+      "run": "suite-contact-development-broad-04",
+      "scores": {
+        "adjusted": {
+          "ci95_mEq": [
+            -0.692691022776218,
+            0.9932968804796434
+          ],
+          "mean_mEq": 0.15030292885171273,
+          "se_mEq": 0.4300989549122095
+        },
+        "healthy": true,
+        "luck_z": -0.421263414387285,
+        "max_abs_adjusted": 0.6394584410720392,
+        "max_abs_raw": 3.0,
+        "pairs": 5000,
+        "pairs_sha256": "18f75a5126ee39424d1a1e14927beda87abcccfb63021858807e5d7cda98888e",
+        "raw": {
+          "ci95_mEq": [
+            -12.613874263048984,
+            8.413874263048985
+          ],
+          "mean_mEq": -2.1,
+          "se_mEq": 5.364221562780094
+        },
+        "stage124_positive_lower_bound": false,
+        "summary_sha256": "7d7d82fde850106a8be904b187d5e94086f0acd1d1cd6754a4dd8d124776897f",
+        "tier1": false
+      },
+      "seconds": 103.8557725839928,
+      "turns": 567155
+    },
+    "guarded": {
+      "corrected": 557124,
+      "decision": "stop",
+      "games": 10000,
+      "plan_sha256": "b50891218842778cb77d53d2d3e3c8943a9b6b6cd98c9313c5475aa5f536735e",
+      "report_sha256": "597f53874710aa4f91697743f03131954549956fb7faf060c738e3aa38c49501",
+      "revision": "b5712b0dc7e44b5afb9142f131a7ff5294eb67d6",
+      "run": "suite-contact-development-guarded-04",
+      "scores": {
+        "adjusted": {
+          "ci95_mEq": [
+            -0.6621245814848382,
+            0.9748907668877134
+          ],
+          "mean_mEq": 0.15638309270143763,
+          "se_mEq": 0.41760595621748764
+        },
+        "healthy": true,
+        "luck_z": 0.1424681650671162,
+        "max_abs_adjusted": 0.6394584410720392,
+        "max_abs_raw": 3.0,
+        "pairs": 5000,
+        "pairs_sha256": "87ea8508b71b4440d8c33b8a21448fe3b343a1e205cc5eaa8139772df712476d",
+        "raw": {
+          "ci95_mEq": [
+            -9.384929830442374,
+            11.184929830442375
+          ],
+          "mean_mEq": 0.9,
+          "se_mEq": 5.24741317879713
+        },
+        "stage124_positive_lower_bound": false,
+        "summary_sha256": "95503784b533ec3aa7f379eb3a8fd84d7f0b34ff7ef540e9f5cc973e8e0dbdff",
+        "tier1": false
+      },
+      "seconds": 95.63330945800408,
+      "turns": 567124
+    },
+    "softened": {
+      "corrected": 556912,
+      "decision": "continue",
+      "games": 10000,
+      "plan_sha256": "172aa25fbeaece59a3a7ba21247ce7b48d49141065136baf82ea6afc98ef7646",
+      "report_sha256": "50c9301514c0251d17cbfda2102edc6f19ee9b798cf635ba3cf9e22f626f81ee",
+      "revision": "b5712b0dc7e44b5afb9142f131a7ff5294eb67d6",
+      "run": "suite-contact-development-softened-04",
+      "scores": {
+        "adjusted": {
+          "ci95_mEq": [
+            -0.7280248307942743,
+            0.9401805225769093
+          ],
+          "mean_mEq": 0.10607784589131747,
+          "se_mEq": 0.42556259014571013
+        },
+        "healthy": true,
+        "luck_z": -0.3041046912514431,
+        "max_abs_adjusted": 0.6394584410720392,
+        "max_abs_raw": 3.0,
+        "pairs": 5000,
+        "pairs_sha256": "3da37487aa5023db9f0eee74b46fae0fe8dc32b8906db0e7317ef491199a0aca",
+        "raw": {
+          "ci95_mEq": [
+            -11.900045358972898,
+            8.900045358972898
+          ],
+          "mean_mEq": -1.5,
+          "se_mEq": 5.306145591312704
+        },
+        "stage124_positive_lower_bound": false,
+        "summary_sha256": "6de80619b1c875eaa2f3574c9028a1d39a7a179615705c4fde5a904597a5a690",
+        "tier1": false
+      },
+      "seconds": 94.30610250000609,
+      "turns": 566912
+    }
+  },
+  "contrasts": {
+    "guarded_minus_broad": {
+      "adjusted": {
+        "ci95_mEq": [
+          -0.338614776863083,
+          0.35077510456253275
+        ],
+        "mean_mEq": 0.006080163849724895,
+        "se_mEq": 0.17586476566979994
+      },
+      "raw": {
+        "ci95_mEq": [
+          -1.4346375637772715,
+          7.4346375637772715
+        ],
+        "mean_mEq": 3.0,
+        "se_mEq": 2.262570185600649
+      }
+    },
+    "guarded_minus_softened": {
+      "adjusted": {
+        "ci95_mEq": [
+          -0.24572914178984878,
+          0.3463396354100891
+        ],
+        "mean_mEq": 0.05030524681012016,
+        "se_mEq": 0.15103795336733108
+      },
+      "raw": {
+        "ci95_mEq": [
+          -1.6547392837187176,
+          6.454739283718718
+        ],
+        "mean_mEq": 2.4,
+        "se_mEq": 2.06874453250955
+      }
+    },
+    "softened_minus_broad": {
+      "adjusted": {
+        "ci95_mEq": [
+          -0.24708239210614258,
+          0.15863222618535205
+        ],
+        "mean_mEq": -0.044225082960395276,
+        "se_mEq": 0.10349862711517721
+      },
+      "raw": {
+        "ci95_mEq": [
+          -1.9102206369817907,
+          3.110220636981791
+        ],
+        "mean_mEq": 0.6,
+        "se_mEq": 1.280724814786628
+      }
+    }
+  },
+  "decision": "stop",
+  "freeze_sha256": "eafd140c412d877558fa1b6e9e0dfb8a75d069b08c60448384135169e4948394",
+  "owner": "codex/suite-contact-04",
+  "pair_seeds_sha256": "eb1cd8c447e736d4f9dd6af47049d4208f8d7a7c4c3d7afca6f70778cb989ad3",
+  "passers": [],
+  "stage": "development",
+  "strength": {
+    "backend": "neon",
+    "beta": 1.0,
+    "bf16": "0",
+    "chunk_pairs": 50,
+    "every": 1,
+    "game_mode": "cubeless-money",
+    "opening_correction": false,
+    "pair_start": 0,
+    "pairs": 5000,
+    "plies": [
+      0,
+      0
+    ],
+    "seed": 13487903,
+    "seed_namespace": "puretd-cubeless-vr-v1",
+    "single_pass": true,
+    "workers": 9
+  }
+}

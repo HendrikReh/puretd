@@ -1,6 +1,6 @@
 # Contact 04 · Protect parent moves when continuations contradict the teacher
 
-**December 18, 2026. [All three fourth-epoch candidates are frozen](suite-contact-fit-04.md).** After [both pre-training checks passed](suite-contact-run-04.md#pre-training-checks), PureTD verified the [training inputs](suite-contact-results-04.json) and prepared the development and independent schedules. No candidate games have run. The [original protocol](suite-contact-04.json) retains SHA-256 `67d9cea1399fbfaf9977bb033a804763b8ff3f87d9da6c3e3dc9bd4f068c402f`. Keep the original 5L-Wide Prob5, current routing and Stage 11R default. Contact 03 remains closed.
+**December 18, 2026. [Stop all three candidates after development](suite-contact-games-04.md).** After [both pre-training checks passed](suite-contact-run-04.md#pre-training-checks), PureTD verified the [training inputs](suite-contact-results-04.json) and [froze all three fourth-epoch exports](suite-contact-fit-04.md). None qualified for independent games or checker evaluation. The [original protocol](suite-contact-04.json) retains SHA-256 `67d9cea1399fbfaf9977bb033a804763b8ff3f87d9da6c3e3dc9bd4f068c402f`. Keep the original 5L-Wide Prob5, current routing and Stage 11R default. Contact 03 remains closed.
 
 **Question.** When a teacher prefers a move but paired parent play favors the original choice, does reducing or reversing that preference improve whole-game strength beyond simply reducing confidence in the teacher?
 
