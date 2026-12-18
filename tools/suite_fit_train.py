@@ -43,7 +43,7 @@ def shuffles(seed, size, expected_sha=None):
     return permutations
 
 
-def training_bank(parent, records, *, limits=None):
+def training_bank(parent, records, *, limits=None, arms=None):
     if limits is None:
         limits = LIMITS
     bank = fit.cache(parent, records)
@@ -58,7 +58,9 @@ def training_bank(parent, records, *, limits=None):
     teacher = np.zeros((*shape, 5), dtype=np.float32)
     scores = np.zeros(shape, dtype=np.float32)
     mask = np.zeros(shape, dtype=bool)
-    weights = {name: np.empty(len(records), np.float32) for name in FIT["arms"]}
+    if arms is None:
+        arms = FIT["arms"]
+    weights = {name: np.empty(len(records), np.float32) for name in arms}
     for i, (start, row) in enumerate(zip(bank.starts, records, strict=True)):
         n = len(row["eq"])
         if not 2 <= n <= shape[1] or "rollout" in row:
@@ -72,7 +74,9 @@ def training_bank(parent, records, *, limits=None):
     return (bank.x.numpy(), bank.probs.numpy(), ids, teacher, scores, mask), weights
 
 
-def epochs(parent, arrays, weights, seed, deadline, *, shuffle_sha=None):
+def epochs(
+    parent, arrays, weights, seed, deadline, *, shuffle_sha=None, rank_target=None
+):
     """Reset all mutable state. Reuse only the read-only cache and the objective."""
     mx, nn, optim = mlx._import_mlx()
     mx.set_default_device(mx.gpu)
@@ -91,6 +95,18 @@ def epochs(parent, arrays, weights, seed, deadline, *, shuffle_sha=None):
     features, prior, ids, teacher, scores, mask, rank_weights = map(
         mx.array, (*arrays, weights)
     )
+    if rank_target is not None:
+        if (
+            rank_target.shape != arrays[-1].shape
+            or not np.isfinite(rank_target).all()
+            or np.any(rank_target < 0)
+            or np.any(rank_target[~arrays[-1]] != 0)
+            or not np.allclose(rank_target.sum(axis=1), 1, atol=1e-12, rtol=0)
+            or not np.all(weights == 1)
+        ):
+            raise ValueError("Invalid frozen ranking targets or weights")
+        rank_target = mx.array(rank_target.astype(np.float32))
+        mx.eval(rank_target)
     mx.eval(state, features, prior, ids, teacher, scores, mask, rank_weights)
 
     def loss(net, batch):
@@ -104,6 +120,7 @@ def epochs(parent, arrays, weights, seed, deadline, *, shuffle_sha=None):
             scores[batch],
             mask[batch],
             rank_weights[batch],
+            rank_target=None if rank_target is None else rank_target[batch],
         )
 
     value_and_grad = nn.value_and_grad(tail, loss)

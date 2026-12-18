@@ -44,23 +44,26 @@ def inputs():
     return evidence
 
 
-def check_curve(curve, selected):
-    if len(curve) != len(ARMS) * RECIPE["epochs"] or set(selected) != set(ARMS):
+def check_curve(curve, selected, experiment=RUN):
+    recipe = experiment.plan["fit"]
+    arms = recipe["arms"]
+    size = experiment.plan["partition"]["train"]["decisions"]
+    if len(curve) != len(arms) * recipe["epochs"] or set(selected) != set(arms):
         raise ValueError("Incomplete paired fit")
-    expected = [(arm, e) for arm in ARMS for e in range(1, RECIPE["epochs"] + 1)]
+    expected = [(arm, e) for arm in arms for e in range(1, recipe["epochs"] + 1)]
     for row, (arm, epoch) in zip(curve, expected, strict=True):
         if (
             row["arm"] != arm
             or row["epoch"] != epoch
-            or row["seed"] != RECIPE["order_seed"]
-            or row["visits"] != driver.SIZE
-            or row["updates"] * RECIPE["batch"] != driver.SIZE
+            or row["seed"] != recipe["order_seed"]
+            or row["visits"] != size
+            or row["updates"] * recipe["batch"] != size
             or not all(
                 math.isfinite(row[k]) for k in ("loss", "pr", "probability_rmse")
             )
         ):
             raise ValueError("Unexpected epoch order, seed, compute or score")
-        if epoch == RECIPE["selected_epoch"] and any(
+        if epoch == recipe["selected_epoch"] and any(
             selected[arm][k] != v for k, v in row.items()
         ):
             raise ValueError("Selected export is not the fixed fourth epoch")
@@ -94,14 +97,15 @@ def validation(records, picks):
     return stats.paired_pr(rows, part["games"])
 
 
-def verify_exports(out, spec, deadline):
-    """Restore both checkpoints, verify frozen layers and independently rescore BGNV."""
+def verify_exports(out, spec, deadline, *, experiment=RUN, estimate=validation):
+    """Restore each checkpoint, verify frozen layers and independently rescore BGNV."""
     import suite_fit_train as train
     import torch
 
     models = out / "models"
     picks = study.load(out / "validation-picks.json", spec["picks_sha256"])
-    folder, _ = teacher.completed(RUN)
+    names = ("parent", *experiment.plan["fit"]["arms"])
+    folder, _ = teacher.completed(experiment)
     records = list(data.rows(folder / "valid.jsonl"))
     validator = train.Validation(
         study.checked(paired.VALIDATOR, paired.VALIDATOR_SHA), records
@@ -109,7 +113,7 @@ def verify_exports(out, spec, deadline):
     parent = train.fit.ProbNetwork.load(str(models / "parent.pt")).eval()
     original = parent.trunk[:6].state_dict()
     with TemporaryDirectory(dir=out) as tmp:
-        for name in stats.MODELS:
+        for name in names:
             binary = models / (name + ".bin")
             entry = spec["baseline"] if name == "parent" else spec["arms"][name]
             if name != "parent":
@@ -129,8 +133,8 @@ def verify_exports(out, spec, deadline):
                 entry[k] != v for k, v in observed.items()
             ):
                 raise ValueError("Frozen model validation mismatch")
-    estimates = validation(records, picks)
-    for name in stats.MODELS:
+    estimates = estimate(records, picks)
+    for name in names:
         entry = spec["baseline"] if name == "parent" else spec["arms"][name]
         if not math.isclose(estimates["all"][name]["pr"], entry["pr"], abs_tol=1e-10):
             raise ValueError("PR reconstruction failed")

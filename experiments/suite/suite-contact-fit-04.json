@@ -1,0 +1,984 @@
+{
+  "active_seconds": {
+    "broad": 6.319679708001786,
+    "guarded": 7.5667451250046724,
+    "softened": 7.458586583001306
+  },
+  "curve": [
+    {
+      "arm": "broad",
+      "changed": 77,
+      "decisions": 8192,
+      "epoch": 1,
+      "export_sha256": "a4e5fa8e97b3980d558b6600e8710ded3ec7784de8cf9940fa2f38a5a6f926af",
+      "loss": 0.13600995752494782,
+      "plays": 170378,
+      "pr": 0.8058601073628324,
+      "probability_rmse": 0.0007115568043569424,
+      "seed": 1346709,
+      "updates": 256,
+      "visits": 65536
+    },
+    {
+      "arm": "broad",
+      "changed": 105,
+      "decisions": 8192,
+      "epoch": 2,
+      "export_sha256": "fcfa465c11b3775cca645d643ebad1376353466b4ebabc749f24d10846f3df5e",
+      "loss": 0.13599061768036336,
+      "plays": 170378,
+      "pr": 0.7931142826294035,
+      "probability_rmse": 0.0008323639142365398,
+      "seed": 1346709,
+      "updates": 256,
+      "visits": 65536
+    },
+    {
+      "arm": "broad",
+      "changed": 119,
+      "decisions": 8192,
+      "epoch": 3,
+      "export_sha256": "02d10cb9c6abcc79dd18c00a807948a170aa2a5750686af411df57aac9801e23",
+      "loss": 0.13598141574766487,
+      "plays": 170378,
+      "pr": 0.7946815648267602,
+      "probability_rmse": 0.0009650274928250952,
+      "seed": 1346709,
+      "updates": 256,
+      "visits": 65536
+    },
+    {
+      "arm": "broad",
+      "changed": 128,
+      "decisions": 8192,
+      "epoch": 4,
+      "export_sha256": "79a276f58c805f44b1b0c4fd94c36ad9d742a7983593ace849791ce5bdc4f5fa",
+      "loss": 0.1359748868853785,
+      "plays": 170378,
+      "pr": 0.7919300473133717,
+      "probability_rmse": 0.0009340671094967342,
+      "seed": 1346709,
+      "updates": 256,
+      "visits": 65536
+    },
+    {
+      "arm": "softened",
+      "changed": 78,
+      "decisions": 8192,
+      "epoch": 1,
+      "export_sha256": "5a4e7175cdd347bd6ce0e97888c670d8ebf451d376a077216d401e6319513faa",
+      "loss": 0.13593060622224584,
+      "plays": 170378,
+      "pr": 0.8069324871087247,
+      "probability_rmse": 0.0007165401596231102,
+      "seed": 1346709,
+      "updates": 256,
+      "visits": 65536
+    },
+    {
+      "arm": "softened",
+      "changed": 105,
+      "decisions": 8192,
+      "epoch": 2,
+      "export_sha256": "ea9eb885972a4dbd7bae1ac3b586739dd6db7d54672b3166afd75a8fa3a4ec07",
+      "loss": 0.13591313286451623,
+      "plays": 170378,
+      "pr": 0.792988637755343,
+      "probability_rmse": 0.0008158169753109865,
+      "seed": 1346709,
+      "updates": 256,
+      "visits": 65536
+    },
+    {
+      "arm": "softened",
+      "changed": 113,
+      "decisions": 8192,
+      "epoch": 3,
+      "export_sha256": "fd6311310338bf81fa72f13725c4d13ac043db95ac49a29be877c4013336a3ba",
+      "loss": 0.13590487284818664,
+      "plays": 170378,
+      "pr": 0.7969575912341043,
+      "probability_rmse": 0.0009547629954594503,
+      "seed": 1346709,
+      "updates": 256,
+      "visits": 65536
+    },
+    {
+      "arm": "softened",
+      "changed": 123,
+      "decisions": 8192,
+      "epoch": 4,
+      "export_sha256": "2eb2200e1a4d6f2f91e192d211c4105bd5900746a1ad77c8397247f8da356d2f",
+      "loss": 0.13589908415451646,
+      "plays": 170378,
+      "pr": 0.7889983366169417,
+      "probability_rmse": 0.0009072810424662962,
+      "seed": 1346709,
+      "updates": 256,
+      "visits": 65536
+    },
+    {
+      "arm": "guarded",
+      "changed": 76,
+      "decisions": 8192,
+      "epoch": 1,
+      "export_sha256": "ebf0e06163b58c0d9e31c9364886c6b978e07c175aef1105bd7e82992b89ad81",
+      "loss": 0.13587224314687774,
+      "plays": 170378,
+      "pr": 0.8094460085033006,
+      "probability_rmse": 0.000699871315927188,
+      "seed": 1346709,
+      "updates": 256,
+      "visits": 65536
+    },
+    {
+      "arm": "guarded",
+      "changed": 101,
+      "decisions": 8192,
+      "epoch": 2,
+      "export_sha256": "aefc728ad161c7b26e7807f8ce8ff301e8a50cf0b0283cffef6b3a865ac3f831",
+      "loss": 0.13585596333723515,
+      "plays": 170378,
+      "pr": 0.7991723795441885,
+      "probability_rmse": 0.0007848556811794694,
+      "seed": 1346709,
+      "updates": 256,
+      "visits": 65536
+    },
+    {
+      "arm": "guarded",
+      "changed": 115,
+      "decisions": 8192,
+      "epoch": 3,
+      "export_sha256": "6d82712ab439ca5fa304e9adac34315d139b94ca32d8660e7ebc464ff778a3a0",
+      "loss": 0.13584827014710754,
+      "plays": 170378,
+      "pr": 0.8012421261867075,
+      "probability_rmse": 0.0009271638536249378,
+      "seed": 1346709,
+      "updates": 256,
+      "visits": 65536
+    },
+    {
+      "arm": "guarded",
+      "changed": 126,
+      "decisions": 8192,
+      "epoch": 4,
+      "export_sha256": "cae675abae0f384d448111a0b194dceadb923a1fa999f06fae63ff92c8386d8b",
+      "loss": 0.13584286480909213,
+      "plays": 170378,
+      "pr": 0.7911702233798223,
+      "probability_rmse": 0.0008734042504303633,
+      "seed": 1346709,
+      "updates": 256,
+      "visits": 65536
+    }
+  ],
+  "fit_revision": "bd671491ac1f523a37fe382b68950778d7c9ae57",
+  "freeze": {
+    "arms": {
+      "broad": {
+        "arm": "broad",
+        "changed": 128,
+        "changes": {
+          "1": {
+            "changed": 27,
+            "decisions": 639,
+            "gains_pr": 0.10406514498549448,
+            "regressions_pr": -0.0948405275135906
+          },
+          "10": {
+            "changed": 7,
+            "decisions": 728,
+            "gains_pr": 0.062322141704978525,
+            "regressions_pr": -0.009273434733296488
+          },
+          "11": {
+            "changed": 3,
+            "decisions": 192,
+            "gains_pr": 0.2597115623454253,
+            "regressions_pr": 0.0
+          },
+          "12": {
+            "changed": 4,
+            "decisions": 394,
+            "gains_pr": 0.025938685775408286,
+            "regressions_pr": -0.01345506779433507
+          },
+          "13": {
+            "changed": 17,
+            "decisions": 598,
+            "gains_pr": 0.02404932169411892,
+            "regressions_pr": -0.10557397016414431
+          },
+          "14": {
+            "changed": 7,
+            "decisions": 862,
+            "gains_pr": 0.027698138404611643,
+            "regressions_pr": -0.009187343778853626
+          },
+          "15": {
+            "changed": 10,
+            "decisions": 393,
+            "gains_pr": 0.06219386371947427,
+            "regressions_pr": -0.010366980507780274
+          },
+          "2": {
+            "changed": 5,
+            "decisions": 469,
+            "gains_pr": 0.018698002483799006,
+            "regressions_pr": -0.06553921491098302
+          },
+          "3": {
+            "changed": 0,
+            "decisions": 178,
+            "gains_pr": 0.0,
+            "regressions_pr": 0.0
+          },
+          "4": {
+            "changed": 9,
+            "decisions": 729,
+            "gains_pr": 0.051596701472220924,
+            "regressions_pr": -0.08872594295991955
+          },
+          "5": {
+            "changed": 7,
+            "decisions": 483,
+            "gains_pr": 0.07400687930500038,
+            "regressions_pr": -0.05482541354793446
+          },
+          "6": {
+            "changed": 5,
+            "decisions": 567,
+            "gains_pr": 0.07748827206815151,
+            "regressions_pr": -0.017083222062919925
+          },
+          "7": {
+            "changed": 5,
+            "decisions": 716,
+            "gains_pr": 0.012412958637962128,
+            "regressions_pr": -0.03833415288498948
+          },
+          "8": {
+            "changed": 19,
+            "decisions": 1021,
+            "gains_pr": 0.06322077056803503,
+            "regressions_pr": -0.02553775162234479
+          },
+          "9": {
+            "changed": 3,
+            "decisions": 223,
+            "gains_pr": 0.07098231614972444,
+            "regressions_pr": 0.0
+          },
+          "all": {
+            "changed": 128,
+            "decisions": 8192,
+            "gains_pr": 0.05492941409102059,
+            "regressions_pr": -0.04063594553826988
+          }
+        },
+        "checkpoint_sha256": "bd95f09dd792629ac11d0daca99bd0c715b19eb43629e43286119883b2878e7c",
+        "decisions": 8192,
+        "epoch": 4,
+        "export_sha256": "79a276f58c805f44b1b0c4fd94c36ad9d742a7983593ace849791ce5bdc4f5fa",
+        "loss": 0.1359748868853785,
+        "manifest": "df917e34e62d644cebea587baa6a615e9eb4b09dc827282fe1bc0552554e78c3",
+        "plays": 170378,
+        "pr": 0.7919300473133717,
+        "probability_rmse": 0.0009340671094967342,
+        "protocol": "suite-contact-04",
+        "seed": 1346709,
+        "updates": 256,
+        "visits": 65536
+      },
+      "guarded": {
+        "arm": "guarded",
+        "changed": 126,
+        "changes": {
+          "1": {
+            "changed": 28,
+            "decisions": 639,
+            "gains_pr": 0.10425103930333783,
+            "regressions_pr": -0.0948405275135906
+          },
+          "10": {
+            "changed": 4,
+            "decisions": 728,
+            "gains_pr": 0.05083252767940144,
+            "regressions_pr": 0.0
+          },
+          "11": {
+            "changed": 3,
+            "decisions": 192,
+            "gains_pr": 0.2597115623454253,
+            "regressions_pr": 0.0
+          },
+          "12": {
+            "changed": 4,
+            "decisions": 394,
+            "gains_pr": 0.025938685775408286,
+            "regressions_pr": -0.01345506779433507
+          },
+          "13": {
+            "changed": 20,
+            "decisions": 598,
+            "gains_pr": 0.04433269260519723,
+            "regressions_pr": -0.11990121238706104
+          },
+          "14": {
+            "changed": 6,
+            "decisions": 862,
+            "gains_pr": 0.026563325088704546,
+            "regressions_pr": -0.009187343778853626
+          },
+          "15": {
+            "changed": 11,
+            "decisions": 393,
+            "gains_pr": 0.06022554545002129,
+            "regressions_pr": -0.010366980507780274
+          },
+          "2": {
+            "changed": 6,
+            "decisions": 469,
+            "gains_pr": 0.020140333216327595,
+            "regressions_pr": -0.11105269892637663
+          },
+          "3": {
+            "changed": 0,
+            "decisions": 178,
+            "gains_pr": 0.0,
+            "regressions_pr": 0.0
+          },
+          "4": {
+            "changed": 7,
+            "decisions": 729,
+            "gains_pr": 0.051596701472220924,
+            "regressions_pr": -0.06555848012694933
+          },
+          "5": {
+            "changed": 7,
+            "decisions": 483,
+            "gains_pr": 0.07400687930500038,
+            "regressions_pr": -0.05482541354793446
+          },
+          "6": {
+            "changed": 5,
+            "decisions": 567,
+            "gains_pr": 0.07748827206815151,
+            "regressions_pr": -0.017083222062919925
+          },
+          "7": {
+            "changed": 5,
+            "decisions": 716,
+            "gains_pr": 0.012412958637962128,
+            "regressions_pr": -0.028956619054911523
+          },
+          "8": {
+            "changed": 17,
+            "decisions": 1021,
+            "gains_pr": 0.06322077056803503,
+            "regressions_pr": -0.022623903253986832
+          },
+          "9": {
+            "changed": 3,
+            "decisions": 223,
+            "gains_pr": 0.07098231614972444,
+            "regressions_pr": 0.0
+          },
+          "all": {
+            "changed": 126,
+            "decisions": 8192,
+            "gains_pr": 0.05527224834622757,
+            "regressions_pr": -0.04021895585992752
+          }
+        },
+        "checkpoint_sha256": "7d44ee768a64a9ca76b78edef1b25dd7b1985f368a2afa824a8def0ff0e20b94",
+        "decisions": 8192,
+        "epoch": 4,
+        "export_sha256": "cae675abae0f384d448111a0b194dceadb923a1fa999f06fae63ff92c8386d8b",
+        "loss": 0.13584286480909213,
+        "manifest": "df917e34e62d644cebea587baa6a615e9eb4b09dc827282fe1bc0552554e78c3",
+        "plays": 170378,
+        "pr": 0.7911702233798223,
+        "probability_rmse": 0.0008734042504303633,
+        "protocol": "suite-contact-04",
+        "seed": 1346709,
+        "updates": 256,
+        "visits": 65536
+      },
+      "softened": {
+        "arm": "softened",
+        "changed": 123,
+        "changes": {
+          "1": {
+            "changed": 27,
+            "decisions": 639,
+            "gains_pr": 0.10875562943389905,
+            "regressions_pr": -0.0948405275135906
+          },
+          "10": {
+            "changed": 5,
+            "decisions": 728,
+            "gains_pr": 0.05935091566253495,
+            "regressions_pr": 0.0
+          },
+          "11": {
+            "changed": 3,
+            "decisions": 192,
+            "gains_pr": 0.2597115623454253,
+            "regressions_pr": 0.0
+          },
+          "12": {
+            "changed": 4,
+            "decisions": 394,
+            "gains_pr": 0.025938685775408286,
+            "regressions_pr": -0.01345506779433507
+          },
+          "13": {
+            "changed": 17,
+            "decisions": 598,
+            "gains_pr": 0.027099225582885106,
+            "regressions_pr": -0.10557397016414431
+          },
+          "14": {
+            "changed": 7,
+            "decisions": 862,
+            "gains_pr": 0.027698138404611643,
+            "regressions_pr": -0.009187343778853626
+          },
+          "15": {
+            "changed": 9,
+            "decisions": 393,
+            "gains_pr": 0.056373462573869236,
+            "regressions_pr": -0.010366980507780274
+          },
+          "2": {
+            "changed": 5,
+            "decisions": 469,
+            "gains_pr": 0.020140333216327595,
+            "regressions_pr": -0.06553921491098302
+          },
+          "3": {
+            "changed": 0,
+            "decisions": 178,
+            "gains_pr": 0.0,
+            "regressions_pr": 0.0
+          },
+          "4": {
+            "changed": 7,
+            "decisions": 729,
+            "gains_pr": 0.051596701472220924,
+            "regressions_pr": -0.06555848012694933
+          },
+          "5": {
+            "changed": 7,
+            "decisions": 483,
+            "gains_pr": 0.07400687930500038,
+            "regressions_pr": -0.05482541354793446
+          },
+          "6": {
+            "changed": 5,
+            "decisions": 567,
+            "gains_pr": 0.07748827206815151,
+            "regressions_pr": -0.017083222062919925
+          },
+          "7": {
+            "changed": 6,
+            "decisions": 716,
+            "gains_pr": 0.012412958637962128,
+            "regressions_pr": -0.042539776703498886
+          },
+          "8": {
+            "changed": 18,
+            "decisions": 1021,
+            "gains_pr": 0.06322077056803503,
+            "regressions_pr": -0.023245278756835668
+          },
+          "9": {
+            "changed": 3,
+            "decisions": 223,
+            "gains_pr": 0.07098231614972444,
+            "regressions_pr": 0.0
+          },
+          "all": {
+            "changed": 123,
+            "decisions": 8192,
+            "gains_pr": 0.05505722720045014,
+            "regressions_pr": -0.03783204795126949
+          }
+        },
+        "checkpoint_sha256": "ea0d37bc7f046524a80e2ce8cc0535ef9a5d82b5f7da940ecfb6b68445d8ccae",
+        "decisions": 8192,
+        "epoch": 4,
+        "export_sha256": "2eb2200e1a4d6f2f91e192d211c4105bd5900746a1ad77c8397247f8da356d2f",
+        "loss": 0.13589908415451646,
+        "manifest": "df917e34e62d644cebea587baa6a615e9eb4b09dc827282fe1bc0552554e78c3",
+        "plays": 170378,
+        "pr": 0.7889983366169417,
+        "probability_rmse": 0.0009072810424662962,
+        "protocol": "suite-contact-04",
+        "seed": 1346709,
+        "updates": 256,
+        "visits": 65536
+      }
+    },
+    "artifacts": {
+      "source_sha256": {
+        "c_api/libpuretd_neon.so": "6245b0f56c773bfbdf6f89f2ff4f697daf907953502b0e1ccdb80dda4815d6dc",
+        "c_api/puretd_py.py": "02a859a5a35e661752b560ae6fd658cc6c4d31cddcdca3ecb3251b5e4afd3866",
+        "experiments/head_to_head/variance.py": "89fc56a6b9cc0d1d82da883777892c34f971d59cbebae2dc98bcc3d19af2e7ea",
+        "tools/export_bgnv_stdlib.py": "bd5185893fb8fa8aefdf8f6fd0c46a13876e2bf8e3810083ac4f35d2af06b546",
+        "tools/suite_contact.py": "1391a5a82bc969d2f8edf50509634c32990442c909c41fa3ac84144f57184602",
+        "tools/suite_eval_stats.py": "e56f2a8cc16e785afc82bb57b446eaf8454e19803b3234eb4afde7c773764a4d",
+        "tools/suite_evaluate.py": "1376f046d1d8dee76f7bc39540713dc36b7cc313d3282309dc6a28f3468c4986",
+        "tools/suite_fit.py": "f905f84735756e9c14f481d570e10e451e2e4c78b744dc73c0259f9996e58361",
+        "tools/suite_fit_data.py": "806433e5a01e076eb4b153db3b345c304f6fbfd98ff2dcfb37e07caec814efca",
+        "tools/suite_label_engines.py": "9fb8409bcff17dd2856c8916f899604d3b300453c8125dd6f5f5207063c81534",
+        "tools/suite_labels.py": "2627a86aebf9a925bf8dd83cf6aa3a8ebd21f265858589c8a1dc32ab41908f5c",
+        "tools/suite_queue.py": "3a8ddf723868296b896fa7dae5c77704e4b1d4220a66a9b1ef7e2057064b0a2e",
+        "tools/suite_teacher.py": "771f60a8c564bfdac29b630a5bfe89a252bdb4ae9591b529bd18bd015a439d65"
+      },
+      "tachi": {
+        "assets": {
+          "bebop.dat": "fcf55052684051688441b62f9e97b36bf6c1c5e2fb83f0fdbe65c0b2d1ac8d2f",
+          "v6_192_nf.bnn": "09f303239c93da798af0a828579f0971e4a604fe6daf2a77c2ff9d6adbfe66f8",
+          "v6_192_nf.cnn": "8397d3e31e3095ef439f86e3f3fec769623a0b09e5b4f72f4a5c75f9feed3ac8",
+          "v6_192_nf.knn": "eab154ab717067c13ef8eb47495518f8073f8c2daa8e2b4e0ab7707fc68910b6",
+          "v6_192_nf.pnn": "bf96faa910a1b6c1bc1363f1c28c5302ca1fcc125368200c09f98487ec1131e2",
+          "v6_192_nf.rnn": "4ad9bd986bcf3ba846f9004552b00c946edc8f2fc4543ec9595809a9d1b947ea",
+          "v6_192_nf.tnn": "088789ee70f13e9b7a6eec5f58c64d9942be440c108007dd1d6da48d34905204"
+        },
+        "binary": "aa6de58770f9b3256a81c5d71fdc49c8b1cef0e7a52b8bbd0769415dfabaa964",
+        "depth": "BGBlitz 2-ply",
+        "seed": 0
+      },
+      "teacher": {
+        "cubeful": false,
+        "data_sha256": {
+          "gnubg.wd": "bb045bb416c70706ba34ad64595af2b43cac3722560b6ab01829eb719417153b",
+          "gnubg_os0.bd": "38089567e87a681682bb4ff53f30d781af215fc04debbdff3f61b6db68547a49",
+          "gnubg_ts0.bd": "9eac8a2c697dae8a09f2e5653022084b9e725df6c32950cb5299b273fc64500f"
+        },
+        "deterministic": true,
+        "engine": "GNU Backgammon 1.08.003 20261117",
+        "jacoby": false,
+        "native_ply": 2,
+        "noise": 0,
+        "probability_perspective": "next roller",
+        "prune": true,
+        "root_filter": false,
+        "sha256": "31238e3a9f81fbafc91c8cd5c4ce755d41de8003818eab717d153e25d845f8ca",
+        "threads_per_worker": 1,
+        "workers": 6
+      },
+      "tools": {
+        "gnubg_stage12.py": "78da4caca61b398a879d050e00c6a1f2fb13fcb0073f7348413d51ad78a21fcc",
+        "stage124_expert.py": "6c81712c0913dedbf161df0dc1a9023f48568342aee5c334bdaeb4018e551e35",
+        "stage12_lab": "5c732e51a28f1f27f1db93c67d2cedd0263e4fc8f1e546f5b6dc10d57fb64871",
+        "suite_contact_review": "eb6010b31bc397648b9a445030e80418eef571bc7f1fda99f217c244598ccc5f"
+      }
+    },
+    "baseline": {
+      "changed": 0,
+      "decisions": 8192,
+      "plays": 170378,
+      "pr": 0.8062235158661224,
+      "probability_rmse": 0.0
+    },
+    "comparison": {
+      "arms": [
+        "broad",
+        "softened",
+        "guarded"
+      ],
+      "gate": "Complete all three per stage. Stop if none pass development. Otherwise freeze a second receipt and test all three on fresh pairs. Only two-stage passers may advance. Claim a guard benefit only if guarded passes both stages and the fresh primary lower 95% limit exceeds zero.",
+      "guardrails": [
+        "Both seats complete for all three models. Absolute luck z below 3 per arm. Adjusted mean at least +1.5 mEq/game with positive upper 95% confidence bound to pass.",
+        "No selection by PR or retrospective continuation scores. No production change."
+      ],
+      "primary": "guarded minus softened against common parent",
+      "secondary": [
+        "guarded minus broad",
+        "softened minus broad"
+      ],
+      "stages": {
+        "development": {
+          "pair_seeds_sha256": "eb1cd8c447e736d4f9dd6af47049d4208f8d7a7c4c3d7afca6f70778cb989ad3",
+          "strength": {
+            "backend": "neon",
+            "beta": 1.0,
+            "bf16": "0",
+            "chunk_pairs": 50,
+            "every": 1,
+            "game_mode": "cubeless-money",
+            "opening_correction": false,
+            "pair_start": 0,
+            "pairs": 5000,
+            "plies": [
+              0,
+              0
+            ],
+            "seed": 13487903,
+            "seed_namespace": "puretd-cubeless-vr-v1",
+            "single_pass": true,
+            "workers": 9
+          }
+        },
+        "tier1": {
+          "pair_seeds_sha256": "8d9bb25b1642c5a8d7f6711f091cdc05bde28eaded01c4d593291d43e0e06683",
+          "strength": {
+            "backend": "neon",
+            "beta": 1.0,
+            "bf16": "0",
+            "chunk_pairs": 50,
+            "every": 1,
+            "game_mode": "cubeless-money",
+            "opening_correction": false,
+            "pair_start": 0,
+            "pairs": 5000,
+            "plies": [
+              0,
+              0
+            ],
+            "seed": 13487904,
+            "seed_namespace": "puretd-cubeless-vr-v1",
+            "single_pass": true,
+            "workers": 9
+          }
+        }
+      },
+      "units": "Raw and adjusted mEq/game. Paired 95% normal intervals over swapped-seat pair means."
+    },
+    "curve_sha256": "043263f28598990148422ef11e9b65892bf7fcdf49bf67ce3dfd3e728dd16338",
+    "fit_plan_sha256": "ba5da2cda18dec4f752cfd54fd9466092bc7157aada8199ab902081aef48d6fe",
+    "games": {
+      "backend": "neon",
+      "bearoff": false,
+      "beta": 1,
+      "cube": false,
+      "development": {
+        "pairs": 5000,
+        "seed": 13487903
+      },
+      "every": 1,
+      "gate": "Complete all three per stage. Stop if none pass development. Otherwise freeze a second receipt and test all three on fresh pairs. Only two-stage passers may advance. Claim a guard benefit only if guarded passes both stages and the fresh primary lower 95% limit exceeds zero.",
+      "guardrails": [
+        "Both seats complete for all three models. Absolute luck z below 3 per arm. Adjusted mean at least +1.5 mEq/game with positive upper 95% confidence bound to pass.",
+        "No selection by PR or retrospective continuation scores. No production change."
+      ],
+      "maximum_absolute_luck_z_exclusive": 3,
+      "minimum_mean_mEq": 1.5,
+      "opening_correction": false,
+      "plies": [
+        0,
+        0
+      ],
+      "primary": "guarded minus softened against common parent",
+      "secondary": [
+        "guarded minus broad",
+        "softened minus broad"
+      ],
+      "tier1": {
+        "pairs": 5000,
+        "seed": 13487904
+      }
+    },
+    "labels": {
+      "train.jsonl": "8bf92e5ca1a02a571244941828931c59fb90fbe96502c2117fbe6d5f45e3ebfd",
+      "valid.jsonl": "015ecca14a2f5ceac500d26fcd6035ab22cc7fc65cca7b959197d36fa92cbf49"
+    },
+    "models": {
+      "broad.bin": "79a276f58c805f44b1b0c4fd94c36ad9d742a7983593ace849791ce5bdc4f5fa",
+      "broad.pt": "bd95f09dd792629ac11d0daca99bd0c715b19eb43629e43286119883b2878e7c",
+      "guarded.bin": "cae675abae0f384d448111a0b194dceadb923a1fa999f06fae63ff92c8386d8b",
+      "guarded.pt": "7d44ee768a64a9ca76b78edef1b25dd7b1985f368a2afa824a8def0ff0e20b94",
+      "parent.bin": "8acaf7315f8a4640fbae74cd24380a123e13ae7cfd271c2458c0bf785fd9b37f",
+      "parent.pt": "b9fdc130418fcac99d01ccfbb7f0b3c91b93233e9617ea367187acf160af36f3",
+      "reference.pt": "fbb8a9b89efc83b4cd0eb6381d9c57141a5b0334890ecce917774ebe35dcce7f",
+      "softened.bin": "2eb2200e1a4d6f2f91e192d211c4105bd5900746a1ad77c8397247f8da356d2f",
+      "softened.pt": "ea0d37bc7f046524a80e2ce8cc0535ef9a5d82b5f7da940ecfb6b68445d8ccae"
+    },
+    "picks_sha256": "f163675dbdb86449ed3778c571523fda80564736389602dc508be7d4428b65f1",
+    "policy": "Raw 0-ply all phases, no cube, no table",
+    "protocol": "suite-contact-04",
+    "protocol_sha256": "67d9cea1399fbfaf9977bb033a804763b8ff3f87d9da6c3e3dc9bd4f068c402f",
+    "recipe": {
+      "A": "mean mover advantage with paired parent continuations on trials 0 through 31",
+      "arms": [
+        "broad",
+        "softened",
+        "guarded"
+      ],
+      "batch": 256,
+      "conditional_target": "Redistribute only the teacher/parent pair's original probability mass using sigmoid(margin / 20) for the teacher and the complement for the parent. Leave the logits used for prediction and every non-pair target unchanged.",
+      "epochs": 4,
+      "g": "GNUbg native 2-ply mover advantage of teacher over parent",
+      "gap_unit": "mEq",
+      "margins": {
+        "broad": "g",
+        "guarded": "(g+min(0,A))/2",
+        "softened": "g/2"
+      },
+      "objective": "Keep unit rank weights. Preserve combined GNUbg winner and parent target probability. Change only the conditional split within that pair on reviewed training rows.",
+      "order_seed": 1346709,
+      "rank_weight": 1,
+      "recipe": "suite-contact-01.json#fit (optimizer, loss coefficients, temperature, shortlist and frozen layers only)",
+      "selected_epoch": 4,
+      "shuffle_sha256": "05741fbc4b6d73e6629b54fe77af28ff1ffb76a45934b323ed4e9fd97b21ad40",
+      "temperature_mEq": 20,
+      "updates_per_arm": 1024,
+      "visits_per_arm": 262144
+    },
+    "referees": {
+      "bootstrap_seed": 1349101,
+      "game_bootstraps": 10000,
+      "independent_decisions": 8192,
+      "referee_selection": "ASCII SHA-256 ascending suite-contact-04/referee/{game}/{turn}",
+      "referees": [
+        "GNUbg native 2-ply full plus matched sample",
+        "TachiAI BGBlitz 2-ply matched sample"
+      ],
+      "slot1_timing": "Report slot 1 on root turns 0-19 vs 20+, count both seats. Also report pure races separately on development game paths."
+    },
+    "review_receipt_sha256": "ad54d54f1cd7f2716fc904fbe9121350a40ac078aa137af618c08dec8680de70",
+    "review_sha256": "2dcd43155fdc49b923a86f9a95c4e08434b7e341f3a782030069cf23b08001f2",
+    "routing": "04169f978a5d8328ccda9276b9f7044ff637ef44",
+    "split": {
+      "blocked": 1785432,
+      "blocked_sha256": "2c937f6da653f1033f3245382bcd87486f97ffe23bad62dd5df0e783e8b24c16",
+      "checks": {
+        "cross_partition_overlaps": 0,
+        "legal_and_route_mismatches": 0,
+        "protected_overlaps": 0
+      },
+      "development_plays": 1566204,
+      "earlier_sha256": "041b2f8b7240d760fac52a53bf719d4433cad752811105a2e8f8f0cc9b3de9d9",
+      "history": {
+        "additional_exclusions": {
+          "suite-contact-continuation-03/roots.bin": {
+            "additional_hits": 4216,
+            "records": 1796384
+          },
+          "suite-contact-replay-03/roots.bin": {
+            "additional_hits": 490,
+            "records": 373231
+          },
+          "suite-contact-review-02/roots.bin": {
+            "additional_hits": 37009,
+            "records": 15949937
+          },
+          "suite-contact-review-03/roots.bin": {
+            "additional_hits": 45261,
+            "records": 23214064
+          },
+          "suite-contact-splits-02-retry2/queries.bin": {
+            "additional_hits": 2032,
+            "records": 10372948
+          },
+          "suite-contact-splits-03/queries.bin": {
+            "additional_hits": 1703,
+            "records": 10395626
+          }
+        },
+        "contact01_keys": 6556674,
+        "continuation": 1592673,
+        "expand": 1607652,
+        "inherited": 173436,
+        "replay": 363852,
+        "screen": 805923
+      },
+      "partitions": {
+        "test": {
+          "counts": {
+            "duplicate": 4,
+            "forced": 24652,
+            "historical": 44604,
+            "kept": 58571,
+            "other": 45094
+          },
+          "first": 0,
+          "games": 3072,
+          "generator": "Stage 11R",
+          "legal_alternatives": 1242803,
+          "retained": 58571,
+          "sha256": "704f3d874a093f476f1c0af860625daf7ce630a55e61b32a99dee96ca88be8d3"
+        },
+        "train": {
+          "counts": {
+            "duplicate": 6,
+            "earlier_split": 28,
+            "forced": 67015,
+            "historical": 120716,
+            "kept": 152728,
+            "other": 122857
+          },
+          "decisions": 65536,
+          "first": 4096,
+          "games": 8192,
+          "generator": "parent",
+          "legal_alternatives": 1395826,
+          "retained": 65536,
+          "sha256": "f8e96e29337b686d3e325d7aabe3ad9ca5b1f1f81a4df8c41a3ed213af527cc4"
+        },
+        "validation": {
+          "counts": {
+            "earlier_split": 5,
+            "forced": 8244,
+            "historical": 15153,
+            "kept": 19146,
+            "other": 15215
+          },
+          "decisions": 8192,
+          "first": 3072,
+          "games": 1024,
+          "generator": "parent",
+          "legal_alternatives": 170378,
+          "retained": 8192,
+          "sha256": "e467646419a24ae906ab5a0398433888279e58edd8680620a998eaf636f0bf6e"
+        }
+      },
+      "protocol": "67d9cea1399fbfaf9977bb033a804763b8ff3f87d9da6c3e3dc9bd4f068c402f",
+      "queries": 10358717,
+      "queries_sha256": "a3e4bc4988119428bae7503889373fb238c8f85bf0ea71deaf6ef2cc79b55a48",
+      "raw_sha256": "00e8b460655be56aa89252398e195fbdab8fc6b7ef509614c8699a9611847ef0",
+      "stage11r_terminal_audit": {
+        "last_checker": 1185
+      },
+      "terminal_audit": {
+        "last_checker": 4552,
+        "short_terminal_removed": 2
+      }
+    },
+    "teacher": {
+      "cubeful": false,
+      "data_sha256": {
+        "gnubg.wd": "bb045bb416c70706ba34ad64595af2b43cac3722560b6ab01829eb719417153b",
+        "gnubg_os0.bd": "38089567e87a681682bb4ff53f30d781af215fc04debbdff3f61b6db68547a49",
+        "gnubg_ts0.bd": "9eac8a2c697dae8a09f2e5653022084b9e725df6c32950cb5299b273fc64500f"
+      },
+      "deterministic": true,
+      "engine": "GNU Backgammon 1.08.003 20261117",
+      "jacoby": false,
+      "native_ply": 2,
+      "noise": 0,
+      "probability_perspective": "next roller",
+      "prune": true,
+      "root_filter": false,
+      "sha256": "31238e3a9f81fbafc91c8cd5c4ce755d41de8003818eab717d153e25d845f8ca",
+      "threads_per_worker": 1,
+      "workers": 6
+    },
+    "training": {
+      "arms": [
+        "broad",
+        "softened",
+        "guarded"
+      ],
+      "bank_sha256": "df917e34e62d644cebea587baa6a615e9eb4b09dc827282fe1bc0552554e78c3",
+      "layout": "Training label order. identity=[game,turn]. indices index full labels, -1 for padding. parent is a shortlist index. targets axes are row, arm, shortlisted move. Use original five probability labels and predicted logits.",
+      "manifest_sha256": "f5c0dcde48a1ef91f86af5f96bbf5c09e69e0f1edeb312ed83b055b7f7ec7bca",
+      "plays": 253231,
+      "protocol_sha256": "67d9cea1399fbfaf9977bb033a804763b8ff3f87d9da6c3e3dc9bd4f068c402f",
+      "rank_weight": 1,
+      "rows": 65536,
+      "selected_sha256": "b1da8cdc02eae7f5de5bf0e7f5354fff7faeaa76795e56cd5ce0bc592fd0d1a3",
+      "shuffle_sha256": "05741fbc4b6d73e6629b54fe77af28ff1ffb76a45934b323ed4e9fd97b21ad40",
+      "target_block_sha256": "1545f9f06bdf4729db747e0f05014d604fbcd6aeb87e5967652308f7484af9c5",
+      "targets_sha256": "a477fe0bba0e81bc26eee778db33676311166f716c518b30b4f9fb8e65b31fe4",
+      "train_sha256": "8bf92e5ca1a02a571244941828931c59fb90fbe96502c2117fbe6d5f45e3ebfd"
+    },
+    "validation": {
+      "bootstrap_seed": 1309101,
+      "game_bootstraps": 10000,
+      "paired_pr": {
+        "all": {
+          "broad": {
+            "ci95": [
+              0.7261994661830555,
+              0.8594179434294064
+            ],
+            "pr": 0.7919300473133717
+          },
+          "broad-parent": {
+            "ci95": [
+              -0.03586889467176009,
+              0.007233678403453541
+            ],
+            "disagreements": 128,
+            "pr": -0.01429346855275071
+          },
+          "decisions": 8192,
+          "games_with_decisions": 1001,
+          "guarded": {
+            "ci95": [
+              0.7250767317892184,
+              0.8570639351229947
+            ],
+            "pr": 0.7911702233798223
+          },
+          "guarded-broad": {
+            "ci95": [
+              -0.008582670676916506,
+              0.008060883008199736
+            ],
+            "disagreements": 28,
+            "pr": -0.0007598239335493417
+          },
+          "guarded-parent": {
+            "ci95": [
+              -0.03675747686728375,
+              0.0062761795106061075
+            ],
+            "disagreements": 126,
+            "pr": -0.015053292486300052
+          },
+          "guarded-softened": {
+            "ci95": [
+              -0.004686431896168075,
+              0.01022020325969769
+            ],
+            "disagreements": 15,
+            "pr": 0.0021718867628806038
+          },
+          "parent": {
+            "ci95": [
+              0.7385598773935664,
+              0.8740110912284735
+            ],
+            "pr": 0.8062235158661224
+          },
+          "softened": {
+            "ci95": [
+              0.7228003624628067,
+              0.8558391578087114
+            ],
+            "pr": 0.7889983366169417
+          },
+          "softened-broad": {
+            "ci95": [
+              -0.007148300437568092,
+              0.0004933056994542952
+            ],
+            "disagreements": 13,
+            "pr": -0.0029317106964299455
+          },
+          "softened-parent": {
+            "ci95": [
+              -0.03850374400460577,
+              0.0040629691031418835
+            ],
+            "disagreements": 123,
+            "pr": -0.017225179249180655
+          }
+        }
+      }
+    },
+    "weights": {
+      "rank_weight": 1
+    }
+  },
+  "freeze_sha256": "eafd140c412d877558fa1b6e9e0dfb8a75d069b08c60448384135169e4948394",
+  "report_sha256": "925ae7ec677d06a5612b0aa09eec3cd4ec088f41b444fbe4dd462937e27a3cb5",
+  "run": "suite-contact-fit-04"
+}

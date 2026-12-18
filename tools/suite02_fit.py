@@ -95,6 +95,26 @@ def changes(rows, picks):
 
 
 def fit(out, deadline, experiment=protocol.CONTACT02):
+    folder, graded, reviews, receipt = prepared(experiment)
+    records = training_rows(folder, graded, reviews, receipt, experiment)
+    return fit_arms(
+        out, deadline, experiment, folder, graded, reviews, records, receipt["targeted"]
+    )
+
+
+def fit_arms(
+    out,
+    deadline,
+    experiment,
+    folder,
+    graded,
+    reviews,
+    records,
+    weight_spec,
+    *,
+    targets=None,
+):
+    """Share the parent, feature cache, training loop and native scoring across arms."""
     import suite_fit_train as train
     import torch
 
@@ -104,13 +124,13 @@ def fit(out, deadline, experiment=protocol.CONTACT02):
     if (
         recipe["batch"] != train.FIT["batch"]
         or recipe["epochs"] != train.FIT["epochs"]
-        or recipe["arms"] != train.FIT["arms"]
+        or (targets is None and recipe["arms"] != train.FIT["arms"])
+        or (targets is not None and list(targets) != recipe["arms"])
         or recipe["selected_epoch"] != recipe["epochs"]
         or train.distill.TEMPERATURE != train.FIT["temperature"]
         or train.FIT["frozen_hidden_layers"] != 3
     ):
         raise ValueError("Changed matched recipe")
-    folder, graded, reviews, receipt = prepared(experiment)
     bank, manifest = teacher.development(experiment)
     models = out / "models"
     models.mkdir()
@@ -127,10 +147,10 @@ def fit(out, deadline, experiment=protocol.CONTACT02):
         or baseline["decisions"] != protocol.PART["validation"]["decisions"]
     ):
         raise ValueError("Changed validation coverage")
-    records = training_rows(folder, graded, reviews, receipt, experiment)
     arrays, weights = train.training_bank(
         parent,
         records,
+        arms=recipe["arms"],
         limits={
             "trainable_decisions": len(records),
             "train_shortlist_plays": graded["counts"]["shortlist"],
@@ -153,6 +173,7 @@ def fit(out, deadline, experiment=protocol.CONTACT02):
             recipe["order_seed"],
             limit,
             shuffle_sha=recipe["shuffle_sha256"],
+            rank_target=None if targets is None else targets[arm],
         )
         path = models / (arm + ".bin")
         for model, epoch in epochs:
@@ -196,7 +217,7 @@ def fit(out, deadline, experiment=protocol.CONTACT02):
         "recipe": recipe,
         "curve_sha256": study.digest(out / "curve.json"),
         "picks_sha256": study.digest(out / "validation-picks.json"),
-        "weights": receipt["targeted"],
+        "weights": weight_spec,
         "arms": selected,
         "baseline": baseline,
         "split": manifest,
