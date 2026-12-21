@@ -19,6 +19,8 @@ PureTD, [NeonGammon](https://github.com/HendrikReh/neongammon) and [NeonDojo](ht
 
 ### Decisions already made
 
+**December 21, 2026. Continue local coaching evaluation.** In `neonjudge-vev-01`, OpenAI Judge #16 (GPT-6.2-sol medium) accepted 13/18 Gemma 4 31B explanations without thinking and 16/18 with a 1,536-token budget. Mean response times were 34.6 and 79.4 seconds. Gemma 4 26B-A4B reached 8/18 at 1,536 tokens in 32.9 seconds. All 144 final answers passed the deterministic checks. The eight runs reused 18 positions. Verify on fresh games before changing defaults. See NeonJudge session #18 and NeonDojo's local `local-data/neonjudge-vev-01/report.md`.
+
 **December 18, 2026. Contact 04 stopped after 30,000 development games.** On [5,000 common swapped-seat pairs per candidate](suite-contact-games-04.md), Broad scored +0.150 adjusted mEq/game against the parent, Softened +0.106 and Guarded +0.156. Guarded minus Softened was +0.050 [95% interval −0.246 to +0.346]. All three upper limits against the parent fell below the +1.5 threshold. No second receipt, independent games or checker evaluations followed.
 
 **December 18, 2026. Contact 04 fits completed.** The [fourth-epoch exports](suite-contact-fit-04.md#training-and-verification) reproduced all validation picks. On 8,192 GNUbg development choices the parent scored 0.80622 checker PR, Broad 0.79193, Softened 0.78900 and Guarded 0.79117. Guarded minus Softened was +0.00217 PR [95% interval −0.00469 to +0.01022]. All six paired intervals include zero. The fit reservation closed with `continue`. Both game schedules passed preflight. No games have run.
