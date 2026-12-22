@@ -92,5 +92,5 @@ class = "mermaid"
 format = "pymdownx.superfences.fence_code_format"
 
 [project.extra]
-release_version = "v0.1.6"
+release_version = "v0.1.7"
 social_image = "assets/github-social-preview.png"

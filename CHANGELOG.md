@@ -6,16 +6,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.1.7] — 2026-12-22
+
 ### Changed
+- 5L-Wide Prob5 money searches now score batches of 32 positions with Apple Silicon SME when available, as match searches have since 0.1.6. Large cached 2-ply searches also reuse repeated board evaluations in a temporary 14 MiB table. On an idle M4 Pro, the slowest of 21 difficult money positions fell from 429.47 ms to 177.69 ms with the same network, and every ranked move kept its exact score. See the [money search measurements](experiments/grandmaster/MONEY_LATENCY.md).
 - The Control Room dashboard is redesigned around six pages: Overview, Runs, Models, Roadmap, New run and System. Each page and run has its own address. Run pages show only what the job recorded, and evaluations open with a verdict, 95% interval and quality checks. The dashboard supports light and dark themes, keyboard use and narrow windows.
 - New run shows and sends only the settings that the chosen job uses. It checks for missing input files before the start. Starting, pausing, resuming and stopping a run all ask for confirmation. The roadmap and model comparison now open this form instead of starting jobs directly.
 - Evaluations started from the dashboard save to their own `logs/vr_eval_<time>.npz` file instead of overwriting `logs/vr_eval.npz`.
 
 ### Added
+- The Rust `label_bank` tool can mine specific Prob5 positions: `--trapped-contact` for blockades with two close moves, `--extreme-contact` for contact with a gap of at least 140 pips, and `--pre-bearoff` for positions at least 170 pips behind.
+- `tools/suite_queue.py` reserves the shared Mac so that only one heavy NeonGammonSuite job runs at a time. The [shared roadmap and experiment register](experiments/suite/README.md) records the training studies and their outcomes. None of the candidates replaced a production model.
+- PureTD has a [project homepage](https://hendrikreh.github.io/puretd/), a logo and revised setup guides.
 - `/api/runs` includes the latest evaluation of each run as `latest_eval`. `/api/estimate` accepts `check_inputs` to report missing input files.
 - The dashboard shows who has reserved the shared Mac, and for which run, on Overview, in the New run summary and when you confirm a heavy job or a resume. It reads the queue through the new `/api/reservation` endpoint and does not block the start.
 
 ### Fixed
+- The `puretd_selfplay_*` programs find `libpuretd` beside them, so the packaged copies run from any folder. Earlier downloads looked in a folder that existed only on the build Mac.
 - The elapsed time of a run that ended before recording metrics no longer keeps counting.
 
 ## [0.1.6] — 2026-12-14
