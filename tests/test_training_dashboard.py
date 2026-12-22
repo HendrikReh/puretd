@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 from pathlib import Path
+import re
 import shutil
 import threading
 import time
@@ -14,6 +16,7 @@ import urllib.request
 
 import pytest
 
+from tools import suite_queue
 from tools.dashboard.advisor import build_advisor, calculate_power
 from tools.dashboard.registry import (
     _read_tail_lines,
@@ -411,6 +414,7 @@ def test_jsonl_run_parsing_and_log_discovery(tmp_path: Path):
     assert len(parsed["series"]) == 1
     assert len(parsed["checkpoints"]) == 1
     assert len(parsed["evals"]) == 1
+    assert parsed["run"]["latest_eval"]["mean_meq"] == 2.1
 
     scanned = scan_runs(tmp_path)
     rids = {r["run_id"] for r in scanned["runs"]}
@@ -561,6 +565,49 @@ def test_static_frontend_assets_served(live_server):
             assert resp.status == 200
             assert expected_ctype in resp.headers.get("Content-Type", "")
             assert len(resp.read()) > 100
+
+
+def test_static_frontend_script_matches_page():
+    """Every element id the script looks up exists in the page or in markup the script writes."""
+    static = REPO_ROOT / "tools" / "dashboard" / "static"
+    page = (static / "index.html").read_text(encoding="utf-8")
+    script = (static / "app.js").read_text(encoding="utf-8")
+    defined = set(re.findall(r'\bid="([\w-]+)"', page + script))
+    looked_up = set(re.findall(r'\$\("([\w-]+)"\)', script))
+    # Form fields (`f-<field>`) and run charts (`chart-<name>`) get their ids from templates.
+    missing = {i for i in looked_up - defined if not i.startswith(("f-", "chart-"))}
+    assert not missing
+    actions = set(re.findall(r'data-action="([\w-]+)"', page + script))
+    handlers = script[script.index("const ACTIONS = {"):]
+    assert not {a for a in actions if not re.search(rf'^    "?{a}"?: ', handlers, re.M)}
+
+
+def test_estimate_checks_inputs_only_on_request(live_server):
+    base, _ = live_server
+    body = {"tool": "export_bgnv", "base_ckpt": "working_models/does_not_exist.pt"}
+    body_distill = {"tool": "distill", "base_ckpt": "working_models/does_not_exist.pt", "bank_path": "working_models/no.npz"}
+    for payload in (body, body_distill):
+        _, soft = _http_json(f"{base}/api/estimate", method="POST", body=payload)
+        _, strict = _http_json(f"{base}/api/estimate", method="POST", body={**payload, "check_inputs": True})
+        assert not [e for e in soft["errors"] if e["code"] == "missing_input"]
+        assert [e for e in strict["errors"] if e["code"] == "missing_input"]
+
+
+def test_elapsed_time_stops_when_a_run_without_metrics_ends(tmp_path: Path):
+    info = {
+        "tool": "train_batch",
+        "status": "failed",
+        "active": False,
+        "started_at": "2026-12-07T20:29:03+00:00",
+        "started_epoch": 1796675343.0,
+        "ended_at": "2026-12-07T20:29:08+00:00",
+    }
+    metrics = tmp_path / "runs" / "crashed" / "metrics.jsonl"
+    metrics.parent.mkdir(parents=True)
+    ended = parse_metrics_jsonl(metrics, "crashed", active_info=info)["run"]
+    assert ended["elapsed_s"] == 5.0
+    unknown = parse_metrics_jsonl(metrics, "crashed", active_info={**info, "ended_at": None})["run"]
+    assert unknown["elapsed_s"] is None
 
 
 # ---------------------------------------------------------------------------
@@ -1578,6 +1625,75 @@ def test_http_jobs_chain_and_jobs_listing(tmp_path: Path):
         srv.shutdown()
         srv.server_close()
         t.join(timeout=3)
+
+
+@pytest.fixture
+def reservation_server(tmp_path: Path, monkeypatch):
+    """A dashboard on an empty repo root, with its own reservation queue."""
+    monkeypatch.setattr(suite_queue, "DATABASE", tmp_path / "queue" / "training.sqlite3")
+    (tmp_path / "note.md").write_text("Plan and report", encoding="utf-8")
+    root = tmp_path / "repo"
+    (root / "tools").mkdir(parents=True)
+    srv = create_server(host="127.0.0.1", port=0, repo_root=root, quiet=True)
+    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+    t.start()
+    yield f"http://127.0.0.1:{srv.server_address[1]}", root
+    srv.shutdown()
+    srv.server_close()
+    t.join(timeout=3)
+
+
+def _queue(command: str, note: Path) -> None:
+    suite_queue.update(argparse.Namespace(
+        command=command, run_id="neondojo-07", owner="codex/contact", plan=note, report=note, decision="stop",
+    ))
+
+
+def test_reservation_appears_while_active_and_clears_when_finished(reservation_server, tmp_path: Path):
+    base, _ = reservation_server
+    _queue("reserve", tmp_path / "note.md")
+    code, res = _http_json(f"{base}/api/reservation")
+    assert code == 200 and res["ok"] is True
+    assert set(res["active"]) == {"run_id", "owner", "started_utc"}
+    assert (res["active"]["run_id"], res["active"]["owner"]) == ("neondojo-07", "codex/contact")
+
+    # Read on every request, so a finished reservation disappears at once.
+    _queue("finish", tmp_path / "note.md")
+    assert _http_json(f"{base}/api/reservation") == (200, {"ok": True, "active": None})
+
+
+def test_reservation_missing_queue_is_not_created(reservation_server):
+    base, _ = reservation_server
+    assert _http_json(f"{base}/api/reservation") == (200, {"ok": True, "active": None})
+    assert not suite_queue.DATABASE.parent.exists()
+
+
+def test_reservation_unreadable_queue_is_reported(reservation_server):
+    base, _ = reservation_server
+    suite_queue.DATABASE.parent.mkdir()
+    suite_queue.DATABASE.write_bytes(b"not a database" * 100)
+    code, res = _http_json(f"{base}/api/reservation")
+    assert code == 200
+    assert res["ok"] is False and res["active"] is None and res["error"]
+    assert _http_json(f"{base}/api/system")[0] == 200
+
+
+def test_reservation_does_not_block_a_heavy_start_or_change_the_queue(reservation_server, tmp_path: Path):
+    base, root = reservation_server
+    _queue("reserve", tmp_path / "note.md")
+    before = suite_queue.status()
+    (root / "tools" / "collect_positions.py").write_text("print('stub')\n", encoding="utf-8")
+    (root / "best_models").mkdir()
+    (root / "best_models" / "seed.pt").write_bytes(b"seed")
+    body = {
+        "tool": "collect_positions", "base_ckpt": "best_models/seed.pt",
+        "save_path": "working_models/bank.npz", "games": 100, "caffeinate": False,
+    }
+    # The start confirmation mentions the reservation for jobs that claim a resource.
+    assert _http_json(f"{base}/api/estimate", method="POST", body=body)[1]["resources"] == ["cpu"]
+    code, res = _http_json(f"{base}/api/jobs/start", method="POST", body=body)
+    assert code == 201 and res["ok"] is True
+    assert suite_queue.status() == before
 
 
 def test_variance_command_includes_out_pair_start_and_seed(tmp_path: Path):

@@ -1,2402 +1,2128 @@
-/* ==========================================================================
-   PureTD Grandmaster Control Room — SPA Controller & SSE Live Engine
-   Zero dependencies, 100% offline local web application.
-   ========================================================================== */
+/* PureTD Control Room: routing, state, views and live updates. No dependencies. */
 
 (function () {
   "use strict";
 
   const C = window.Charts;
   const esc = C.escapeHtml;
-
-  // --------------------------------------------------------------------------
-  // Application State
-  // --------------------------------------------------------------------------
-
-  const state = {
-    activeTab: "command",
-    track: "cubeful-money",
-    system: null,
-    models: [],
-    modelsSummary: null,
-    pipeline: null,
-    selectedStageId: null,
-    runs: [],
-    activeJob: null,
-    selectedRunId: null,
-    runDetail: null,
-    runCache: new Map(), // run_id -> detail payload
-    logLines: [],
-    advisor: null,
-    lineage: null,
-
-    // Models & Pareto view state
-    paretoXMode: "est_2ply_ms",
-    modelSortKey: "vs_gnubg0_meq",
-    modelSortDir: -1,
-    diffModelA: "",
-    diffModelB: "",
-    diffData: null,
-
-    // History view state
-    overlayRunIds: new Set(),
-
-    // Composer & Power Calculator state
-    lastEstimate: null,
-    lastPower: null,
-    estimateTimer: null,
-    powerTimer: null,
-    composerStageId: null,
-
-    // SSE & live render throttling
-    sse: null,
-    sseReconnectMs: 1500,
-    chartRenderScheduled: false,
-    logRenderScheduled: false,
-    pendingConfirmFn: null,
-    stoppingRunId: null,
-  };
-
-  // --------------------------------------------------------------------------
-  // DOM & Utility Helpers
-  // --------------------------------------------------------------------------
-
   const $ = (id) => document.getElementById(id);
 
-  function toast(msg, kind = "info") {
-    const stack = $("toast-stack");
-    if (!stack) return;
-    const el = document.createElement("div");
-    el.className = `toast ${kind}`;
-    el.textContent = msg;
-    stack.appendChild(el);
-    setTimeout(() => {
-      el.style.opacity = "0";
-      el.style.transition = "opacity 220ms ease";
-      setTimeout(() => el.remove(), 240);
-    }, 3400);
+  // ==========================================================================
+  // State
+  // ==========================================================================
+
+  const state = {
+    view: "overview",
+    track: load("puretd-track") === "cubeless_prob5" ? "cubeless_prob5" : "cubeful-money",
+    system: null,
+    reservation: null, // { ok, active: { run_id, owner, started_utc } | null }
+    models: [],
+    pipeline: null,
+    runs: [],
+    lineage: { nodes: [], edges: [] },
+    advisor: null,
+    loaded: false,
+
+    runId: null,
+    run: null, // { run, series, checkpoints, evals }
+    log: [],
+    runCache: new Map(),
+
+    runsShown: 50,
+    compare: new Set(),
+    compareMetric: "loss",
+
+    modelsTab: "compare",
+    paretoX: "est_2ply_ms",
+    sort: { key: "vs_gnubg0", dir: -1 },
+    diffA: "",
+    diffB: "",
+
+    stageId: null,
+
+    tool: "train_batch",
+    forms: {}, // tool -> field values
+    extras: {}, // settings carried by a prefill that have no field
+    stage: null, // roadmap step this form was filled from
+    estimate: null,
+    power: null,
+
+    stopping: new Set(),
+    sse: null,
+    retryMs: 1500,
+  };
+
+  function load(key) {
+    try {
+      return localStorage.getItem(key);
+    } catch {
+      return null;
+    }
   }
 
-  async function apiGet(url) {
+  function save(key, value) {
+    try {
+      localStorage.setItem(key, value);
+    } catch {}
+  }
+
+  // ==========================================================================
+  // Vocabulary: one name per thing, used everywhere
+  // ==========================================================================
+
+  const KINDS = {
+    train_batch: "Training",
+    train_prob5: "Training",
+    distill: "Distillation",
+    variance: "Evaluation",
+    label_bank: "Labelling",
+    collect_positions: "Collecting",
+    average_checkpoints: "Averaging",
+    export_bgnv: "Export",
+  };
+  const kindOf = (tool) => KINDS[tool] || "Log only";
+
+  const STATUSES = {
+    running: { label: "Running", tone: "live" },
+    starting: { label: "Starting", tone: "live" },
+    stopping: { label: "Saving", tone: "warn" },
+    queued: { label: "Queued", tone: "idle" },
+    completed: { label: "Done", tone: "good" },
+    interrupted: { label: "Paused", tone: "warn" },
+    stopped: { label: "Stopped", tone: "warn" },
+    cancelled: { label: "Cancelled", tone: "idle" },
+    failed: { label: "Failed", tone: "bad" },
+    killed: { label: "Force-stopped", tone: "bad" },
+    log_only: { label: "Log only", tone: "idle" },
+  };
+
+  const COLLECTIONS = {
+    production: "Production",
+    experimental: "Experimental",
+    working: "Working",
+    small: "Small",
+    recipe: "Recipe",
+    history: "History",
+  };
+
+  const RELATIONS = { warm_start: "Trained further", resume: "Continued", expand: "Widened", expand_width: "Widened", expand_depth: "Deepened", swa: "Averaged", distill: "Distilled" };
+
+  const TRACKS = {
+    "cubeful-money": { name: "Money", long: "money game with cube" },
+    cubeless_prob5: { name: "Match (Prob5)", long: "match play (Prob5)" },
+  };
+
+  const RESUME_NOTES = {
+    exact_state: "Continues exactly where it stopped, with optimizer state and learning rate.",
+    partial_bank: "Continues from the positions labelled so far.",
+    checkpoint_only: "Continues from the saved weights. Optimizer state starts fresh.",
+  };
+
+  // ==========================================================================
+  // Formatting
+  // ==========================================================================
+
+  const capitalize = (s) => (s ? s[0].toUpperCase() + s.slice(1) : "");
+  const count = (n, one, many = `${one}s`) => `${Number(n).toLocaleString("en-US")} ${n === 1 ? one : many}`;
+  const signed = (v, digits = 1) => {
+    const text = Math.abs(v).toFixed(digits);
+    return Number(text) === 0 ? text : `${v > 0 ? "+" : "−"}${text}`;
+  };
+
+  function fmtDuration(seconds) {
+    if (!Number.isFinite(seconds) || seconds < 0) return "—";
+    if (seconds < 1) return "under 1 s";
+    const s = Math.round(seconds);
+    if (s < 60) return `${s} s`;
+    const m = Math.floor(s / 60);
+    if (m < 60) return s % 60 && m < 10 ? `${m} min ${s % 60} s` : `${m} min`;
+    const h = Math.floor(m / 60);
+    if (h < 48) return m % 60 ? `${h} h ${m % 60} min` : `${h} h`;
+    return `${Math.floor(h / 24)} d ${h % 24} h`;
+  }
+
+  function fmtDay(date) {
+    const today = new Date();
+    const days = Math.round((new Date(today.toDateString()) - new Date(date.toDateString())) / 864e5);
+    if (days === 0) return "Today";
+    if (days === 1) return "Yesterday";
+    return date.toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short", ...(date.getFullYear() === today.getFullYear() ? {} : { year: "numeric" }) });
+  }
+
+  const fmtTime = (date) => date.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+  const fmtWhen = (iso) => {
+    if (!iso) return "";
+    const d = new Date(iso);
+    return `${fmtDay(d)}, ${fmtTime(d)}`;
+  };
+
+  const estimateText = (value) => String(value || "").replace(/^~/, "about ");
+
+  /** Turn `code` in server text into <code>. */
+  const rich = (text) => esc(text).replace(/`([^`]+)`/g, "<code>$1</code>");
+
+  function statusHtml(status) {
+    const s = STATUSES[status] || { label: capitalize(String(status || "unknown").replace(/_/g, " ")), tone: "idle" };
+    return `<span class="status status-${s.tone}">${esc(s.label)}</span>`;
+  }
+
+  const statusOf = (run) => {
+    if (run.active && state.stopping.has(run.run_id)) return "stopping";
+    return run.status === "interrupted" && !run.resumable ? "stopped" : run.status;
+  };
+
+  function sideNames(ev) {
+    const parts = (path) => String(path || "unknown").replace(/\.(pt|bin)$/, "").split("/");
+    const name = (p) => (p[p.length - 1].startsWith("gnubg") ? "GNU Backgammon" : p[p.length - 1]);
+    const a = parts(ev.side1);
+    const b = parts(ev.side2);
+    // Two files can share a name in different folders.
+    return name(a) === name(b) ? [a.slice(-2).join("/"), b.slice(-2).join("/")] : [name(a), name(b)];
+  }
+
+  /** What an evaluation showed. The mean is from side 1's point of view. */
+  function verdict(ev) {
+    const [a, b] = sideNames(ev);
+    if (!Number.isFinite(ev.ci_lo) || !Number.isFinite(ev.ci_hi)) return { tone: "idle", text: "No interval recorded", a, b };
+    if (ev.ci_lo > 0) return { tone: "good", text: `${a} is stronger`, a, b };
+    if (ev.ci_hi < 0) return { tone: "good", text: `${b} is stronger`, a, b };
+    return { tone: "idle", text: "No clear difference", a, b };
+  }
+
+  const halfWidth = (ev) => (ev.ci_hi - ev.ci_lo) / 2;
+
+  function resultHtml(run) {
+    const ev = run.latest_eval;
+    if (ev && Number.isFinite(ev.mean_meq)) {
+      const v = verdict(ev);
+      return `<span class="result-value">${signed(ev.mean_meq)}${Number.isFinite(halfWidth(ev)) ? ` ± ${halfWidth(ev).toFixed(1)}` : ""} mEq</span> <span class="muted">${esc(v.text)}</span>`;
+    }
+    if (run.active) return Number.isFinite(run.progress_pct) ? `${run.progress_pct.toFixed(0)}% done` : "—";
+    if (run.resumable) return `<span class="muted">Can resume${Number.isFinite(run.progress_pct) ? ` from ${run.progress_pct.toFixed(0)}%` : ""}</span>`;
+    if (run.cancel_reason) return `<span class="muted">${esc(run.cancel_reason)}</span>`;
+    if (Number.isFinite(run.val_loss)) return `Validation loss ${C.fmtSci(run.val_loss)}`;
+    if (Number.isFinite(run.loss)) return `Loss ${C.fmtSci(run.loss)}`;
+    if (run.tool === "label_bank" && Number.isFinite(run.items)) return count(run.items, "position");
+    if (run.tool === "collect_positions" && Number.isFinite(run.items)) return count(run.items, "game");
+    if (run.tool === "average_checkpoints" && run.total_items) return count(run.total_items, "checkpoint");
+    return "—";
+  }
+
+  const layersOf = (m) => m.hidden_sizes || (String(m.arch_label || "").match(/\d+(?=[,\]])/g) || []).map(Number);
+  const shapeOf = (sizes) => `${sizes.length}L ${sizes.join("·")}`;
+  const nameOfModel = (m) => shapeOf(layersOf(m));
+  const modelAt = (path) => state.models.find((m) => m.path === path);
+  const collectionOf = (m) => COLLECTIONS[m.category] || capitalize(m.category);
+
+  // ==========================================================================
+  // Feedback: toasts, confirmation, clipboard
+  // ==========================================================================
+
+  function toast(message, tone = "info") {
+    const el = document.createElement("div");
+    el.className = `toast toast-${tone}`;
+    el.innerHTML = `<span>${esc(message)}</span><button type="button" aria-label="Dismiss">×</button>`;
+    el.querySelector("button").addEventListener("click", () => el.remove());
+    $("toasts").appendChild(el);
+    // Errors stay until dismissed, so nobody misses why a job did not start.
+    if (tone !== "bad") setTimeout(() => el.remove(), 5000);
+  }
+
+  function confirmAction({ title, message, notice, command, action, danger = false }) {
+    const dlg = $("confirm");
+    if (dlg.open) return Promise.resolve(false); // a second click must not confirm twice
+    $("confirm-title").textContent = title;
+    $("confirm-message").textContent = message;
+    $("confirm-notice").textContent = notice || "";
+    $("confirm-notice").hidden = !notice;
+    $("confirm-command").textContent = command || "";
+    $("confirm-command").hidden = !command;
+    $("confirm-ok").textContent = action;
+    $("confirm-ok").className = `btn ${danger ? "btn-danger" : "btn-primary"}`;
+    dlg.returnValue = "cancel";
+    dlg.showModal();
+    (danger ? $("confirm-cancel") : $("confirm-ok")).focus();
+    return new Promise((resolve) => dlg.addEventListener("close", () => resolve(dlg.returnValue === "ok"), { once: true }));
+  }
+
+  async function copy(text, what) {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast(`${what} copied`);
+    } catch {
+      toast("Could not copy. Select the text and press ⌘C.", "bad");
+    }
+  }
+
+  // ==========================================================================
+  // API
+  // ==========================================================================
+
+  async function get(url) {
     const res = await fetch(url, { headers: { Accept: "application/json" } });
     if (!res.ok) {
-      const txt = await res.text().catch(() => res.statusText);
-      throw new Error(`GET ${url} failed (${res.status}): ${txt}`);
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.error || `The server answered ${res.status} for ${url}`);
     }
     return res.json();
   }
 
-  async function apiPost(url, body) {
-    const res = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Accept: "application/json" },
-      body: JSON.stringify(body || {}),
-    });
-    const data = await res.json().catch(() => ({ ok: false, error: res.statusText }));
-    if (!res.ok && data.ok !== false) {
-      data.ok = false;
-      data.error = data.error || `HTTP ${res.status}`;
-    }
-    return { status: res.status, data };
+  async function post(url, body = {}) {
+    const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const data = await res.json().catch(() => ({ ok: false, error: `The server answered ${res.status}` }));
+    if (!res.ok && data.ok !== false) return { ...data, ok: false, error: data.error || `The server answered ${res.status}` };
+    return data;
   }
 
-  function copyText(text, label = "Copied to clipboard") {
-    if (!text) return;
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(
-        () => toast(label, "ok"),
-        () => fallbackCopy(text, label)
-      );
-    } else {
-      fallbackCopy(text, label);
-    }
-  }
+  let loadToken = 0;
 
-  function fallbackCopy(text, label) {
-    const ta = document.createElement("textarea");
-    ta.value = text;
-    ta.style.position = "fixed";
-    ta.style.opacity = "0";
-    document.body.appendChild(ta);
-    ta.select();
+  async function refresh({ recheck = false } = {}) {
+    const token = ++loadToken;
     try {
-      document.execCommand("copy");
-      toast(label, "ok");
-    } catch {
-      toast("Copy failed — select and copy manually", "warn");
-    }
-    ta.remove();
-  }
-
-  function fmtDuration(seconds) {
-    if (seconds === null || seconds === undefined || !Number.isFinite(seconds) || seconds < 0) return "—";
-    const s = Math.round(seconds);
-    if (s < 60) return `${s}s`;
-    const m = Math.floor(s / 60);
-    const remS = s % 60;
-    if (m < 60) return `${m}m ${String(remS).padStart(2, "0")}s`;
-    const h = Math.floor(m / 60);
-    const remM = m % 60;
-    return `${h}h ${String(remM).padStart(2, "0")}m`;
-  }
-
-  function fmtMeq(val, ci = null) {
-    if (val === null || val === undefined || !Number.isFinite(val)) return "—";
-    const sign = val >= 0 ? "+" : "";
-    const base = `${sign}${val.toFixed(1)}`;
-    if (Array.isArray(ci) && ci.length === 2 && Number.isFinite(ci[0]) && Number.isFinite(ci[1])) {
-      const half = ((ci[1] - ci[0]) / 2).toFixed(1);
-      return `${base} ±${half}`;
-    }
-    return base;
-  }
-
-  function fmtL2Class(verdict) {
-    const v = String(verdict || "").toLowerCase();
-    if (v === "green" || v === "fit" || v === "ok") return { cls: "emerald", bar: "fit", label: "L2 Fit" };
-    if (v === "amber" || v === "tight" || v === "warn") return { cls: "amber", bar: "tight", label: "Tight" };
-    if (v === "red" || v === "spill" || v === "overflow") return { cls: "rose", bar: "spill", label: "L2 Spill" };
-    return { cls: "", bar: "fit", label: verdict || "—" };
-  }
-
-  function statusBadgeClass(status) {
-    switch (String(status || "").toLowerCase()) {
-      case "running":
-        return "cyan";
-      case "completed":
-        return "emerald";
-      case "stopping":
-      case "interrupted":
-      case "gated":
-      case "stopped":
-        return "amber";
-      case "failed":
-      case "killed":
-        return "rose";
-      default:
-        return "";
-    }
-  }
-
-  function resumeKindBadge(kind) {
-    switch (String(kind || "").toLowerCase()) {
-      case "exact_state":
-        return { cls: "emerald", text: "Adam + LR preserved", short: "Adam+LR" };
-      case "partial_bank":
-        return { cls: "cyan", text: "Partial ExIt bank preserved", short: "Partial Bank" };
-      case "checkpoint_only":
-        return { cls: "amber", text: "Weights checkpoint", short: "Weights" };
-      default:
-        return { cls: "emerald", text: "Resumable", short: "Resumable" };
-    }
-  }
-
-  function openConfirmModal({ title, message, cli, confirmLabel = "Confirm", confirmClass = "btn-emerald", onConfirm }) {
-    $("modal-title").textContent = title;
-    $("modal-message").textContent = message;
-    const cliEl = $("modal-cli");
-    if (cli) {
-      cliEl.textContent = cli;
-      cliEl.style.display = "block";
-    } else {
-      cliEl.style.display = "none";
-    }
-    const btn = $("modal-confirm-btn");
-    btn.textContent = confirmLabel;
-    btn.className = `btn ${confirmClass}`;
-    state.pendingConfirmFn = onConfirm;
-    $("confirm-modal").classList.add("open");
-  }
-
-  function closeConfirmModal() {
-    $("confirm-modal").classList.remove("open");
-    state.pendingConfirmFn = null;
-  }
-
-  // --------------------------------------------------------------------------
-  // Initial Data Loading & Refresh
-  // --------------------------------------------------------------------------
-
-  async function loadAllData() {
-    try {
-      const [sys, mods, pipe, runsRes, lineage] = await Promise.all([
-        apiGet("/api/system"),
-        apiGet("/api/models"),
-        apiGet("/api/pipeline"),
-        apiGet("/api/runs"),
-        apiGet("/api/lineage"),
+      const [system, models, pipeline, runs, lineage] = await Promise.all([
+        get(`/api/system${recheck ? "?refresh=1" : ""}`),
+        get("/api/models"),
+        get("/api/pipeline"),
+        get("/api/runs"),
+        get("/api/lineage"),
       ]);
-
-      state.system = sys;
-      state.models = (mods && mods.models) || [];
-      state.modelsSummary = (mods && mods.summary) || null;
-      state.pipeline = pipe;
-      state.runs = (runsRes && runsRes.runs) || [];
-      state.activeJob = (runsRes && runsRes.active_job) || null;
+      if (token !== loadToken) return; // a newer refresh is on its way
+      state.system = system;
+      state.models = models.models || [];
+      state.pipeline = pipeline;
+      state.runs = (runs.runs || []).slice().sort((a, b) => String(b.started_at || "").localeCompare(String(a.started_at || "")));
       state.lineage = lineage;
-
-      // Update badges
-      $("badge-models").textContent = String(state.models.length);
-      $("badge-runs").textContent = String(state.runs.length);
-
-      // Select focused run for Command Center
-      if (state.activeJob && state.activeJob.run_id) {
-        state.selectedRunId = state.activeJob.run_id;
-      } else if (!state.selectedRunId || !state.runs.some((r) => r.run_id === state.selectedRunId)) {
-        state.selectedRunId = state.runs.length ? state.runs[0].run_id : null;
-      }
-
-      // Auto-seed overlay selection with up to 3 runs
-      if (state.overlayRunIds.size === 0 && state.runs.length) {
-        state.runs
-          .filter((r) => r.status !== "log_only")
-          .slice(0, 3)
-          .forEach((r) => state.overlayRunIds.add(r.run_id));
-      }
-
-      // Populate checkpoint dropdowns once models arrive
-      populateModelSelects();
-
-      // Default Diff Model A & B (prefer 5L experimental vs 4L prod)
-      if (!state.diffModelA && state.models.length >= 2) {
-        const exp5l = state.models.find((m) => m.name.includes("cubeful_money_768_768"));
-        const prod4l = state.models.find((m) => m.category === "production" && m.name.includes("cubeful_money_512_512_256_256"));
-        state.diffModelA = (exp5l || state.models[0]).path;
-        state.diffModelB = (prod4l || state.models[1]).path;
-        $("diff-select-a").value = state.diffModelA;
-        $("diff-select-b").value = state.diffModelB;
-      }
-
-      renderTopRibbon();
-      renderSystemTab();
-      renderPipelineTab();
-      renderModelsTab();
-      renderHistoryTable();
-
-      // Load focused run detail, advisor, diff, estimate & power in parallel
-      await Promise.all([
-        loadSelectedRunDetail(),
-        loadAdvisor(),
-        state.diffModelA && state.diffModelB ? loadModelDiff() : Promise.resolve(),
-      ]);
-
-      scheduleEstimate(0);
-      schedulePower(0);
-      renderOverlayChart();
-      renderLineage();
+      state.loaded = true;
+      state.runCache.clear();
+      for (const id of state.stopping) if (!state.runs.some((r) => r.run_id === id && r.active)) state.stopping.delete(id);
+      if (!modelAt(state.diffA) || !modelAt(state.diffB)) pickDefaultModels();
+      $("load-error").hidden = true;
+      renderShell();
+      renderView();
+      loadAdvisor();
+      loadReservation();
     } catch (err) {
-      console.error(err);
-      toast(`Failed to load dashboard state: ${err.message}`, "err");
-    }
-  }
-
-  async function loadSelectedRunDetail() {
-    populateRunSelector();
-    if (!state.selectedRunId) {
-      state.runDetail = null;
-      state.logLines = [];
-      renderCommandCenter();
-      return;
-    }
-    try {
-      const detail = await apiGet(`/api/runs/${encodeURIComponent(state.selectedRunId)}`);
-      state.runDetail = detail;
-      state.runCache.set(state.selectedRunId, detail);
-      state.logLines = Array.isArray(detail.log_tail) ? [...detail.log_tail] : [];
-      renderCommandCenter();
-    } catch (err) {
-      console.warn("Failed to load run detail:", err);
-      state.runDetail = null;
-      renderCommandCenter();
+      if (token !== loadToken) return;
+      $("load-error").innerHTML = `<strong>Could not load the dashboard data.</strong> ${esc(err.message)}. Check that <code>tools/training_dashboard.py</code> is still running. <button type="button" class="btn btn-small" data-action="refresh">Try again</button>`;
+      $("load-error").hidden = false;
     }
   }
 
   async function loadAdvisor() {
     try {
-      const q = new URLSearchParams({ track: state.track });
-      if (state.selectedRunId) q.set("run_id", state.selectedRunId);
-      state.advisor = await apiGet(`/api/advisor?${q.toString()}`);
-      renderAdvisorViews();
-    } catch (err) {
-      console.warn("Failed to load advisor:", err);
+      state.advisor = await get(`/api/advisor?${new URLSearchParams({ track: state.track })}`);
+    } catch {
+      state.advisor = { items: [], failed: true };
     }
+    if (state.view === "overview") renderSuggestions();
   }
 
-  // --------------------------------------------------------------------------
-  // Top Ribbon & Hardware Readiness
-  // --------------------------------------------------------------------------
+  /** Other repositories reserve this Mac too, so read the queue again whenever it matters. */
+  async function loadReservation() {
+    const before = reservationText();
+    try {
+      state.reservation = await get("/api/reservation");
+    } catch {
+      state.reservation = { ok: false, active: null };
+    }
+    if (!state.loaded || reservationText() === before) return;
+    if (state.view === "overview") renderReservation();
+    if (state.view === "new") renderSummary();
+  }
 
-  function renderTopRibbon() {
+  function reservationText() {
+    const r = state.reservation;
+    if (!r) return "";
+    if (!r.ok) return "The shared-Mac reservation could not be read. Check that no other repository is using this Mac.";
+    if (!r.active) return "";
+    const since = r.active.started_utc ? ` since ${fmtWhen(r.active.started_utc).replace(/^(Today|Yesterday)/, (d) => d.toLowerCase())}` : "";
+    return `This Mac is reserved by ${r.active.owner} for ${r.active.run_id}${since}. Start a heavy job only if it belongs to that reservation.`;
+  }
+
+  const reservationHtml = () => {
+    const text = reservationText();
+    return text ? `<p class="notice">${esc(text)}</p>` : "";
+  };
+
+  function renderReservation() {
+    $("overview-reservation").innerHTML = reservationHtml();
+  }
+
+  async function runDetail(id) {
+    if (!state.runCache.has(id)) state.runCache.set(id, await get(`/api/runs/${encodeURIComponent(id)}`));
+    return state.runCache.get(id);
+  }
+
+  function pickDefaultModels() {
+    const rated = (cat) =>
+      state.models
+        .filter((m) => m.category === cat && String(m.track).includes("cubeful") && Number.isFinite(m.benchmarks.vs_gnubg0_meq))
+        .sort((a, b) => b.benchmarks.vs_gnubg0_meq - a.benchmarks.vs_gnubg0_meq)[0];
+    const a = rated("experimental") || state.models[0];
+    const b = rated("production") || state.models[1];
+    state.diffA = a ? a.path : "";
+    state.diffB = b ? b.path : "";
+  }
+
+  // ==========================================================================
+  // Job actions: every one that starts or stops work asks first
+  // ==========================================================================
+
+  async function startJob(payload) {
+    const res = await post("/api/jobs/start", payload).catch((err) => ({ ok: false, error: err.message }));
+    if (!res.ok) {
+      toast(res.error || "The job did not start.", "bad");
+      return;
+    }
+    toast(res.status === "queued" ? `${res.run_id} is queued` : `${res.run_id} started`, "good");
+    await refresh();
+    location.hash = `#runs/${encodeURIComponent(res.run_id)}`;
+  }
+
+  async function pauseRun(id) {
+    const ok = await confirmAction({
+      title: "Save and pause this run?",
+      message: `${id} finishes its current step, saves a checkpoint and stops. You can resume it later.`,
+      action: "Save and pause",
+    });
+    if (!ok) return;
+    const res = await post(`/api/jobs/${encodeURIComponent(id)}/stop`).catch((err) => ({ ok: false, error: err.message }));
+    if (!res.ok) {
+      toast(res.error || "The run could not be paused.", "bad");
+      return;
+    }
+    state.stopping.add(id);
+    toast(`Saving ${id}. This can take up to ${res.timeout_s || 20} seconds.`);
+    renderShell();
+    renderView();
+  }
+
+  async function forceStop(id) {
+    const ok = await confirmAction({
+      title: "Force this run to stop?",
+      message: `${id} stops at once without saving. Everything since its last autosave is lost.`,
+      action: "Force stop",
+      danger: true,
+    });
+    if (!ok) return;
+    const res = await post(`/api/jobs/${encodeURIComponent(id)}/stop?force=1`, { force: true }).catch((err) => ({ ok: false, error: err.message }));
+    if (res.ok) toast(`${id} was force-stopped`);
+    else toast(res.error || "The run could not be stopped.", "bad");
+    refresh();
+  }
+
+  async function cancelQueued(id) {
+    const ok = await confirmAction({ title: "Cancel this queued run?", message: `${id} is removed from the queue, along with any job that waits for it.`, action: "Cancel run", danger: true });
+    if (!ok) return;
+    const res = await post(`/api/jobs/${encodeURIComponent(id)}/stop`).catch((err) => ({ ok: false, error: err.message }));
+    if (res.ok) toast(`${id} was cancelled`);
+    else toast(res.error || "The run could not be cancelled.", "bad");
+    refresh();
+  }
+
+  async function resumeRun(id) {
+    await loadReservation();
+    const run = state.runs.find((r) => r.run_id === id) || {};
+    const ok = await confirmAction({
+      title: "Resume this run?",
+      message: `${id}: ${RESUME_NOTES[run.resume_kind] || "Continues from its saved state."}`,
+      notice: reservationText(),
+      command: run.resume_command,
+      action: "Resume run",
+    });
+    if (!ok) return;
+    const res = await post(`/api/jobs/${encodeURIComponent(id)}/resume`).catch((err) => ({ ok: false, error: err.message }));
+    if (!res.ok) {
+      toast(res.error || "The run could not be resumed.", "bad");
+      return;
+    }
+    toast(`Resumed as ${res.run_id}`, "good");
+    await refresh();
+    location.hash = `#runs/${encodeURIComponent(res.run_id)}`;
+  }
+
+  // ==========================================================================
+  // Routing
+  // ==========================================================================
+
+  const VIEWS = ["overview", "runs", "models", "roadmap", "new", "system"];
+
+  function route() {
+    const [name, ...rest] = location.hash.slice(1).split("/");
+    const id = decodeURIComponent(rest.join("/"));
+    const view = name === "runs" && id ? "run" : VIEWS.includes(name) ? name : "overview";
+    const changed = view !== state.view || (view === "run" && id !== state.runId);
+    state.view = view;
+    if (view === "run" && id !== state.runId) {
+      state.runId = id;
+      state.run = null;
+      state.log = [];
+      $("log-filter").value = "";
+    }
+    if (view === "models" && ["compare", "lineage", "reference"].includes(id)) state.modelsTab = id;
+
+    document.querySelectorAll(".view").forEach((el) => el.classList.toggle("active", el.id === `view-${view}`));
+    document.querySelectorAll(".sidebar [data-view]").forEach((a) => {
+      if (a.dataset.view === (view === "run" ? "runs" : view)) a.setAttribute("aria-current", "page");
+      else a.removeAttribute("aria-current");
+    });
+    const heading = { overview: "Overview", runs: "Runs", run: state.runId, models: "Models", roadmap: "Roadmap", new: "New run", system: "System" }[view];
+    document.title = `${heading} · PureTD Control Room`;
+    C.hideTooltip();
+    if (changed) window.scrollTo(0, 0);
+    if (view === "run") loadRun();
+    if (state.loaded) renderView();
+    if (state.loaded && (view === "overview" || view === "new")) loadReservation();
+  }
+
+  function renderView() {
+    ({
+      overview: renderOverview,
+      runs: renderRuns,
+      run: loadRun,
+      models: renderModels,
+      roadmap: renderRoadmapView,
+      new: renderNew,
+      system: renderSystem,
+    })[state.view]();
+  }
+
+  // ==========================================================================
+  // Sidebar
+  // ==========================================================================
+
+  const activeRuns = () => state.runs.filter((r) => r.active);
+
+  function renderShell() {
+    const active = activeRuns();
+    $("nav-runs").textContent = active.length ? `${active.length} running` : "";
+    const checks = Object.values((state.system && state.system.checks) || {});
+    const missing = checks.filter((c) => !c.ok).length;
+    $("nav-system").textContent = missing ? `${missing} missing` : "";
+
+    const job = active[0];
+    const side = $("side-job");
+    side.hidden = !job;
+    if (job) {
+      side.href = `#runs/${encodeURIComponent(job.run_id)}`;
+      const pct = Number.isFinite(job.progress_pct) ? job.progress_pct : 0;
+      side.innerHTML = `<b>${esc(kindOf(job.tool))} · ${pct.toFixed(0)}%</b><span>${esc(job.run_id)}</span><i style="width:${pct}%"></i>`;
+    }
     const sys = state.system;
-    if (sys) {
-      const branch = sys.git_branch || "main";
-      const commit = sys.git_commit ? ` @ ${sys.git_commit.slice(0, 7)}` : "";
-      $("repo-branch-pill").textContent = `${branch}${commit}`;
+    $("repo-label").textContent = sys && sys.git_commit !== "unknown" ? `${sys.git_branch || "main"}${sys.git_commit ? ` at ${sys.git_commit.slice(0, 7)}` : ""}` : "";
 
-      const checks = sys.checks || {};
-      const setPill = (id, ok, txt) => {
-        const el = $(id);
-        if (!el) return;
-        el.textContent = txt;
-        el.className = `hw-pill ${ok ? "ok" : "missing"}`;
-      };
-      const l2Bud = sys.l2_budget_mb || 16.0;
-      setPill("pill-l2", true, `L2 ${l2Bud.toFixed(0)}MB`);
-      setPill("pill-neon", Boolean(checks.libpuretd_neon && checks.libpuretd_neon.ok), checks.libpuretd_neon && checks.libpuretd_neon.ok ? "NEON OK" : "NEON ✕");
-      setPill("pill-mlx", Boolean(checks.mlx && checks.mlx.ok), checks.mlx && checks.mlx.ok ? "MLX GPU" : "MLX ✕");
-    }
-
-    const job = state.activeJob;
-    const pill = $("active-job-pill");
-    const dot = $("job-pill-dot");
-    const stageEl = $("job-pill-stage");
-    const statEl = $("job-pill-stat");
-    const stopBtn = $("ribbon-stop-btn");
-    const forceBtn = $("ribbon-force-btn");
-
-    if (job && job.active) {
-      const isStopping = job.status === "stopping" || state.stoppingRunId === job.run_id;
-      pill.classList.add("running");
-      dot.className = `status-dot ${isStopping ? "warn" : "live"}`;
-      stageEl.textContent = job.stage_id || job.tool || job.run_id;
-      if (isStopping) {
-        statEl.textContent = "Flushing interrupt checkpoint…";
-        stopBtn.innerHTML = `<span class="spinner"></span> Saving checkpoint…`;
-        stopBtn.disabled = true;
-        stopBtn.style.display = "inline-flex";
-        forceBtn.style.display = "inline-flex";
-      } else {
-        const parts = [];
-        if (Number.isFinite(job.ep_per_sec) && job.ep_per_sec > 0) parts.push(`${C.fmtCompact(job.ep_per_sec)} ep/s`);
-        if (Number.isFinite(job.progress_pct)) parts.push(`${job.progress_pct.toFixed(1)}%`);
-        if (Number.isFinite(job.elapsed_s)) parts.push(fmtDuration(job.elapsed_s));
-        if (Number.isFinite(job.eta_s) && job.eta_s > 0) parts.push(`ETA ${fmtDuration(job.eta_s)}`);
-        statEl.textContent = parts.join(" · ") || "Running…";
-        stopBtn.textContent = "Save & Pause";
-        stopBtn.disabled = false;
-        stopBtn.style.display = "inline-flex";
-        forceBtn.style.display = "none";
-      }
-    } else {
-      state.stoppingRunId = null;
-      pill.classList.remove("running");
-      dot.className = "status-dot";
-      stageEl.textContent = "Idle — No Active Job";
-      statEl.textContent = state.runs.length ? `Latest: ${state.runs[0].run_id}` : "Ready on M4 Pro";
-      stopBtn.textContent = "Save & Pause";
-      stopBtn.disabled = false;
-      stopBtn.style.display = "none";
-      forceBtn.style.display = "none";
-    }
-  }
-
-  // --------------------------------------------------------------------------
-  // Tab 1 — Command Center (Live Status & Progress)
-  // --------------------------------------------------------------------------
-
-  function populateRunSelector() {
-    const sel = $("command-run-select");
-    if (!sel) return;
-    if (!state.runs.length) {
-      sel.innerHTML = `<option value="">No recorded runs yet</option>`;
-      return;
-    }
-    sel.innerHTML = state.runs
-      .map((r) => {
-        const tag = r.active ? "● LIVE " : "";
-        const label = `${tag}${r.run_id} (${r.tool}${r.arch_label ? " · " + r.arch_label : ""}) [${r.status}]`;
-        return `<option value="${esc(r.run_id)}" ${r.run_id === state.selectedRunId ? "selected" : ""}>${esc(label)}</option>`;
-      })
-      .join("");
-  }
-
-  function renderCommandCenter() {
-    const hasActive = Boolean(state.activeJob && state.activeJob.active);
-    const hero = $("idle-hero");
-    const heroResumeBtn = $("hero-resume-btn");
-    if (hero) {
-      hero.style.display = hasActive ? "none" : "flex";
-      if (!hasActive) {
-        const resumableRun = state.runs.find((r) => r.resumable && !r.active);
-        const latest = state.runs[0];
-        if (resumableRun && heroResumeBtn) {
-          heroResumeBtn.style.display = "inline-flex";
-          heroResumeBtn.textContent = `Resume ${resumableRun.run_id}`;
-          heroResumeBtn.dataset.resumeId = resumableRun.run_id;
-        } else if (heroResumeBtn) {
-          heroResumeBtn.style.display = "none";
-        }
-        if (latest) {
-          $("idle-hero-title").textContent = `Idle — Latest Run: ${latest.run_id} (${latest.status})`;
-          $("idle-hero-desc").textContent = resumableRun && resumableRun.resume_note
-            ? `${resumableRun.resume_note}. One-click resume restores exact progress without losing work.`
-            : `Showing telemetry for ${latest.tool}${latest.arch_label ? " " + latest.arch_label : ""}. Launch the next Grandmaster phase or open the Run Composer to steer training.`;
-        } else {
-          $("idle-hero-title").textContent = "Control Room Ready — Apple Silicon M4 Pro";
-          $("idle-hero-desc").textContent = "No training runs recorded in runs/ yet. Start Phase 0 (5L→4L DAgger + Polish), run the Rust ExIt 2-ply/VR labeler, or craft a custom run in the Composer.";
-        }
-      }
-    }
-
-    const run = (state.runDetail && state.runDetail.run) || state.runs.find((r) => r.run_id === state.selectedRunId) || null;
-    const series = (state.runDetail && state.runDetail.series) || [];
-
-    // Status header badges
-    const statusBadge = $("cmd-run-status-badge");
-    const archBadge = $("cmd-run-arch-badge");
-    const resumedBadge = $("cmd-resumed-from-badge");
-    const cmdStop = $("cmd-stop-btn");
-    const cmdForce = $("cmd-force-btn");
-    const metaEl = $("cmd-run-meta");
-    const resumeBanner = $("cmd-resume-banner");
-
-    if (run) {
-      const isStopping = run.active && (run.status === "stopping" || state.stoppingRunId === run.run_id);
-      statusBadge.textContent = isStopping ? "stopping" : run.status || "—";
-      statusBadge.className = `badge ${statusBadgeClass(isStopping ? "stopping" : run.status)}`;
-      if (run.arch_label) {
-        archBadge.textContent = run.arch_label;
-        archBadge.style.display = "inline-flex";
-      } else {
-        archBadge.style.display = "none";
-      }
-      if (run.resumed_from) {
-        resumedBadge.textContent = `resumed ← ${run.resumed_from}`;
-        resumedBadge.style.display = "inline-flex";
-      } else {
-        resumedBadge.style.display = "none";
-      }
-      metaEl.textContent = [run.started_at ? `started ${run.started_at.replace("T", " ").slice(0, 19)}` : "", run.save_path ? `→ ${run.save_path}` : ""]
-        .filter(Boolean)
-        .join(" · ");
-
-      if (run.active) {
-        if (isStopping) {
-          cmdStop.innerHTML = `<span class="spinner"></span> Saving checkpoint…`;
-          cmdStop.disabled = true;
-          cmdStop.style.display = "inline-flex";
-          cmdForce.style.display = "inline-flex";
-        } else {
-          cmdStop.textContent = "Save & Pause";
-          cmdStop.disabled = false;
-          cmdStop.style.display = "inline-flex";
-          cmdForce.style.display = "none";
-        }
-      } else {
-        cmdStop.textContent = "Save & Pause";
-        cmdStop.disabled = false;
-        cmdStop.style.display = "none";
-        cmdForce.style.display = "none";
-      }
-
-      if (run.resumable && !run.active && resumeBanner) {
-        const rk = resumeKindBadge(run.resume_kind);
-        $("cmd-resume-title").textContent = `${run.run_id} (${run.status}) — Ready for Seamless Resume`;
-        const rb = $("cmd-resume-badge");
-        rb.textContent = rk.text;
-        rb.className = `badge ${rk.cls}`;
-        const fallbackNote = Number.isFinite(run.episodes_done)
-          ? `Saved at ${C.fmtCompact(run.episodes_done)} eps${Number.isFinite(run.episodes_remaining) ? ` (${C.fmtCompact(run.episodes_remaining)} remaining)` : ""}`
-          : run.resume_state_path || "Saved state ready";
-        $("cmd-resume-note").textContent = run.resume_note || fallbackNote;
-        $("cmd-resume-btn").dataset.resumeId = run.run_id;
-        $("cmd-resume-copy-btn").dataset.resumeCmd = run.resume_command || "";
-        $("cmd-resume-copy-btn").style.display = run.resume_command ? "inline-flex" : "none";
-        resumeBanner.style.display = "flex";
-      } else if (resumeBanner) {
-        resumeBanner.style.display = "none";
-      }
-    } else {
-      statusBadge.textContent = "idle";
-      statusBadge.className = "badge";
-      archBadge.style.display = "none";
-      if (resumedBadge) resumedBadge.style.display = "none";
-      metaEl.textContent = "";
-      cmdStop.style.display = "none";
-      cmdForce.style.display = "none";
-      if (resumeBanner) resumeBanner.style.display = "none";
-    }
-
-    // KPI Cards
-    $("kpi-tool-badge").textContent = run ? run.tool || "—" : "—";
-    $("kpi-stage").textContent = run ? run.stage_id || run.tool || run.run_id : "No Active Run";
-    $("kpi-device").textContent = run ? `device: ${run.device || "auto"}` : "device: M4 Pro";
-    $("kpi-elapsed").textContent = run ? fmtDuration(run.elapsed_s) : "00:00";
-
-    const pct = run && Number.isFinite(run.progress_pct) ? Math.max(0, Math.min(100, run.progress_pct)) : 0;
-    $("kpi-pct").textContent = run ? `${pct.toFixed(1)}%` : "0%";
-    const pb = $("kpi-progress-bar");
-    pb.style.width = `${pct}%`;
-    pb.className = `progress-fill ${run && run.status === "completed" ? "emerald" : run && run.status === "failed" ? "rose" : ""}`;
-
-    if (run && Number.isFinite(run.episodes) && run.episodes > 0) {
-      $("kpi-episodes").textContent = `${C.fmtCompact(run.episodes)} / ${run.total_episodes ? C.fmtCompact(run.total_episodes) : "?"}`;
-    } else if (run && Number.isFinite(run.items) && run.items > 0) {
-      $("kpi-episodes").textContent = `${C.fmtCompact(run.items)} / ${run.total_items ? C.fmtCompact(run.total_items) : "?"}`;
-    } else {
-      $("kpi-episodes").textContent = "—";
-    }
-
-    $("kpi-round").textContent =
-      run && run.current_round != null
-        ? `Round ${run.current_round}${run.total_rounds ? "/" + run.total_rounds : ""}`
-        : run && run.phase
-          ? `Phase: ${run.phase}`
-          : "Round —";
-    $("kpi-eta").textContent = run && Number.isFinite(run.eta_s) && run.eta_s > 0 ? `ETA ${fmtDuration(run.eta_s)}` : run && run.status === "completed" ? "Completed" : "ETA —";
-
-    // Throughput
-    $("kpi-backend").textContent = run && run.collector_backend ? run.collector_backend : "neon";
-    $("kpi-backend").className = `badge ${run && run.collector_backend === "python" ? "rose" : "cyan"}`;
-    const rateUnit = run && run.tool === "label_bank" ? "pos/s" : "ep/s";
-    $("kpi-eps").textContent = run && Number.isFinite(run.ep_per_sec) && run.ep_per_sec > 0 ? `${C.fmtCompact(run.ep_per_sec)} ${rateUnit}` : "—";
-    $("kpi-pool").textContent = run && Number.isFinite(run.pool_size) ? `Pool ${C.fmtCompact(run.pool_size)}` : "Pool —";
-    $("kpi-gamelen").textContent = run && Number.isFinite(run.avg_game_len) ? `Len ${run.avg_game_len.toFixed(1)}` : "Len —";
-
-    // Loss & LR
-    $("kpi-loss").textContent = run && Number.isFinite(run.loss) ? C.fmtSci(run.loss) : "—";
-    $("kpi-val-loss").textContent = run && Number.isFinite(run.val_loss) ? `val ${C.fmtSci(run.val_loss)}` : "";
-    $("kpi-lr").textContent = run && Number.isFinite(run.lr) ? C.fmtSci(run.lr) : "—";
-    $("kpi-overlong").textContent =
-      run && Number.isFinite(run.discarded_overlong) && run.discarded_overlong > 0 ? `overlong: ${run.discarded_overlong}` : "";
-
-    // Bottleneck Split
-    const cs = run && Number.isFinite(run.collect_s) ? run.collect_s : null;
-    const ts = run && Number.isFinite(run.train_s) ? run.train_s : null;
-    let cPct = run && Number.isFinite(run.collect_pct) ? run.collect_pct : null;
-    if (cPct === null && cs !== null && ts !== null && cs + ts > 0) {
-      cPct = (cs / (cs + ts)) * 100;
-    }
-    if (cPct !== null) {
-      const clamped = Math.max(0, Math.min(100, cPct));
-      const tPct = 100 - clamped;
-      $("kpi-collect-pct").textContent = `${clamped.toFixed(0)}% / ${tPct.toFixed(0)}%`;
-      $("bn-bar-collect").style.width = `${clamped}%`;
-      $("bn-bar-train").style.width = `${tPct}%`;
-      $("kpi-bottleneck-label").textContent = clamped >= 65 ? "CPU Collect Bound" : clamped <= 35 ? "GPU Train Bound" : "Balanced";
-      $("kpi-collect-s").textContent = cs !== null ? `NEON ${cs.toFixed(2)}s` : `NEON ${clamped.toFixed(0)}%`;
-      $("kpi-train-s").textContent = ts !== null ? `MLX ${ts.toFixed(2)}s` : `MLX ${tPct.toFixed(0)}%`;
-    } else {
-      $("kpi-collect-pct").textContent = "—";
-      $("bn-bar-collect").style.width = "50%";
-      $("bn-bar-train").style.width = "50%";
-      $("kpi-bottleneck-label").textContent = "—";
-      $("kpi-collect-s").textContent = "NEON —";
-      $("kpi-train-s").textContent = "MLX —";
-    }
-
-    // Charts (only draw SVG if Command tab is visible)
-    if (state.activeTab === "command") {
-      renderCommandCharts(series);
-    }
-
-    // Checkpoints & Evals sidebar
-    renderRunArtifacts();
-
-    // Terminal log viewer
-    renderLogTerminal();
-  }
-
-  function renderCommandCharts(series) {
-    const useLog = Boolean($("chk-loss-log") && $("chk-loss-log").checked);
-    const secMode = ($("throughput-secondary-mode") && $("throughput-secondary-mode").value) || "pool_size";
-
-    const xAcc = (d, i) => (Number.isFinite(d.episodes) && d.episodes > 0 ? d.episodes : Number.isFinite(d.round) ? d.round : Number.isFinite(d.epoch) ? d.epoch : i + 1);
-    const xLabelFn = (d, i) => {
-      if (Number.isFinite(d.round)) return `Round ${d.round}${d.episodes ? " · " + C.fmtCompact(d.episodes) + " eps" : ""}`;
-      if (Number.isFinite(d.epoch)) return `Epoch ${d.epoch}`;
-      return `Step ${i + 1}`;
-    };
-
-    C.renderDualLineChart($("chart-loss-lr"), {
-      data: series,
-      height: 240,
-      xAccessor: xAcc,
-      tooltipTitle: xLabelFn,
-      leftSeries: { label: "Train Loss", accessor: (d) => d.loss, color: C.PALETTE.cyan, format: C.fmtSci, logScale: useLog },
-      leftSecondary: { label: "Val Loss", accessor: (d) => d.val_loss, color: C.PALETTE.emerald, format: C.fmtSci },
-      rightSeries: { label: "Learning Rate", accessor: (d) => d.lr, color: C.PALETTE.amber, format: C.fmtSci, dashed: true, logScale: true },
-      extraTooltipRows: (d) => (Number.isFinite(d.ep_per_sec) ? [{ label: "Throughput", value: `${C.fmtCompact(d.ep_per_sec)} ep/s` }] : []),
-    });
-
-    C.renderDualLineChart($("chart-throughput"), {
-      data: series,
-      height: 215,
-      xAccessor: xAcc,
-      tooltipTitle: xLabelFn,
-      leftSeries: { label: "Throughput (ep/s)", accessor: (d) => d.ep_per_sec, color: C.PALETTE.emerald, format: (v) => `${C.fmtCompact(v)} ep/s`, zeroFloor: true },
-      rightSeries:
-        secMode === "avg_game_len"
-          ? { label: "Avg Game Len", accessor: (d) => d.avg_game_len, color: C.PALETTE.violet, format: (v) => `${Number(v).toFixed(1)} ply` }
-          : { label: "Pool Size", accessor: (d) => d.pool_size, color: C.PALETTE.violet, format: C.fmtCompact },
-    });
-
-    C.renderStackedBarChart($("chart-collect-train"), {
-      data: series,
-      height: 215,
+    document.querySelectorAll("[data-track-switch]").forEach((slot) => {
+      slot.innerHTML = `<div class="segmented" role="group" aria-label="Game">${Object.entries(TRACKS)
+        .map(([id, t]) => `<button type="button" data-track="${id}" aria-pressed="${id === state.track}">${t.name}</button>`)
+        .join("")}</div>`;
     });
   }
 
-  function renderRunArtifacts() {
-    const el = $("command-artifacts-list");
-    const ckpts = (state.runDetail && state.runDetail.checkpoints) || [];
-    const evals = (state.runDetail && state.runDetail.evals) || [];
-    $("cmd-ckpt-count").textContent = String(ckpts.length + evals.length);
-
-    if (!ckpts.length && !evals.length) {
-      el.innerHTML = `<div class="card-subtitle">No checkpoints or eval events recorded for this run yet.</div>`;
-      return;
-    }
-
-    const parts = [];
-    evals.slice(-4).reverse().forEach((ev) => {
-      const ci = Number.isFinite(ev.ci_lo) && Number.isFinite(ev.ci_hi) ? `[${ev.ci_lo >= 0 ? "+" : ""}${ev.ci_lo.toFixed(1)}, ${ev.ci_hi >= 0 ? "+" : ""}${ev.ci_hi.toFixed(1)}]` : "";
-      parts.push(`
-        <div class="env-tile">
-          <div class="env-tile-head">
-            <span class="badge emerald">VR EVAL</span>
-            <span class="mono" style="color:var(--emerald);font-weight:650">${ev.mean_meq >= 0 ? "+" : ""}${Number(ev.mean_meq).toFixed(2)} mEq</span>
-          </div>
-          <div class="env-tile-detail">${esc(ci)} · ${C.fmtCompact(ev.games || (ev.pairs ? ev.pairs * 2 : 0))} games</div>
-        </div>
-      `);
-    });
-    ckpts.slice(-6).reverse().forEach((ck) => {
-      parts.push(`
-        <div class="env-tile">
-          <div class="env-tile-head">
-            <span class="badge cyan">CKPT</span>
-            <span class="mono card-subtitle">${ck.episodes ? C.fmtCompact(ck.episodes) + " eps" : ck.round != null ? "R" + ck.round : ""}</span>
-          </div>
-          <div class="env-tile-detail">${esc(ck.path || "")}</div>
-        </div>
-      `);
-    });
-    el.innerHTML = parts.join("");
+  function setConnection(tone, text) {
+    $("connection").className = `side-status is-${tone}`;
+    $("connection-text").textContent = text;
   }
 
-  function classifyLogLine(line) {
-    const l = String(line || "");
-    if (/error|traceback|exception|nan|fatal/i.test(l)) return "err";
-    if (/warn|spill|fallback|slow/i.test(l)) return "warn";
-    if (/saved|checkpoint|eval|promoted|mean=/i.test(l)) return "ckpt";
-    if (/round|epoch|starting|mlx|neon/i.test(l)) return "info";
+  // ==========================================================================
+  // Overview
+  // ==========================================================================
+
+  const trackPlan = () => state.pipeline && state.pipeline.tracks && state.pipeline.tracks[state.track];
+
+  function nextStage() {
+    const { stages = [], edges = [] } = trackPlan() || {};
+    const done = new Set(stages.filter((s) => s.status === "completed").map((s) => s.id));
+    const ready = stages.filter((s) => s.status === "not_started");
+    // A step whose follow-up is already done was skipped on purpose; it is not next.
+    const open = ready.filter((s) => !edges.some((e) => e.from === s.id && done.has(e.to)));
+    return stages.find((s) => s.status === "running") || open[0] || ready[0] || null;
+  }
+
+  /** Progress drawn as the 24 points of a backgammon board. */
+  function pointsBar(pct) {
+    const filled = (Math.max(0, Math.min(100, pct || 0)) / 100) * 24;
+    const points = Array.from({ length: 24 }, (_, i) => {
+      const part = Math.max(0, Math.min(1, filled - i));
+      return `<i style="--fill:${(part * 100).toFixed(0)}%"></i>`;
+    }).join("");
+    return `<div class="points" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(pct || 0)}" aria-label="Progress">${points}</div>`;
+  }
+
+  function runButtons(run, { open = false } = {}) {
+    const id = esc(run.run_id);
+    const out = [];
+    if (open) out.push(`<a class="btn btn-primary" href="#runs/${encodeURIComponent(run.run_id)}">Open run</a>`);
+    if (run.active && statusOf(run) === "stopping") {
+      out.push(`<button type="button" class="btn" disabled>Saving…</button><button type="button" class="btn btn-danger" data-action="force" data-id="${id}">Force stop</button>`);
+    } else if (run.active) {
+      out.push(`<button type="button" class="btn" data-action="pause" data-id="${id}">Save and pause</button>`);
+    } else if (run.status === "queued") {
+      out.push(`<button type="button" class="btn" data-action="cancel" data-id="${id}">Cancel run</button>`);
+    } else if (run.resumable) {
+      out.push(`<button type="button" class="btn btn-primary" data-action="resume" data-id="${id}">Resume run</button>`);
+    }
+    return out.join("");
+  }
+
+  const rateUnit = (run) => ({ label_bank: "positions/s", variance: "pairs/s" })[run.tool] || "games/s";
+
+  function amountDone(run) {
+    if (Number.isFinite(run.episodes) && run.total_episodes) return `${C.fmtCompact(run.episodes)} of ${C.fmtCompact(run.total_episodes)} games`;
+    if (Number.isFinite(run.items) && run.total_items) {
+      const unit = { label_bank: "positions", collect_positions: "games", variance: "pairs" }[run.tool] || "items";
+      return `${C.fmtCompact(run.items)} of ${C.fmtCompact(run.total_items)} ${unit}`;
+    }
+    if (Number.isFinite(run.current_round) && run.total_rounds) return `${run.tool === "distill" ? "Epoch" : "Round"} ${run.current_round} of ${run.total_rounds}`;
     return "";
   }
 
-  function scheduleLogTerminalRender() {
-    if (state.logRenderScheduled) return;
-    state.logRenderScheduled = true;
-    const flush = () => {
-      state.logRenderScheduled = false;
-      renderLogTerminal();
-    };
-    if (typeof window.requestAnimationFrame === "function") {
-      window.requestAnimationFrame(flush);
-    } else {
-      setTimeout(flush, 32);
-    }
+  function liveCard(run) {
+    const pct = Number.isFinite(run.progress_pct) ? run.progress_pct : 0;
+    const facts = [
+      amountDone(run),
+      run.eta_s > 0 ? `${fmtDuration(run.eta_s)} left` : "",
+      run.ep_per_sec > 0 ? `${C.fmtCompact(run.ep_per_sec)} ${rateUnit(run)}` : "",
+      Number.isFinite(run.loss) ? `loss ${C.fmtSci(run.loss)}` : "",
+    ].filter(Boolean);
+    return `<section class="panel live" data-live="${esc(run.run_id)}">
+      <div class="live-head">
+        <div><p class="live-kind">${statusHtml(statusOf(run))} ${esc(kindOf(run.tool))}</p><h2>${esc(run.run_id)}</h2></div>
+        <div class="page-actions">${runButtons(run, { open: true })}</div>
+      </div>
+      <div class="live-progress"><strong>${pct.toFixed(pct < 10 ? 1 : 0)}%</strong>${pointsBar(pct)}</div>
+      <p class="live-facts">${facts.map((f) => `<span>${esc(f)}</span>`).join("")}</p>
+    </section>`;
   }
 
-  function renderLogTerminal() {
-    const term = $("log-terminal");
-    if (!term) return;
-    const filter = ($("log-filter-input") && $("log-filter-input").value.trim().toLowerCase()) || "";
-    const filtered = filter ? state.logLines.filter((l) => l.toLowerCase().includes(filter)) : state.logLines;
-    $("log-line-count").textContent = `${filtered.length} lines`;
+  function renderOverview() {
+    const active = activeRuns();
+    const queued = state.runs.filter((r) => r.status === "queued");
+    const last = state.runs.find((r) => !r.active && r.ended_at);
+    $("overview-title").textContent = active.length ? (active.length === 1 ? "One run in progress" : `${active.length} runs in progress`) : "No run in progress";
+    $("overview-lede").textContent = active.length
+      ? queued.length
+        ? `${count(queued.length, "run")} waiting in the queue.`
+        : "Live figures update as the run reports them."
+      : last
+        ? `The last run, ${last.run_id}, ended ${fmtWhen(last.ended_at).replace(/^(Today|Yesterday)/, (d) => d.toLowerCase())}.`
+        : "Nothing has been recorded yet. Start with the first step below.";
+    renderReservation();
+    $("overview-live").innerHTML = active.map(liveCard).join("") + (queued.length ? `<section class="panel"><div class="panel-head"><h2>Up next</h2></div>${runList(queued)}</section>` : "");
+    $("overview-live").hidden = !active.length && !queued.length;
+    renderNextStep();
+    const recent = state.runs.filter((r) => !r.active && r.status !== "queued" && r.status !== "log_only").slice(0, 7);
+    $("overview-recent").innerHTML = recent.length ? runList(recent) : `<p class="empty">Finished runs appear here with their results.</p>`;
+    renderSuggestions();
+  }
 
-    if (!filtered.length) {
-      term.innerHTML = `<div class="log-line muted">${filter ? "No log lines match filter." : "No log output captured yet for this run."}</div>`;
+  function runList(runs) {
+    return `<ul class="run-list">${runs
+      .map(
+        (r) => `<li>
+          <div class="run-list-main"><a href="#runs/${encodeURIComponent(r.run_id)}">${esc(r.run_id)}</a><span class="muted">${esc(kindOf(r.tool))}${r.started_at ? ` · ${fmtWhen(r.started_at)}` : ""}</span></div>
+          <div class="run-list-result">${r.status === "completed" ? resultHtml(r) : statusHtml(statusOf(r))}</div>
+          ${r.status === "queued" ? runButtons(r) : ""}
+        </li>`
+      )
+      .join("")}</ul>`;
+  }
+
+  function renderNextStep() {
+    const el = $("overview-next");
+    const plan = trackPlan();
+    const paused = state.runs.find((r) => r.resumable && !r.active);
+    const blocks = [];
+    if (paused) {
+      blocks.push(`<div class="next">
+        <p class="eyebrow">Paused run</p>
+        <h2>${esc(paused.run_id)}</h2>
+        <p>${esc(RESUME_NOTES[paused.resume_kind] || paused.resume_note || "Its saved state is ready.")}</p>
+        <div class="inline">${runButtons(paused)}<a class="btn" href="#runs/${encodeURIComponent(paused.run_id)}">Open run</a></div>
+      </div>`);
+    }
+    if (plan) {
+      const done = plan.stages.filter((s) => s.status === "completed").length;
+      const stage = nextStage();
+      blocks.push(
+        stage
+          ? `<div class="next">
+              <p class="eyebrow">${stage.status === "running" ? "Current" : "Next"} step on the ${esc(TRACKS[state.track].long)} roadmap · ${done} of ${plan.stages.length} done</p>
+              <h2>${esc(stage.title)}</h2>
+              <p>${rich(stage.description || "")}</p>
+              <div class="inline">
+                ${stage.status === "running" ? "" : `<button type="button" class="btn btn-primary" data-action="prepare-stage" data-id="${esc(stage.id)}">Review settings</button>`}
+                <button type="button" class="btn" data-action="show-stage" data-id="${esc(stage.id)}">See it on the roadmap</button>
+                ${stage.est_label ? `<span class="muted">Takes ${esc(estimateText(stage.est_label))}</span>` : ""}
+              </div>
+            </div>`
+          : `<div class="next"><p class="eyebrow">${esc(capitalize(TRACKS[state.track].long))} roadmap</p><h2>${done === plan.stages.length ? "Every step is done" : "Every open step is waiting for another"}</h2><div class="inline"><a class="btn" href="#roadmap">Open the roadmap</a></div></div>`
+      );
+    }
+    el.innerHTML = blocks.join("");
+  }
+
+  function renderSuggestions() {
+    const el = $("overview-suggestions");
+    if (!state.advisor) {
+      el.innerHTML = `<p class="empty">Checking runs and models…</p>`;
       return;
     }
-
-    const slice = filtered.slice(-600);
-    term.innerHTML = slice.map((line) => `<div class="log-line ${classifyLogLine(line)}">${esc(line)}</div>`).join("");
-    if ($("log-autoscroll") && $("log-autoscroll").checked) {
-      term.scrollTop = term.scrollHeight;
+    if (state.advisor.failed) {
+      el.innerHTML = `<p class="empty">Suggestions could not be loaded. Reload the page to try again.</p>`;
+      return;
     }
+    const items = state.advisor.items || [];
+    const card = (it, i) => {
+      const label = { critical: ["Fix now", "bad"], warning: ["Check", "warn"], opportunity: ["Idea", "idle"], healthy: ["Good", "good"] }[it.severity] || ["Idea", "idle"];
+      const buttons = [
+        it.resume_action && it.resume_action.run_id ? `<button type="button" class="btn btn-small" data-action="resume" data-id="${esc(it.resume_action.run_id)}">Resume run</button>` : "",
+        it.power_action ? `<button type="button" class="btn btn-small" data-action="advice-eval" data-id="${i}">Set up evaluation</button>` : "",
+        it.composer_action && it.composer_action.payload ? `<button type="button" class="btn btn-small" data-action="advice-run" data-id="${i}">Review settings</button>` : "",
+      ].join("");
+      const evidence = Array.isArray(it.evidence) ? it.evidence.join(" · ") : it.evidence && typeof it.evidence === "object" ? Object.entries(it.evidence).map(([k, v]) => `${k}: ${v}`).join(" · ") : it.evidence;
+      return `<li class="advice">
+        <p class="advice-head"><span class="status status-${label[1]}">${label[0]}</span></p>
+        <h3>${rich(it.title)}</h3>
+        ${it.recommendation ? `<p>${rich(it.recommendation)}</p>` : ""}
+        ${evidence ? `<details><summary>Why</summary><p>${rich(evidence)}</p></details>` : ""}
+        ${buttons ? `<div class="inline">${buttons}</div>` : ""}
+      </li>`;
+    };
+    const withIndex = items.map((it, i) => [it, i]);
+    const todo = withIndex.filter(([it]) => it.severity !== "healthy");
+    const fine = withIndex.filter(([it]) => it.severity === "healthy");
+    const rules = state.advisor.guardrails || [];
+    el.innerHTML = `
+      ${todo.length ? `<ul class="advice-list">${todo.map(([it, i]) => card(it, i)).join("")}</ul>` : `<p class="empty">Nothing needs attention.</p>`}
+      ${fine.length ? `<details class="advice-more"><summary>${count(fine.length, "check")} passed</summary><ul class="advice-list">${fine.map(([it, i]) => card(it, i)).join("")}</ul></details>` : ""}
+      ${rules.length ? `<details class="advice-more"><summary>Ground rules for training</summary><ul class="rules">${rules.map((r) => `<li>${rich(r)}</li>`).join("")}</ul></details>` : ""}`;
   }
 
-  // --------------------------------------------------------------------------
-  // Tab 2 — Grandmaster Pipeline (Interactive DAG)
-  // --------------------------------------------------------------------------
+  // ==========================================================================
+  // Runs
+  // ==========================================================================
 
-  function getActivePipelineTrack() {
-    if (!state.pipeline || !state.pipeline.tracks) return null;
-    return state.pipeline.tracks[state.track] || Object.values(state.pipeline.tracks)[0] || null;
+  const fillOptions = (el, options) => {
+    const keep = el.value;
+    el.innerHTML = options.map(([v, t]) => `<option value="${esc(v)}">${esc(t)}</option>`).join("");
+    if (options.some(([v]) => v === keep)) el.value = keep;
+  };
+
+  function renderRuns() {
+    fillOptions($("runs-kind"), [["all", "All types"], ...[...new Set(state.runs.map((r) => kindOf(r.tool)))].sort().map((k) => [k, k])]);
+    fillOptions($("runs-status"), [["all", "Any status"], ...[...new Set(state.runs.map(statusOf))].map((s) => [s, (STATUSES[s] || {}).label || s])]);
+    renderRunRows();
+    renderCompare();
   }
 
-  function renderPipelineTab() {
-    const trackObj = getActivePipelineTrack();
-    if (!trackObj) return;
-
-    const badge = $("pipe-track-badge");
-    badge.textContent = trackObj.label || state.track;
-    badge.className = `badge ${state.track.includes("prob5") ? "violet" : "cyan"}`;
-    $("pipe-inc-4l").textContent = trackObj.incumbent_4l || "—";
-    $("pipe-inc-5l").textContent = trackObj.incumbent_5l || "—";
-    $("pipe-gm-target").textContent = trackObj.target_gm_pr || "—";
-    $("pipe-sgm-target").textContent = trackObj.target_sgm_pr || "—";
-
-    const stages = trackObj.stages || [];
-    if (!state.selectedStageId || !stages.some((s) => s.id === state.selectedStageId)) {
-      const preferred = stages.find((s) => s.status === "running") || stages.find((s) => s.status === "not_started") || stages[0];
-      state.selectedStageId = preferred ? preferred.id : null;
-    }
-
-    if (state.activeTab === "pipeline") {
-      C.renderPipelineDag($("pipeline-dag-canvas"), {
-        stages,
-        edges: trackObj.edges || [],
-        selectedId: state.selectedStageId,
-        onSelectStage: (stage) => {
-          state.selectedStageId = stage.id;
-          renderPipelineTab();
-        },
-      });
-    }
-
-    const selected = stages.find((s) => s.id === state.selectedStageId);
-    renderStageInspector(selected);
+  function renderRunRows() {
+    const q = $("runs-search").value.trim().toLowerCase();
+    const kind = $("runs-kind").value;
+    const status = $("runs-status").value;
+    const rows = state.runs.filter((r) => {
+      if (kind !== "all" && kindOf(r.tool) !== kind) return false;
+      if (status !== "all" && statusOf(r) !== status) return false;
+      const ev = r.latest_eval || {};
+      return !q || [r.run_id, r.tool, r.stage_id, r.arch_label, r.save_path, ev.side1, ev.side2].join(" ").toLowerCase().includes(q);
+    });
+    const filtered = q || kind !== "all" || status !== "all";
+    $("runs-count").textContent = filtered ? `${rows.length} of ${count(state.runs.length, "run")}` : count(rows.length, "run");
+    const shown = rows.slice(0, state.runsShown);
+    let day = null;
+    $("runs-body").innerHTML = shown.length
+      ? shown
+          .map((r) => {
+            const date = r.started_at ? new Date(r.started_at) : null;
+            const label = date ? fmtDay(date) : "No date recorded";
+            const head = label !== day ? `<tr class="day"><th colspan="6" scope="rowgroup">${label}</th></tr>` : "";
+            day = label;
+            const versus = r.latest_eval ? sideNames(r.latest_eval).join(" against ") : "";
+            const shape = r.tool !== "variance" && r.arch_label ? shapeOf(layersOf(r)) : "";
+            return `${head}<tr>
+              <td class="col-check"><input type="checkbox" data-compare="${esc(r.run_id)}" aria-label="Compare ${esc(r.run_id)}" ${state.compare.has(r.run_id) ? "checked" : ""} /></td>
+              <td><a class="run-link" href="#runs/${encodeURIComponent(r.run_id)}">${esc(r.run_id)}</a><span class="sub">${esc(versus || shape || (date ? "" : "Text log without metrics"))}</span></td>
+              <td>${esc(kindOf(r.tool))}</td>
+              <td>${statusHtml(statusOf(r))}</td>
+              <td>${resultHtml(r)}</td>
+              <td class="num">${fmtDuration(r.elapsed_s)}${date ? `<span class="sub">${fmtTime(date)}</span>` : ""}</td>
+            </tr>`;
+          })
+          .join("")
+      : `<tr><td colspan="6" class="empty">${state.runs.length ? `No run matches. <button type="button" class="link" data-action="clear-runs">Clear the filters</button>` : `No runs yet. <a href="#new">Set up the first one</a>`}</td></tr>`;
+    const more = $("runs-more");
+    more.hidden = rows.length <= shown.length;
+    more.textContent = `Show ${Math.min(50, rows.length - shown.length)} more`;
   }
 
-  function renderStageInspector(stage) {
-    if (!stage) return;
-    $("insp-title").textContent = stage.title || stage.id;
-    $("insp-phase").textContent = `${stage.phase || ""} · Stage ID: ${stage.id}`;
-    const stBadge = $("insp-status");
-    stBadge.textContent = stage.status || "not_started";
-    stBadge.className = `badge ${statusBadgeClass(stage.status)}`;
+  /** Average neighbouring points, so that overlaid noisy curves stay readable. */
+  function averaged(points, limit = 60) {
+    const size = Math.ceil(points.length / limit);
+    if (size < 2) return points;
+    const mean = (rows, key) => rows.reduce((sum, p) => sum + p[key], 0) / rows.length;
+    return Array.from({ length: Math.ceil(points.length / size) }, (_, i) => points.slice(i * size, (i + 1) * size)).map((rows) => ({ x: mean(rows, "x"), y: mean(rows, "y") }));
+  }
 
-    const gatesHtml = (stage.gate_criteria || [])
-      .map((g) => `<li><span class="gate-bullet">›</span><span>${esc(g)}</span></li>`)
-      .join("");
+  async function renderCompare() {
+    const el = $("runs-compare");
+    const ids = [...state.compare];
+    el.hidden = !ids.length;
+    if (!ids.length) return;
+    if (ids.length === 1) {
+      el.innerHTML = `<div class="panel-head"><h2>Compare runs</h2><button type="button" class="btn btn-small" data-action="clear-compare">Clear</button></div><p class="empty">Tick at least one more run to compare it with ${esc(ids[0])}.</p>`;
+      return;
+    }
+    const details = (await Promise.all(ids.map((id) => runDetail(id).catch(() => null)))).map((d, i) => ({ id: ids[i], d }));
+    if (ids.join() !== [...state.compare].join() || state.view !== "runs") return;
 
-    const matchedRun = stage.matched_run_id ? state.runs.find((r) => r.run_id === stage.matched_run_id) : null;
-    const isStageResumable = Boolean(stage.matched_run_resumable || (matchedRun && matchedRun.resumable && !matchedRun.active));
-    const stageResumeKind = stage.resume_kind || (matchedRun && matchedRun.resume_kind);
-    const stageResumeNote = stage.resume_note || (matchedRun && matchedRun.resume_note);
-    const rk = resumeKindBadge(stageResumeKind);
+    const metrics = { loss: ["Loss", C.fmtSci], ep_per_sec: ["Speed", (v) => `${C.fmtCompact(v)}/s`], lr: ["Learning rate", C.fmtSci] };
+    const curves = (metric) =>
+      details
+        .map(({ id, d }, i) => ({
+          label: id,
+          color: C.SERIES[i],
+          points: averaged(((d && d.series) || []).map((p, k, all) => ({ x: all.length > 1 ? (k / (all.length - 1)) * 100 : 100, y: p[metric] })).filter((p) => Number.isFinite(p.y))),
+        }))
+        .filter((s) => s.points.length);
+    const evals = details.map(({ id, d }, i) => ({ id, i, ev: d && d.evals && d.evals[d.evals.length - 1] })).filter((e) => e.ev && Number.isFinite(e.ev.mean_meq));
+    const trained = curves("loss").length > 0;
+    const metric = state.compareMetric;
+    const series = trained ? curves(metric) : [];
+    const absent = details.filter(({ id }) => !evals.some((e) => e.id === id) && !series.some((s) => s.label === id)).map(({ id }) => id);
+    const limit = Math.max(1, ...evals.flatMap(({ ev }) => [Math.abs(ev.ci_lo), Math.abs(ev.ci_hi)]).filter(Number.isFinite)) * 1.15;
 
-    $("insp-body").innerHTML = `
-      <p style="margin:0;color:var(--text-secondary);font-size:12.5px">${esc(stage.description || "")}</p>
-
+    el.innerHTML = `
+      <div class="panel-head">
+        <h2>Comparing ${count(ids.length, "run")}</h2>
+        <div class="inline">
+          ${trained ? `<label class="field-inline">Show <select id="compare-metric">${Object.entries(metrics).map(([k, [label]]) => `<option value="${k}" ${k === metric ? "selected" : ""}>${label}</option>`).join("")}</select></label>` : ""}
+          <button type="button" class="btn btn-small" data-action="clear-compare">Clear</button>
+        </div>
+      </div>
       ${
-        isStageResumable && stage.matched_run_id
-          ? `<div class="resume-banner" style="padding:10px 12px">
-               <div class="resume-banner-meta">
-                 <div class="resume-banner-title">
-                   <span>Paused Run Available</span>
-                   <span class="badge ${rk.cls}">${esc(rk.text)}</span>
-                 </div>
-                 <div class="resume-banner-sub">${esc(stageResumeNote || stage.matched_run_id)}</div>
-               </div>
-               <button type="button" class="btn btn-sm btn-emerald" id="insp-resume-btn">Resume Stage</button>
-             </div>`
-          : ""
-      }
-
-      <dl class="inspector-kv">
-        <dt>M4 Pro Estimate</dt>
-        <dd class="mono" style="color:var(--cyan)">${esc(stage.est_label || (Number.isFinite(stage.est_wall_clock_hours) ? `~${stage.est_wall_clock_hours}h` : "—"))}</dd>
-        <dt>Parent Artifact</dt>
-        <dd class="mono">${esc(stage.parent_artifact || "None (root / pre-flight)")}</dd>
-        <dt>Target Output</dt>
-        <dd class="mono">
-          ${esc(stage.output_artifact || "—")}
-          ${stage.output_exists ? '<span class="badge emerald" style="margin-left:6px">EXISTS</span>' : ""}
-        </dd>
-        <dt>Depends On</dt>
-        <dd class="mono">${stage.depends_on && stage.depends_on.length ? esc(stage.depends_on.join(", ")) : "None"}</dd>
-        ${
-          stage.matched_run_id
-            ? `<dt>Matched Run</dt><dd><button type="button" class="btn btn-xs btn-ghost mono" id="insp-open-run">${esc(stage.matched_run_id)} →</button></dd>`
-            : ""
-        }
-      </dl>
-
-      ${
-        gatesHtml
-          ? `<div>
-              <div class="section-label">Promotion Gate Thresholds</div>
-              <ul class="gate-list">${gatesHtml}</ul>
+        evals.length
+          ? `<div class="forest">
+              ${evals
+                .map(({ id, ev }) => {
+                  const v = verdict(ev);
+                  return `<div class="forest-row"><div><a href="#runs/${encodeURIComponent(id)}">${esc(id)}</a><span class="sub">${esc(v.a)} against ${esc(v.b)}</span></div>
+                    ${Number.isFinite(ev.ci_lo) ? C.intervalStrip({ mean: ev.mean_meq, lo: ev.ci_lo, hi: ev.ci_hi, limit }) : "<span></span>"}
+                    <div class="num">${signed(ev.mean_meq)}${Number.isFinite(halfWidth(ev)) ? ` ± ${halfWidth(ev).toFixed(1)}` : ""}<span class="sub">${esc(v.text)}</span></div></div>`;
+                })
+                .join("")}
+              <p class="hint">mEq per game with 95% interval. Left of centre favours the second model, right favours the first.</p>
             </div>`
           : ""
       }
-
-      <div>
-        <div class="section-label">Exact CLI Command</div>
-        <div class="cli-box">${esc(stage.command || "# Configured via Composer")}</div>
-      </div>
-
-      <div class="row-between">
-        <div class="row-gap">
-          <button type="button" class="btn btn-sm" id="insp-copy-cmd">Copy CLI</button>
-          <button type="button" class="btn btn-sm btn-primary" id="insp-prefill-btn">Prefill in Composer</button>
-        </div>
-        <button type="button" class="btn btn-sm btn-emerald" id="insp-run-now-btn" ${stage.composer_preset ? "" : "disabled"}>Run Stage Now</button>
-      </div>
-    `;
-
-    const openRunBtn = $("insp-open-run");
-    if (openRunBtn && stage.matched_run_id) {
-      openRunBtn.addEventListener("click", () => {
-        state.selectedRunId = stage.matched_run_id;
-        switchTab("command");
-        loadSelectedRunDetail();
+      ${trained ? `<div class="legend">${series.map((s) => `<span><i class="key" style="background:${s.color}"></i>${esc(s.label)}</span>`).join("")}</div><div class="chart" id="compare-chart"></div><p class="hint pad">Horizontal axis: share of each run's recorded data. Long runs are averaged to about 60 points; open a run for every point.</p>` : ""}
+      ${absent.length ? `<p class="hint pad">Nothing to plot for ${esc(absent.join(", "))}.</p>` : ""}`;
+    if (trained) {
+      C.renderLineChart($("compare-chart"), {
+        label: metrics[metric][0],
+        series,
+        height: 260,
+        log: metric === "lr",
+        xDomain: [0, 100],
+        xFormat: (v) => `${Math.round(v)}%`,
+        yFormat: metrics[metric][1],
+        empty: "These runs did not record this measure.",
       });
     }
-    const inspResumeBtn = $("insp-resume-btn");
-    if (inspResumeBtn && stage.matched_run_id) {
-      inspResumeBtn.addEventListener("click", () => resumeRun(stage.matched_run_id));
-    }
-
-    $("insp-copy-cmd").addEventListener("click", () => copyText(stage.command || "", "Stage CLI copied"));
-    $("insp-prefill-btn").addEventListener("click", () => {
-      if (stage.composer_preset) {
-        applyPayloadToComposer({ ...stage.composer_preset, stage_id: stage.id });
-      }
-      switchTab("composer");
-    });
-    $("insp-run-now-btn").addEventListener("click", () => {
-      if (!stage.composer_preset) return;
-      const payload = { ...stage.composer_preset, stage_id: stage.id, caffeinate: true };
-      openConfirmModal({
-        title: `Run Stage: ${stage.title}`,
-        message: `Launch this Grandmaster pipeline stage immediately on M4 Pro? Estimated wall-clock: ${stage.est_label || "—"}.`,
-        cli: stage.command,
-        confirmLabel: "Start Job Now",
-        onConfirm: () => startJobPayload(payload),
-      });
-    });
   }
 
-  // --------------------------------------------------------------------------
-  // Tab 3 — Steering Advisor, Composer & Power Calculator
-  // --------------------------------------------------------------------------
+  // ==========================================================================
+  // One run
+  // ==========================================================================
 
-  function fmtInlineCode(str) {
-    return esc(str).replace(/`([^`]+)`/g, '<code style="background:rgba(56,189,248,0.1);padding:1px 4px;border-radius:3px;color:#bae6fd">$1</code>');
+  async function loadRun() {
+    const id = state.runId;
+    $("run-title").textContent = id;
+    if (!state.run) {
+      $("run-lede").textContent = "Loading…";
+      ["run-actions", "run-notice", "run-stats", "run-charts", "run-facts"].forEach((x) => ($(x).innerHTML = ""));
+      ["run-eval", "run-checkpoints", "run-table"].forEach((x) => ($(x).hidden = true));
+      $("log").textContent = "";
+    }
+    try {
+      const detail = await get(`/api/runs/${encodeURIComponent(id)}`);
+      if (state.runId !== id) return;
+      state.run = detail;
+      state.log = [...(detail.log_tail || [])];
+      renderRun();
+    } catch (err) {
+      if (state.runId !== id) return;
+      $("run-lede").textContent = "";
+      $("run-notice").innerHTML = `<p class="notice notice-bad">This run could not be loaded. ${esc(err.message)}</p>`;
+    }
   }
 
-  function renderInsightCardHtml(item, idx, compact = false) {
-    const sev = String(item.severity || "opportunity").toLowerCase();
-    const badgeCls = sev === "critical" ? "rose" : sev === "warning" ? "amber" : sev === "healthy" ? "emerald" : "cyan";
-    let evHtml = "";
-    if (Array.isArray(item.evidence)) {
-      evHtml = `<div class="insight-evidence">${item.evidence.map((e) => `<span class="badge">${esc(e)}</span>`).join("")}</div>`;
-    } else if (item.evidence && typeof item.evidence === "object") {
-      evHtml = `<div class="insight-evidence">${Object.entries(item.evidence)
-        .map(([k, v]) => `<span class="badge">${esc(k)}: ${esc(v)}</span>`)
-        .join("")}</div>`;
-    } else if (item.evidence) {
-      evHtml = `<p class="insight-why">${fmtInlineCode(item.evidence)}</p>`;
-    }
+  function renderRun() {
+    if (!state.run) return;
+    renderRunHead();
+    renderRunCharts();
+    renderLog();
+  }
 
-    const ra = item.resume_action;
-    const raBadge = ra ? resumeKindBadge(ra.resume_kind) : null;
+  function renderRunHead() {
+    const { run, evals = [], checkpoints = [] } = state.run;
+    const status = statusOf(run);
+    $("run-lede").innerHTML = `${statusHtml(status)} · ${[run.status === "log_only" ? "no metrics recorded" : kindOf(run.tool), run.started_at ? `started ${fmtWhen(run.started_at).replace(/^(Today|Yesterday)/, (d) => d.toLowerCase())}` : "", Number.isFinite(run.elapsed_s) ? `${run.active ? "running for" : "took"} ${fmtDuration(run.elapsed_s)}` : ""].filter(Boolean).map(esc).join(" · ")}`;
+    $("run-actions").innerHTML = runButtons(run);
 
-    return `
-      <div class="insight-card ${esc(sev)}">
-        <div class="insight-head">
-          <div class="insight-title">${fmtInlineCode(item.title)}</div>
-          <div class="row-gap" style="gap:5px">
-            ${raBadge ? `<span class="badge ${raBadge.cls}">${esc(raBadge.text)}</span>` : ""}
-            <span class="badge ${badgeCls}">${esc(sev.toUpperCase())}</span>
-          </div>
-        </div>
-        ${evHtml}
-        ${item.recommendation ? `<div class="insight-action">${fmtInlineCode(item.recommendation)}</div>` : ""}
-        ${
-          ra || item.composer_action || item.power_action
-            ? `<div class="row-gap" style="justify-content:flex-end;margin-top:2px">
-                ${
-                  ra
-                    ? `<button type="button" class="btn btn-xs btn-emerald" data-adv-resume="${idx}">${esc(
-                        ra.label || "Resume Run"
-                      )}</button>`
-                    : ""
-                }
-                ${
-                  item.power_action
-                    ? `<button type="button" class="btn btn-xs" data-adv-power="${idx}">Open Power Calc</button>`
-                    : ""
-                }
-                ${
-                  item.composer_action
-                    ? `<button type="button" class="btn btn-xs btn-primary" data-adv-apply="${idx}">${esc(
-                        item.composer_action.label || "Apply to Composer"
-                      )}</button>`
-                    : ""
-                }
-              </div>`
-            : ""
-        }
+    const notices = [];
+    if (status === "stopping") notices.push(`<p class="notice">Saving a checkpoint before stopping. Use Force stop only if this does not finish.</p>`);
+    if (!run.active && run.resumable) notices.push(`<div class="notice"><p>${esc(RESUME_NOTES[run.resume_kind] || "This run can continue.")} ${esc(run.resume_note || "")}</p>${run.resume_command ? `<button type="button" class="btn btn-small" data-action="copy-resume">Copy resume command</button>` : ""}</div>`);
+    if (run.status === "failed") notices.push(`<p class="notice notice-bad">This run failed. The last lines of the log usually say why.</p>`);
+    if (run.cancel_reason) notices.push(`<p class="notice">${esc(run.cancel_reason)}</p>`);
+    if (run.active && run.collector_backend === "python") notices.push(`<p class="notice notice-bad">Games are being collected with the slow Python path instead of NEON.</p>`);
+    $("run-notice").innerHTML = notices.join("");
+
+    renderEval(evals[evals.length - 1]);
+
+    // Only figures this kind of run reports.
+    const pct = run.progress_pct;
+    const stats = [];
+    const add = (label, value, note = "") => stats.push(`<div><dt>${label}</dt><dd>${value}${note ? `<small>${note}</small>` : ""}</dd></div>`);
+    if (run.active || (Number.isFinite(pct) && pct < 100 && run.status !== "log_only")) add("Progress", `${(pct || 0).toFixed(0)}%`, esc(amountDone(run)));
+    else if (amountDone(run) && !evals.length) add("Completed", esc(amountDone(run).replace(/^(.+) of \1 /, "$1 ")));
+    if (run.active && run.eta_s > 0) add("Time left", fmtDuration(run.eta_s));
+    if (Number.isFinite(run.loss)) add("Loss", C.fmtSci(run.loss), Number.isFinite(run.val_loss) ? `validation ${C.fmtSci(run.val_loss)}` : "");
+    if (Number.isFinite(run.lr)) add("Learning rate", C.fmtSci(run.lr));
+    if (run.ep_per_sec > 0) add("Speed", `${C.fmtCompact(run.ep_per_sec)}`, rateUnit(run));
+    if (Number.isFinite(run.collect_pct)) add("Time collecting games", `${run.collect_pct.toFixed(0)}%`, `training ${(100 - run.collect_pct).toFixed(0)}%`);
+    if (Number.isFinite(run.avg_game_len)) add("Average game", run.avg_game_len.toFixed(0), "moves");
+    if (run.discarded_overlong > 0) add("Overlong games dropped", run.discarded_overlong);
+    $("run-stats").innerHTML = (run.active ? `<div class="stats-wide">${pointsBar(pct)}</div>` : "") + stats.join("");
+    $("run-stats").hidden = !stats.length;
+
+    const fact = (label, value, code = true) => (value ? `<div><dt>${label}</dt><dd>${code ? `<code>${esc(value)}</code>` : value}</dd></div>` : "");
+    const stage = run.stage_id && ((trackPlan() || {}).stages || []).find((s) => s.id === run.stage_id);
+    $("run-facts").innerHTML =
+      [
+        fact("Tool", run.tool === "unknown" ? "" : run.tool),
+        fact("Model A", evals.length ? evals[evals.length - 1].side1 : ""),
+        fact("Model B", evals.length ? evals[evals.length - 1].side2 : ""),
+        fact("Network", run.arch_label && run.tool !== "variance" ? esc(shapeOf(layersOf(run))) : "", false),
+        fact("Roadmap step", run.stage_id ? `<a href="#roadmap" data-action="show-stage" data-id="${esc(run.stage_id)}">${esc(stage ? stage.title : run.stage_id)}</a>` : "", false),
+        fact("Started from", run.base_ckpt),
+        fact("Resumed from", run.resumed_from ? `<a href="#runs/${encodeURIComponent(run.resumed_from)}">${esc(run.resumed_from)}</a>` : "", false),
+        fact("Saves to", run.save_path),
+        fact("Collector", run.collector_backend),
+        fact("Device", run.device),
+      ].join("") + (run.command ? `<div class="fact-wide"><dt>Command <button type="button" class="btn btn-small" data-action="copy-run-command">Copy</button></dt><dd><pre class="command">${esc(run.command)}</pre></dd></div>` : "");
+
+    const box = $("run-checkpoints");
+    box.hidden = !checkpoints.length;
+    box.innerHTML = checkpoints.length
+      ? `<div class="panel-head"><h2>Checkpoints</h2><span class="muted">${checkpoints.length}</span></div><ul class="ckpts">${checkpoints
+          .slice(-8)
+          .reverse()
+          .map((c) => `<li><code>${esc(c.path || "")}</code><span class="muted">${[c.kind ? capitalize(c.kind) : "", c.episodes ? `${C.fmtCompact(c.episodes)} games` : c.round != null ? `round ${c.round}` : ""].filter(Boolean).join(" · ")}</span></li>`)
+          .join("")}</ul>${checkpoints.length > 8 ? `<p class="hint pad">Showing the latest 8.</p>` : ""}`
+      : "";
+  }
+
+  function renderEval(ev) {
+    const el = $("run-eval");
+    el.hidden = !(ev && Number.isFinite(ev.mean_meq));
+    if (el.hidden) return;
+    const v = verdict(ev);
+    const hasInterval = Number.isFinite(ev.ci_lo) && Number.isFinite(ev.ci_hi);
+    const lucky = Number.isFinite(ev.pair_z) && Math.abs(ev.pair_z) >= 3;
+    const long = Number(ev.games_over_128) > 0;
+    const checks = [
+      Number.isFinite(ev.pair_z) ? `<span class="status status-${lucky ? "bad" : "good"}">Dice luck ${lucky ? "is not balanced" : "is balanced"} (z ${ev.pair_z.toFixed(2)}, limit 3)</span>` : "",
+      ev.games_over_128 != null ? `<span class="status status-${long ? "bad" : "good"}">${long ? count(ev.games_over_128, "game") : "No game"} over the length limit</span>` : "",
+    ].join("");
+    el.innerHTML = `
+      <div class="eval-main">
+        <h2>${esc(v.text)}</h2>
+        <p class="eval-number">${signed(ev.mean_meq, 2)} mEq per game for ${esc(v.a)}${hasInterval ? ` <span class="muted">· 95% interval ${signed(ev.ci_lo, 2)} to ${signed(ev.ci_hi, 2)}</span>` : ""}</p>
+        ${hasInterval ? `${C.intervalStrip({ mean: ev.mean_meq, lo: ev.ci_lo, hi: ev.ci_hi })}<div class="eval-ends"><span>← ${esc(v.b)} stronger</span><span>${esc(v.a)} stronger →</span></div>` : ""}
       </div>
-    `;
+      <div class="eval-side">
+        <p>${count(ev.games || ev.pairs * 2, "game")} in ${count(ev.pairs || ev.games / 2, "mirrored pair")}${ev.backend ? `, played with <code>${esc(ev.backend)}</code>` : ""}.</p>
+        <p class="eval-checks">${checks}</p>
+      </div>`;
   }
 
-  function wireAdvisorButtons(container, items) {
-    container.querySelectorAll("[data-adv-resume]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const idx = Number(btn.getAttribute("data-adv-resume"));
-        const item = items[idx];
-        if (item && item.resume_action && item.resume_action.run_id) {
-          resumeRun(item.resume_action.run_id);
-        }
-      });
-    });
-    container.querySelectorAll("[data-adv-apply]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const idx = Number(btn.getAttribute("data-adv-apply"));
-        const item = items[idx];
-        if (item && item.composer_action && item.composer_action.payload) {
-          applyPayloadToComposer(item.composer_action.payload);
-          switchTab("composer");
-          toast(`Applied "${item.title}" to Composer`, "ok");
-        }
-      });
-    });
-    container.querySelectorAll("[data-adv-power]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const idx = Number(btn.getAttribute("data-adv-power"));
-        const item = items[idx];
-        if (item && item.power_action) {
-          const pa = item.power_action;
-          if (pa.matchup) $("pwr-matchup").value = pa.matchup;
-          if (pa.target_ci_meq) {
-            $("pwr-target-ci").value = pa.target_ci_meq;
-            $("pwr-ci-readout").textContent = `±${Number(pa.target_ci_meq).toFixed(2)}`;
-            $("pwr-pairs").value = "";
-          }
-          if (pa.pairs) $("pwr-pairs").value = pa.pairs;
-          switchTab("composer");
-          schedulePower(0);
-          $("power-card").scrollIntoView({ behavior: "smooth", block: "center" });
-        }
-      });
-    });
-  }
+  function renderRunCharts() {
+    const { run, series = [] } = state.run;
+    const has = (key) => series.filter((d) => Number.isFinite(d[key])).length > 1;
+    const xKey = has("episodes") ? "episodes" : has("epoch") ? "epoch" : has("round") ? "round" : has("items") ? "items" : null;
+    const xName = { episodes: "games", epoch: "epoch", round: "round", items: { label_bank: "positions", variance: "pairs" }[run.tool] || "games" }[xKey] || "step";
+    const points = (key) => series.map((d, i) => ({ x: xKey ? d[xKey] : i + 1, y: d[key] }));
+    const titleFor = (x) => (xName === "epoch" || xName === "round" ? `${capitalize(xName)} ${x}` : `${C.fmtCompact(x)} ${xName}`);
 
-  function renderAdvisorViews() {
-    const adv = state.advisor;
-    const items = (adv && adv.items) || [];
-    const sum = (adv && adv.summary) || { critical: 0, warning: 0, opportunity: 0, healthy: 0 };
+    const charts = [];
+    if (has("loss")) charts.push({ id: "loss", title: has("val_loss") ? "Loss, training and validation" : "Loss", wide: true, toggle: true });
+    if (has("lr")) charts.push({ id: "lr", title: "Learning rate" });
+    if (has("ep_per_sec") && run.tool !== "variance") charts.push({ id: "speed", title: `Speed, ${rateUnit(run)}` });
+    if (has("collect_s") || has("train_s")) charts.push({ id: "time", title: "Time per round", legend: [["Collecting games", C.SERIES[0]], ["Training", C.SERIES[1]]] });
+    if (has("avg_game_len")) charts.push({ id: "length", title: "Average game length, moves" });
 
-    // Update nav tab badge
-    const navBadge = $("badge-advisor");
-    const alertCount = (sum.critical || 0) + (sum.warning || 0);
-    navBadge.textContent = String(alertCount > 0 ? alertCount : items.length);
-    navBadge.className = `tab-badge ${sum.critical > 0 ? "crit" : sum.warning > 0 ? "warn" : ""}`;
-
-    // Summary pills in Composer tab
-    const pillsEl = $("advisor-summary-pills");
-    if (pillsEl) {
-      pillsEl.innerHTML = [
-        sum.critical ? `<span class="badge rose">${sum.critical} Critical</span>` : "",
-        sum.warning ? `<span class="badge amber">${sum.warning} Warning</span>` : "",
-        sum.opportunity ? `<span class="badge cyan">${sum.opportunity} Opportunity</span>` : "",
-        sum.healthy ? `<span class="badge emerald">${sum.healthy} Healthy</span>` : "",
-      ]
-        .filter(Boolean)
+    const el = $("run-charts");
+    const ids = charts.map((c) => c.id).join();
+    // Keep the chart cards while a run streams, so focus and the log switch survive.
+    if (el.dataset.ids !== ids || el.dataset.run !== run.run_id || !el.children.length) {
+      el.dataset.ids = ids;
+      el.dataset.run = run.run_id;
+      el.innerHTML = charts
+        .map(
+          (c) => `<section class="panel ${c.wide ? "chart-wide" : ""}"><div class="panel-head"><h2>${c.title}</h2>
+          ${c.toggle ? `<div class="inline"><span class="legend">${has("val_loss") ? `<span><i class="key" style="background:${C.SERIES[0]}"></i>Training</span><span><i class="key" style="background:${C.SERIES[1]}"></i>Validation</span>` : ""}</span><label class="check"><input type="checkbox" id="loss-log" /> Log scale</label></div>` : ""}
+          ${c.legend ? `<span class="legend">${c.legend.map(([t, col]) => `<span><i class="key" style="background:${col}"></i>${t}</span>`).join("")}</span>` : ""}</div>
+          <div class="chart" id="chart-${c.id}"></div></section>`
+        )
         .join("");
     }
+    el.hidden = !charts.length;
 
-    // Full advisor feed (Tab 3)
-    const feedEl = $("advisor-feed");
-    if (feedEl) {
-      if (!items.length) {
-        feedEl.innerHTML = `<div class="alert-strip ok">All systems nominal — no steering issues detected.</div>`;
-      } else {
-        feedEl.innerHTML = items.map((it, idx) => renderInsightCardHtml(it, idx, false)).join("");
-        wireAdvisorButtons(feedEl, items);
-      }
-    }
+    const line = (id, lines, extra = {}) => {
+      if ($(`chart-${id}`)) C.renderLineChart($(`chart-${id}`), { series: lines, titleFor, wholeX: xKey !== "episodes" && xKey !== "items", ...extra });
+    };
+    line("loss", [{ label: "Training", color: C.SERIES[0], points: points("loss") }, ...(has("val_loss") ? [{ label: "Validation", color: C.SERIES[1], points: points("val_loss") }] : [])], {
+      label: "Loss",
+      height: 260,
+      yFormat: C.fmtSci,
+      log: Boolean($("loss-log") && $("loss-log").checked),
+    });
+    line("lr", [{ label: "Learning rate", color: C.SERIES[0], points: points("lr") }], { label: "Learning rate", yFormat: C.fmtSci });
+    line("speed", [{ label: "Speed", color: C.SERIES[0], points: points("ep_per_sec") }], { label: "Speed", zero: true });
+    line("length", [{ label: "Moves", color: C.SERIES[0], points: points("avg_game_len") }], { label: "Average game length" });
+    if ($("chart-time")) C.renderTimeSplit($("chart-time"), { data: series });
 
-    // Guardrails footer
-    const grEl = $("advisor-guardrails");
-    if (grEl) {
-      const gr = (adv && adv.guardrails) || [];
-      grEl.innerHTML = gr.length
-        ? `<div class="section-label">PureTD Steering Guardrails</div><ul class="gate-list">${gr
-            .map((g) => `<li><span class="gate-bullet">!</span><span>${fmtInlineCode(g)}</span></li>`)
-            .join("")}</ul>`
-        : "";
-    }
-
-    // Top Steering Insights sidebar (Tab 1 Command Center)
-    const cmdList = $("command-insights-list");
-    if (cmdList) {
-      const top = items.slice(0, 4);
-      if (!top.length) {
-        cmdList.innerHTML = `<div class="card-subtitle">No active steering alerts.</div>`;
-      } else {
-        cmdList.innerHTML = top.map((it, idx) => renderInsightCardHtml(it, idx, true)).join("");
-        wireAdvisorButtons(cmdList, top);
-      }
+    const cols = [
+      ["episodes", "Games", C.fmtCompact],
+      ["epoch", "Epoch", String],
+      ["round", "Round", String],
+      ["items", "Done", C.fmtCompact],
+      ["loss", "Loss", C.fmtSci],
+      ["val_loss", "Validation loss", C.fmtSci],
+      ["lr", "Learning rate", C.fmtSci],
+      ["ep_per_sec", "Speed per second", C.fmtCompact],
+      ["collect_s", "Collecting, s", C.fmtCompact],
+      ["train_s", "Training, s", C.fmtCompact],
+      ["avg_game_len", "Game length", C.fmtCompact],
+    ].filter(([k]) => has(k));
+    $("run-table").hidden = !charts.length;
+    if (charts.length && $("run-table").open) {
+      const rows = series.slice(-500).reverse();
+      $("run-table-body").innerHTML = `<table class="table"><thead><tr>${cols.map(([, t]) => `<th class="num">${t}</th>`).join("")}</tr></thead><tbody>${rows
+        .map((d) => `<tr>${cols.map(([k, , f]) => `<td class="num">${Number.isFinite(d[k]) ? f(d[k]) : "—"}</td>`).join("")}</tr>`)
+        .join("")}</tbody></table>${series.length > 500 ? `<p class="hint pad">Showing the latest 500 of ${series.length} rows.</p>` : ""}`;
     }
   }
 
-  // Composer dropdown population & section visibility
-  function populateModelSelects() {
-    const models = state.models || [];
-    const optHtml = (includeNone = true) => {
-      const rows = includeNone ? [`<option value="">(None / Fresh Init)</option>`] : [];
-      models.forEach((m) => {
-        const eq = m.benchmarks && Number.isFinite(m.benchmarks.vs_gnubg0_meq) ? ` [${m.benchmarks.vs_gnubg0_meq >= 0 ? "+" : ""}${m.benchmarks.vs_gnubg0_meq.toFixed(1)} mEq]` : "";
-        rows.push(`<option value="${esc(m.path)}">${esc(m.name)} (${esc(m.arch_label)})${esc(eq)}</option>`);
+  function renderLog() {
+    const el = $("log");
+    const q = $("log-filter").value.trim().toLowerCase();
+    const lines = (q ? state.log.filter((l) => l.toLowerCase().includes(q)) : state.log).slice(-600);
+    const tone = (l) => (/\b(error|traceback|exception|fatal)\b|\bnan\b/i.test(l) ? "log-bad" : /\bwarn/i.test(l) ? "log-warn" : "");
+    el.innerHTML = lines.length ? lines.map((l) => `<div class="${tone(l)}">${esc(l) || " "}</div>`).join("") : `<p class="empty">${q ? "No line matches the filter." : "This run has no log file."}</p>`;
+    if ($("log-follow").checked) el.scrollTop = el.scrollHeight;
+  }
+
+  // ==========================================================================
+  // Models
+  // ==========================================================================
+
+  const bench = (m, key) => (m.benchmarks && Number.isFinite(m.benchmarks[key]) ? m.benchmarks[key] : null);
+  const withCi = (value, ci) => (value === null ? `<span class="muted">Not rated</span>` : `${signed(value)}${Array.isArray(ci) && Number.isFinite(ci[0]) ? `<span class="muted"> ± ${((ci[1] - ci[0]) / 2).toFixed(1)}</span>` : ""}`);
+
+  const MODEL_COLUMNS = [
+    { key: "shape", label: "Model", value: (m) => nameOfModel(m) },
+    { key: "track", label: "Game", value: (m) => gameName(m.track) },
+    { key: "vs_gnubg0", label: "vs GNU 0-ply, mEq", num: true, desc: true, value: (m) => bench(m, "vs_gnubg0_meq") },
+    { key: "vs_prod", label: "vs production, mEq", num: true, desc: true, value: (m) => bench(m, "vs_prod_meq") },
+    { key: "pr", label: "Error rate (PR)", num: true, value: (m) => bench(m, "xg_pr_0ply") },
+    { key: "ms", label: "Time per move", num: true, value: (m) => m.est_2ply_ms },
+    { key: "params", label: "Parameters", num: true, value: (m) => m.params },
+  ];
+
+  function gameName(track) {
+    return { "cubeful-money": "Money with cube", cubeless_prob5: "Match (Prob5)", "cubeless-money": "Money, no cube", dmp: "Single game (DMP)" }[track] || capitalize(String(track || "unknown"));
+  }
+
+  function renderModels() {
+    for (const tab of ["compare", "lineage", "reference"]) {
+      const on = tab === state.modelsTab;
+      $(`models-${tab}`).hidden = !on;
+      $(`tab-${tab}`).setAttribute("aria-selected", String(on));
+      $(`tab-${tab}`).tabIndex = on ? 0 : -1;
+    }
+    if (state.modelsTab === "lineage") return renderLineageTab();
+    if (state.modelsTab === "reference") return renderReference();
+    const cats = [...new Set(state.models.map((m) => m.category))];
+    fillOptions($("models-category"), [["all", "All collections"], ...cats.map((c) => [c, COLLECTIONS[c] || capitalize(c)])]);
+    fillOptions($("diff-a"), modelOptionsFlat());
+    fillOptions($("diff-b"), modelOptionsFlat());
+    renderModelResults();
+    renderDiff();
+  }
+
+  function modelOptionsFlat() {
+    const label = (m) => `${nameOfModel(m)}, ${gameName(m.track)}`;
+    const uses = new Map();
+    for (const m of state.models) uses.set(label(m), (uses.get(label(m)) || 0) + 1);
+    return state.models.map((m) => [m.path, uses.get(label(m)) > 1 ? `${label(m)} (${m.name})` : label(m)]);
+  }
+
+  const gameLegend = (present) => ["Money with cube", "Match (Prob5)", "Cubeless and DMP"].map((t, i) => (present.has(i) ? `<span><i class="key" style="background:${C.SERIES[i]}"></i>${t}</span>` : "")).join("");
+
+  function renderModelResults() {
+    const q = $("models-search").value.trim().toLowerCase();
+    const track = $("models-track").value;
+    const cat = $("models-category").value;
+    const slot = { cubeful: 0, prob5: 1, other: 2 }[track];
+    const { key, dir } = state.sort;
+    const col = MODEL_COLUMNS.find((c) => c.key === key);
+    const rows = state.models
+      .filter((m) => (slot === undefined || C.trackSlot(m.track) === slot) && (cat === "all" || m.category === cat) && (!q || `${m.path} ${nameOfModel(m)} ${m.arch_label} ${m.md5}`.toLowerCase().includes(q)))
+      .sort((a, b) => {
+        const va = col.value(a);
+        const vb = col.value(b);
+        if (va === null || vb === null) return (va === null) - (vb === null); // unrated models always last
+        return (typeof va === "number" ? va - vb : String(va).localeCompare(String(vb))) * dir;
       });
-      return rows.join("");
-    };
+    $("models-count").textContent = rows.length === state.models.length ? count(rows.length, "model") : `${rows.length} of ${count(state.models.length, "model")}`;
 
-    const setPreserving = (id, html, fallbackVal = null) => {
-      const el = $(id);
-      if (!el) return;
-      const prev = el.value;
-      el.innerHTML = html;
-      if (prev && Array.from(el.options).some((o) => o.value === prev)) {
-        el.value = prev;
-      } else if (fallbackVal && Array.from(el.options).some((o) => o.value === fallbackVal)) {
-        el.value = fallbackVal;
-      }
-    };
+    const present = new Set(rows.map((m) => C.trackSlot(m.track)));
+    $("pareto-legend").innerHTML = gameLegend(present);
+    C.renderParetoScatter($("pareto-chart"), {
+      models: rows,
+      xMode: state.paretoX,
+      selectedA: state.diffA,
+      selectedB: state.diffB,
+      nameOf: nameOfModel,
+      shortNameOf: (m) => {
+        const s = layersOf(m);
+        return `${s.length}L ${s.slice(0, 3).join("·")}${s.length > 3 ? "…" : ""}`;
+      },
+      onSelect: (m) => chooseModel("A", m.path),
+    });
 
-    const prodCubeful = (models.find((m) => m.category === "production" && m.name.includes("cubeful_money_512_512_256_256")) || models[0] || {}).path || "";
-    const exp5l = (models.find((m) => m.name.includes("cubeful_money_768_768")) || models[0] || {}).path || "";
-
-    setPreserving("comp-base-ckpt", optHtml(true), prodCubeful);
-    setPreserving("comp-teacher-ckpt", optHtml(true), exp5l);
-    setPreserving("comp-var-side1", optHtml(false), exp5l);
-    setPreserving("comp-var-side2", optHtml(false), prodCubeful);
-    setPreserving("pwr-side1", optHtml(false), exp5l);
-    setPreserving("pwr-side2", optHtml(false), prodCubeful);
-    setPreserving("diff-select-a", optHtml(false), state.diffModelA || exp5l);
-    setPreserving("diff-select-b", optHtml(false), state.diffModelB || prodCubeful);
+    $("models-head").innerHTML =
+      `<th>Compare</th>` +
+      MODEL_COLUMNS.map((c) => {
+        const on = c.key === key;
+        return `<th class="${c.num ? "num" : ""}" ${on ? `aria-sort="${dir > 0 ? "ascending" : "descending"}"` : ""}><button type="button" data-sort="${c.key}">${c.label}<span aria-hidden="true">${on ? (dir > 0 ? " ↑" : " ↓") : ""}</span></button></th>`;
+      }).join("");
+    $("models-body").innerHTML = rows.length
+      ? rows
+          .map((m) => {
+            const b = m.benchmarks || {};
+            const spill = Number(m.l2_mb_10t) > 16;
+            return `<tr>
+              <td><span class="ab"><button type="button" data-pick="A" data-id="${esc(m.path)}" aria-pressed="${m.path === state.diffA}" aria-label="Compare ${esc(m.name)} as model A">A</button><button type="button" data-pick="B" data-id="${esc(m.path)}" aria-pressed="${m.path === state.diffB}" aria-label="Compare ${esc(m.name)} as model B">B</button></span></td>
+              <td><b class="model-name">${esc(nameOfModel(m))}</b><span class="sub" title="${esc(m.path)}, MD5 ${esc(m.md5 || "unknown")}">${esc(m.name)}</span></td>
+              <td class="nowrap">${esc(gameName(m.track))}<span class="sub">${esc(collectionOf(m))}</span></td>
+              <td class="num">${withCi(bench(m, "vs_gnubg0_meq"), b.vs_gnubg0_ci)}</td>
+              <td class="num">${bench(m, "vs_prod_meq") === null ? "—" : withCi(b.vs_prod_meq, b.vs_prod_ci)}</td>
+              <td class="num">${bench(m, "xg_pr_0ply") === null ? "—" : b.xg_pr_0ply.toFixed(2)}</td>
+              <td class="num">${m.est_2ply_ms.toFixed(1)} ms${spill ? `<span class="sub">Exceeds L2 cache</span>` : ""}</td>
+              <td class="num">${C.fmtCompact(m.params)}</td>
+            </tr>`;
+          })
+          .join("")
+      : `<tr><td colspan="8" class="empty">No model matches. <button type="button" class="link" data-action="clear-models">Clear the filters</button></td></tr>`;
   }
 
-  function syncComposerToolVisibility() {
-    const tool = $("comp-tool").value;
-    $("comp-sec-train").style.display = tool === "train_batch" || tool === "train_prob5" || tool === "collect_positions" ? "grid" : "none";
-    $("comp-sec-distill").style.display = tool === "distill" ? "grid" : "none";
-    $("comp-sec-label").style.display = tool === "label_bank" ? "grid" : "none";
-    $("comp-sec-swa").style.display = tool === "average_checkpoints" ? "grid" : "none";
-    $("comp-sec-variance").style.display = tool === "variance" ? "grid" : "none";
+  function chooseModel(side, path) {
+    const other = side === "A" ? "diffB" : "diffA";
+    const mine = side === "A" ? "diffA" : "diffB";
+    if (state[other] === path) state[other] = state[mine]; // choosing the other model swaps the two
+    state[mine] = path;
+    renderModelResults();
+    renderDiff();
   }
 
-  function buildComposerPayload() {
-    const tool = $("comp-tool").value;
-    const hiddenRaw = $("comp-hidden").value.trim();
-    const hidden = hiddenRaw
-      .split(/[,\s]+/)
-      .map((x) => parseInt(x, 10))
-      .filter((n) => Number.isFinite(n) && n > 0);
+  let diffToken = 0;
 
-    const saveMinRaw = $("comp-save-every-min") ? parseFloat($("comp-save-every-min").value) : 15;
-    const payload = {
-      tool,
-      game_mode: $("comp-game-mode").value,
-      hidden: hidden.length ? hidden : [512, 512, 256, 256],
-      base_ckpt: $("comp-base-ckpt").value || null,
-      save_path: $("comp-save-path").value.trim() || "working_models/gm_run.pt",
-      auto_resume: $("comp-auto-resume") ? Boolean($("comp-auto-resume").checked) : true,
-      save_every_minutes: Number.isFinite(saveMinRaw) && saveMinRaw >= 0 ? saveMinRaw : 15,
-      caffeinate: Boolean($("comp-caffeinate").checked),
-      device: $("comp-device").value,
-      workers: parseInt($("comp-workers").value, 10) || 10,
-      stage_id: state.composerStageId || null,
-    };
-
-    if (tool === "train_batch" || tool === "train_prob5" || tool === "collect_positions") {
-      payload.oneply = Boolean($("comp-oneply").checked);
-      payload.pipeline_collect = Boolean($("comp-pipeline-collect").checked);
-      payload.expand = Boolean($("comp-expand") && $("comp-expand").checked);
-      payload.episodes = parseInt($("comp-episodes").value, 10) || 1000000;
-      payload.episodes_per_round = parseInt($("comp-ep-round").value, 10) || 20000;
-      payload.batch_size = parseInt($("comp-batch-size").value, 10) || 2048;
-      payload.lr = parseFloat($("comp-lr").value) || 1e-5;
-      payload.end_lr = parseFloat($("comp-end-lr").value) || 3e-7;
-      payload.grad_clip = parseFloat($("comp-grad-clip").value) || 0;
-      payload.save_every = parseInt($("comp-save-every").value, 10) || 0;
-      payload.warmup_cycles = parseInt($("comp-warmup").value, 10) || 0;
-      payload.boltzmann_temp = parseFloat($("comp-boltzmann").value) || 0;
-    } else if (tool === "distill") {
-      payload.teacher_ckpt = $("comp-teacher-ckpt").value || null;
-      payload.bank_path = $("comp-bank-path").value.trim() || null;
-      payload.epochs = parseInt($("comp-epochs").value, 10) || 20;
-      payload.batch_size = parseInt($("comp-batch-size").value, 10) || 2048;
-      payload.lr = parseFloat($("comp-lr").value) || 3e-4;
-      payload.end_lr = parseFloat($("comp-end-lr").value) || 1e-6;
-      payload.grad_clip = parseFloat($("comp-grad-clip").value) || 1.0;
-      payload.lr_schedule = $("comp-lr-schedule").value;
-      payload.use_bank_targets = Boolean($("comp-use-bank-targets").checked);
-    } else if (tool === "label_bank") {
-      const number = (id) => Number($(id).value === "" ? $(id).defaultValue : $(id).value);
-      payload.hard_positions = number("comp-hard-pos");
-      payload.broad_positions = number("comp-broad-pos");
-      payload.hard_weight = number("comp-hard-weight");
-      payload.rollout_trials = number("comp-rollout-trials");
-      payload.rollout_truncate = number("comp-rollout-trunc");
-      payload.rollout_vr_plies = number("comp-rollout-vr-plies");
-      // Rust accepts all u64 seeds, including integers too large for a JS Number.
-      payload.seed = $("comp-label-seed").value.trim();
-      payload.explore_prob = number("comp-explore-prob");
-      payload.include_siblings = $("comp-include-siblings").checked;
-      payload.sibling_top_k = number("comp-sibling-top-k");
-    } else if (tool === "average_checkpoints") {
-      payload.ckpts = $("comp-swa-ckpts")
-        .value.split(/\n+/)
-        .map((s) => s.trim())
-        .filter(Boolean);
-    } else if (tool === "variance") {
-      payload.side1 = $("comp-var-side1").value;
-      payload.side2 = $("comp-var-side2").value;
-      payload.pairs = parseInt($("comp-var-pairs").value, 10) || 5000;
-      payload.backend = $("comp-var-backend").value;
-      payload.plies1 = parseInt($("comp-var-plies1").value, 10) || 0;
-      payload.plies2 = parseInt($("comp-var-plies2").value, 10) || 0;
+  async function renderDiff() {
+    $("diff-a").value = state.diffA;
+    $("diff-b").value = state.diffB;
+    const a = modelAt(state.diffA);
+    const b = modelAt(state.diffB);
+    const el = $("diff-body");
+    if (!a || !b) {
+      el.innerHTML = `<p class="empty">Choose two models.</p>`;
+      return;
     }
-    return payload;
+    const row = (label, va, vb, delta, better) =>
+      `<tr><th scope="row">${label}</th><td class="num">${va}</td><td class="num">${vb}</td><td class="num">${delta === null ? "—" : `${delta}${better ? `<span class="sub">${better} better</span>` : ""}`}</td></tr>`;
+    const compare = (va, vb, { fmt, higher, digits = 1 }) => {
+      const missing = va === null || vb === null;
+      const d = missing ? null : va - vb;
+      const better = missing || Math.abs(d) < 1e-9 ? "" : d > 0 === higher ? "A" : "B";
+      return [va === null ? "—" : fmt(va), vb === null ? "—" : fmt(vb), d === null ? null : Math.abs(d) >= 1000 ? `${d > 0 ? "+" : "−"}${C.fmtCompact(Math.abs(d))}` : signed(d, digits), better];
+    };
+    const same = C.trackSlot(a.track) === C.trackSlot(b.track);
+    el.innerHTML = `
+      <table class="table diff">
+        <thead><tr><td></td><th class="num">A</th><th class="num">B</th><th class="num">A minus B</th></tr></thead>
+        <tbody>
+          ${row("Against GNU 0-ply, mEq", ...compare(bench(a, "vs_gnubg0_meq"), bench(b, "vs_gnubg0_meq"), { fmt: (v) => signed(v), higher: true }))}
+          ${row("Error rate (PR)", ...compare(bench(a, "xg_pr_0ply"), bench(b, "xg_pr_0ply"), { fmt: (v) => v.toFixed(2), higher: false, digits: 2 }))}
+          ${row("Time per move, ms", ...compare(a.est_2ply_ms, b.est_2ply_ms, { fmt: (v) => v.toFixed(1), higher: false }))}
+          ${row("L2 cache, MB of 16", ...compare(a.l2_mb_10t, b.l2_mb_10t, { fmt: (v) => v.toFixed(1), higher: false }))}
+          ${row("Parameters", ...compare(a.params, b.params, { fmt: C.fmtCompact, higher: false }).slice(0, 3), "")}
+        </tbody>
+      </table>
+      <div class="pad stack-small">
+        ${same ? "" : `<p class="notice">These models play different games, so their mEq figures are not directly comparable.</p>`}
+        <button type="button" class="btn btn-primary" data-action="evaluate-pair">Set up a match between A and B</button>
+        <details id="diff-training"><summary>Training settings that differ</summary><div id="diff-params"><p class="muted">Loading…</p></div></details>
+      </div>`;
+    const token = ++diffToken;
+    let rows;
+    try {
+      rows = (await get(`/api/models/diff?${new URLSearchParams({ a: a.path, b: b.path })}`)).train_params_diff || [];
+    } catch (err) {
+      if (token === diffToken && $("diff-params")) $("diff-params").innerHTML = `<p>${esc(err.message)}</p>`;
+      return;
+    }
+    if (token !== diffToken || !$("diff-params")) return;
+    const show = (v) => (v === null || v === undefined ? "Not recorded" : typeof v === "object" ? JSON.stringify(v) : String(v));
+    $("diff-params").innerHTML = rows.length
+      ? `<dl class="param-diff">${rows.map((r) => `<dt><code>${esc(r.key)}</code></dt><dd><b>A</b><span>${esc(show(r.a))}</span></dd><dd><b>B</b><span>${esc(show(r.b))}</span></dd>`).join("")}</dl>`
+      : `<p class="muted">The recorded settings are the same.</p>`;
   }
 
-  function applyPayloadToComposer(p) {
-    if (!p || typeof p !== "object") return;
-    state.composerStageId = p.stage_id || null;
-    if (p.tool) $("comp-tool").value = p.tool;
-    if (p.game_mode) $("comp-game-mode").value = p.game_mode;
-    if (p.hidden) {
-      const csv = Array.isArray(p.hidden) ? p.hidden.join(",") : String(p.hidden);
-      $("comp-hidden").value = csv;
-      const presetSel = $("comp-arch-preset");
-      presetSel.value = Array.from(presetSel.options).some((o) => o.value === csv) ? csv : "custom";
-    }
-    const setSelectIf = (id, val) => {
-      if (!val) return;
-      const el = $(id);
-      if (!el) return;
-      if (!Array.from(el.options).some((o) => o.value === val)) {
-        const opt = document.createElement("option");
-        opt.value = val;
-        opt.textContent = val;
-        el.appendChild(opt);
-      }
-      el.value = val;
-    };
-    setSelectIf("comp-base-ckpt", p.base_ckpt);
-    setSelectIf("comp-teacher-ckpt", p.teacher_ckpt);
-    setSelectIf("comp-var-side1", p.side1);
-    setSelectIf("comp-var-side2", p.side2);
+  function renderLineageTab() {
+    C.renderLineage($("lineage-chart"), {
+      nodes: state.lineage.nodes || [],
+      edges: state.lineage.edges || [],
+      nameOf: nameOfModel,
+      collectionOf: (n) => `${collectionOf(n)}, ${gameName(n.track)}`,
+      relationLabel: (r) => RELATIONS[r] || capitalize(String(r).replace(/_/g, " ")),
+    });
+    $("lineage-legend").innerHTML = gameLegend(new Set((state.lineage.nodes || []).map((n) => C.trackSlot(n.track))));
+    const linked = new Set((state.lineage.edges || []).flatMap((e) => [e.from, e.to]));
+    const rest = (state.lineage.nodes || []).filter((n) => !linked.has(n.id));
+    $("lineage-rest").textContent = rest.length ? `No recorded parent or child: ${rest.map((n) => n.name).join(", ")}.` : "";
+  }
 
-    if (p.save_path !== undefined) $("comp-save-path").value = p.save_path;
-    if (p.bank_path !== undefined) $("comp-bank-path").value = p.bank_path;
-    if (p.episodes !== undefined) $("comp-episodes").value = p.episodes;
-    if (p.episodes_per_round !== undefined) $("comp-ep-round").value = p.episodes_per_round;
-    if (p.batch_size !== undefined) $("comp-batch-size").value = p.batch_size;
-    if (p.lr !== undefined) $("comp-lr").value = p.lr;
-    if (p.end_lr !== undefined) $("comp-end-lr").value = p.end_lr;
-    if (p.grad_clip !== undefined) $("comp-grad-clip").value = p.grad_clip;
-    if (p.save_every !== undefined) $("comp-save-every").value = p.save_every;
-    if (p.warmup_cycles !== undefined) $("comp-warmup").value = p.warmup_cycles;
-    if (p.workers !== undefined) $("comp-workers").value = p.workers;
-    if (p.device !== undefined) $("comp-device").value = p.device;
-    if (p.boltzmann_temp !== undefined) $("comp-boltzmann").value = p.boltzmann_temp;
-    if (p.oneply !== undefined) $("comp-oneply").checked = Boolean(p.oneply);
-    if (p.pipeline_collect !== undefined) $("comp-pipeline-collect").checked = Boolean(p.pipeline_collect);
-    if ($("comp-expand")) $("comp-expand").checked = Boolean(p.expand);
-    if (p.epochs !== undefined) $("comp-epochs").value = p.epochs;
-    if (p.lr_schedule !== undefined) $("comp-lr-schedule").value = p.lr_schedule;
-    if (p.use_bank_targets !== undefined) $("comp-use-bank-targets").checked = Boolean(p.use_bank_targets);
-    if (p.hard_positions !== undefined) $("comp-hard-pos").value = p.hard_positions;
-    if (p.broad_positions !== undefined) $("comp-broad-pos").value = p.broad_positions;
-    if (p.hard_weight !== undefined) $("comp-hard-weight").value = p.hard_weight;
-    if (p.rollout_trials !== undefined) $("comp-rollout-trials").value = p.rollout_trials;
-    if (p.rollout_truncate !== undefined) $("comp-rollout-trunc").value = p.rollout_truncate;
-    if (p.rollout_vr_plies !== undefined) $("comp-rollout-vr-plies").value = p.rollout_vr_plies;
-    if (p.tool === "label_bank") {
-      $("comp-label-seed").value = String(p.seed ?? $("comp-label-seed").defaultValue);
-      $("comp-explore-prob").value = p.explore_prob ?? $("comp-explore-prob").defaultValue;
-      $("comp-include-siblings").checked = Boolean(p.include_siblings);
-      $("comp-sibling-top-k").value = p.sibling_top_k ?? $("comp-sibling-top-k").defaultValue;
-    }
-    if (Array.isArray(p.ckpts)) $("comp-swa-ckpts").value = p.ckpts.join("\n");
-    if (p.pairs !== undefined) $("comp-var-pairs").value = p.pairs;
-    if (p.backend !== undefined) $("comp-var-backend").value = p.backend;
-    if (p.plies1 !== undefined) $("comp-var-plies1").value = p.plies1;
-    if (p.plies2 !== undefined) $("comp-var-plies2").value = p.plies2;
-    if (p.auto_resume !== undefined && $("comp-auto-resume")) $("comp-auto-resume").checked = Boolean(p.auto_resume);
-    if (p.save_every_minutes !== undefined && $("comp-save-every-min")) $("comp-save-every-min").value = p.save_every_minutes;
-    if (p.caffeinate !== undefined) $("comp-caffeinate").checked = Boolean(p.caffeinate);
+  function renderReference() {
+    const rows = (state.system && state.system.reference_benchmarks) || [];
+    $("reference-body").innerHTML = rows.length
+      ? rows.map((b) => `<tr><td>${esc(b.name)}</td><td>${esc(gameName(b.track))}</td><td class="num">${esc(b.vs_gnubg0 ?? "—")}</td><td class="num">${esc(b.vs_gnubg1 ?? "—")}</td><td class="num">${esc(b.xg_pr ?? "—")}</td><td>${esc(b.notes || "")}</td></tr>`).join("")
+      : `<tr><td colspan="6" class="empty">No reference results are recorded.</td></tr>`;
+  }
 
-    syncComposerToolVisibility();
+  // ==========================================================================
+  // Roadmap
+  // ==========================================================================
+
+  function stageStatus(s) {
+    if (s.matched_run_resumable && s.status !== "completed" && s.status !== "running") return { key: "paused", label: "Paused", tone: "warn" };
+    return {
+      completed: { key: "done", label: "Done", tone: "good" },
+      running: { key: "running", label: "Running", tone: "live" },
+      gated: { key: "blocked", label: "Waiting", tone: "idle" },
+      not_started: { key: "ready", label: "Ready", tone: "ready" },
+    }[s.status] || { key: "ready", label: capitalize(s.status), tone: "idle" };
+  }
+
+  function renderRoadmapView() {
+    const plan = trackPlan();
+    if (!plan) return;
+    const done = plan.stages.filter((s) => s.status === "completed").length;
+    $("roadmap-lede").textContent = `The steps from today's models to a grandmaster-strength engine for ${TRACKS[state.track].long}. ${done} of ${plan.stages.length} are done. Target error rate (PR): ${plan.target_gm_pr}, then ${plan.target_sgm_pr}.`.replace(/PR\): Prob5Jan PR /, "PR): ").replace(/then Prob5Jan PR /, "then ");
+    $("roadmap-legend").innerHTML = [["good", "Done"], ["ready", "Ready to start"], ["live", "Running"], ["idle", "Waiting for an earlier step"]].map(([t, l]) => `<span class="status status-${t}">${l}</span>`).join("");
+    if (!plan.stages.some((s) => s.id === state.stageId)) state.stageId = (nextStage() || plan.stages[0]).id;
+    C.renderRoadmap($("roadmap-chart"), { stages: plan.stages, edges: plan.edges, selectedId: state.stageId, statusOf: stageStatus });
+    renderStage();
+    const gates = (state.system && state.system.gates) || [];
+    $("gates").innerHTML = gates
+      .map(
+        (g) => `<div><h3>${esc(g.tier)}: ${esc(g.name.replace(/ Gate$/, "").toLowerCase().replace(/^./, (c) => c.toUpperCase()))}</h3>
+        <p class="muted">${count(g.games, "game")} · ± ${g.ci_target_meq} mEq · ${esc(estimateText(g.runtime_m4))}</p>
+        <ul>${g.criteria.map((c) => `<li>${rich(c)}</li>`).join("")}</ul></div>`
+      )
+      .join("");
+  }
+
+  function renderStage() {
+    const plan = trackPlan();
+    const s = plan.stages.find((x) => x.id === state.stageId);
+    if (!s) return;
+    const st = stageStatus(s);
+    const names = new Map(plan.stages.map((x) => [x.id, x]));
+    const waiting = (s.depends_on || []).filter((d) => names.get(d) && names.get(d).status !== "completed");
+    const fact = (label, value) => (value ? `<div><dt>${label}</dt><dd>${value}</dd></div>` : "");
+    $("stage-detail").innerHTML = `
+      <div class="panel-head">
+        <div><p class="eyebrow">${esc(s.phase)}</p><h2>${esc(s.title)}</h2></div>
+        <span class="status status-${st.tone}">${st.label}</span>
+      </div>
+      <div class="stage-body">
+        <div class="stack-small">
+          <p>${rich(s.description || "")}</p>
+          ${waiting.length ? `<p class="notice">Waiting for ${waiting.map((d) => `<button type="button" class="link" data-stage="${esc(d)}">${esc(names.get(d).title)}</button>`).join(" and ")}. You can prepare the settings now.</p>` : ""}
+          <div class="inline">
+            ${s.matched_run_resumable && s.matched_run_id && s.status !== "running" ? `<button type="button" class="btn btn-primary" data-action="resume" data-id="${esc(s.matched_run_id)}">Resume run</button>` : ""}
+            ${s.composer_preset ? `<button type="button" class="btn ${s.status === "not_started" && !s.matched_run_resumable ? "btn-primary" : ""}" data-action="prepare-stage" data-id="${esc(s.id)}">${s.status === "completed" ? "Set up again" : "Review settings"}</button>` : ""}
+            ${s.matched_run_id ? `<a class="btn" href="#runs/${encodeURIComponent(s.matched_run_id)}">Open its latest run</a>` : ""}
+          </div>
+          ${s.command ? `<details><summary>Command</summary><pre class="command">${esc(s.command)}</pre><button type="button" class="btn btn-small" data-action="copy-stage">Copy command</button></details>` : ""}
+        </div>
+        <div class="stack-small">
+          ${(s.gate_criteria || []).length ? `<div><h3>Done when</h3><ul class="rules">${s.gate_criteria.map((g) => `<li>${rich(g)}</li>`).join("")}</ul></div>` : ""}
+          <dl class="facts">
+            ${fact("Takes", esc(estimateText(s.est_label)))}
+            ${fact("Starts from", s.parent_artifact ? `<code>${esc(s.parent_artifact)}</code>` : "")}
+            ${fact("Produces", s.output_artifact ? `<code>${esc(s.output_artifact)}</code>${s.output_exists ? " (exists)" : ""}` : "")}
+          </dl>
+        </div>
+      </div>`;
+  }
+
+  // ==========================================================================
+  // New run: one table of fields, one list of fields per job
+  // ==========================================================================
+
+  const FIELDS = {
+    game_mode: { label: "Game", type: "select", options: [["cubeful-money", "Money with cube"], ["cubeless-money", "Money, no cube"], ["dmp", "Single game (DMP)"]] },
+    base_ckpt: { label: "Start from", type: "model", none: "New network, random weights" },
+    teacher_ckpt: { label: "Teacher model", type: "model" },
+    hidden: { label: "Network shape", type: "shape", help: "Hidden layer widths. Multiples of 64 run fastest." },
+    episodes: { label: "Games to play", type: "int", min: 1000, big: true },
+    episodes_per_round: { label: "Games per round", type: "int", min: 100, big: true },
+    batch_size: { label: "Batch size", type: "int", min: 64 },
+    lr: { label: "Learning rate at start", type: "float" },
+    end_lr: { label: "Learning rate at end", type: "float" },
+    lr_schedule: { label: "Learning rate curve", type: "select", options: [["cosine", "Cosine"], ["linear", "Linear"]] },
+    grad_clip: { label: "Gradient clipping", type: "float", help: "0 turns it off." },
+    warmup_cycles: { label: "Warm-up cycles", type: "int", min: 0 },
+    save_every: { label: "Checkpoint every", type: "int", min: 0, unit: "games", big: true, help: "0 turns it off." },
+    save_every_minutes: { label: "Autosave every", type: "float", unit: "minutes", help: "0 turns it off." },
+    workers: { label: "Worker threads", type: "int", min: 1, max: 14 },
+    device: { label: "Train on", type: "select", options: [["mlx", "GPU (MLX)"], ["cpu", "CPU"]] },
+    boltzmann_temp: { label: "Move randomness", type: "float", help: "Above 0 collects games about 15 times slower." },
+    epochs: { label: "Passes over the data", type: "int", min: 1 },
+    bank_path: { label: "Position file", type: "text", help: "Path to an .npz file made by Collect positions or Label positions." },
+    hard_positions: { label: "Hard positions", type: "int", min: 0, big: true, help: "Contact and cube decisions, labelled by rollout." },
+    broad_positions: { label: "Broad positions", type: "int", min: 0, big: true, help: "Ordinary self-play, labelled by 2-ply search." },
+    hard_weight: { label: "Weight of hard positions", type: "float" },
+    rollout_trials: { label: "Rollout trials", type: "int", min: 1 },
+    rollout_truncate: { label: "Rollout length", type: "int", min: 0, unit: "plies" },
+    rollout_vr_plies: { label: "Variance reduction depth", type: "int", min: 0, unit: "plies" },
+    seed: { label: "Random seed", type: "text" },
+    explore_prob: { label: "Exploration probability", type: "float" },
+    sibling_top_k: { label: "2-ply moves per turn", type: "int", min: 1 },
+    ckpts: { label: "Checkpoints to average", type: "lines", help: "One path per line, at least two. Wildcards such as *.pt are not expanded." },
+    save_path: { label: "Save as", type: "text", wide: true },
+    oneply: { label: "Look one roll ahead for training targets", type: "bool", help: "Stronger targets, far slower (--oneply)." },
+    cube_plies: { label: "Look one roll ahead for cube targets too", type: "bool", help: "Money with cube only (--cube-plies 1)." },
+    expand: { label: "Widen the starting model to a new shape", type: "bool", help: "Keeps what it learned (--expand)." },
+    pipeline_collect: { label: "Collect games while training", type: "bool", help: "--pipeline-collect" },
+    use_bank_targets: { label: "Learn from the labels stored in the position file", type: "bool", help: "No teacher model needed (--use-bank-targets)." },
+    include_siblings: { label: "Also label the alternative moves", type: "bool" },
+    auto_resume: { label: "Continue automatically if a saved state exists", type: "bool", help: "--auto-resume" },
+    caffeinate: { label: "Keep the Mac awake", type: "bool", help: "caffeinate -i" },
+  };
+
+  const stamp = () => {
+    const d = new Date();
+    const two = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}${two(d.getMonth() + 1)}${two(d.getDate())}_${two(d.getHours())}${two(d.getMinutes())}`;
+  };
+  const isMatchTrack = () => state.track === "cubeless_prob5";
+  const production = (match) => (isProdName(match) || {}).path || "";
+  const isProdName = (match) => state.models.find((m) => m.category === "production" && m.track === (match ? "cubeless_prob5" : "cubeful-money") && layersOf(m).length === 4);
+  const strongest = (match) => {
+    const list = state.models.filter((m) => m.track === (match ? "cubeless_prob5" : "cubeful-money") && m.category === "experimental" && bench(m, "vs_gnubg0_meq") !== null);
+    return (list.sort((a, b) => bench(b, "vs_gnubg0_meq") - bench(a, "vs_gnubg0_meq"))[0] || {}).path || "";
+  };
+
+  const trainFields = {
+    more: ["episodes_per_round", "batch_size", "save_every", "save_every_minutes", "grad_clip", "warmup_cycles", "workers", "device", "pipeline_collect", "auto_resume", "caffeinate"],
+    defaults: { hidden: [512, 512, 256, 256], episodes: 1e7, episodes_per_round: 20000, batch_size: 2048, lr: 1e-5, end_lr: 3e-7, save_every: 1e6, save_every_minutes: 15, grad_clip: 1, warmup_cycles: 0, workers: 10, device: "mlx", oneply: true, expand: false, pipeline_collect: true, auto_resume: true, caffeinate: true },
+  };
+
+  const JOBS = {
+    train_batch: {
+      name: "Train a money model",
+      about: "Improve a model through self-play",
+      main: ["game_mode", "episodes", "base_ckpt", "expand", "hidden", "lr", "end_lr", "oneply", "save_path"],
+      more: ["cube_plies", ...trainFields.more.slice(0, 6), "boltzmann_temp", ...trainFields.more.slice(6)],
+      defaults: () => ({ ...trainFields.defaults, game_mode: "cubeful-money", base_ckpt: production(false), boltzmann_temp: 0, cube_plies: false, save_path: `working_models/money_${stamp()}.pt` }),
+    },
+    train_prob5: {
+      name: "Train a match model",
+      about: "Self-play for the five-output model",
+      main: ["base_ckpt", "expand", "hidden", "episodes", "lr", "end_lr", "oneply", "save_path"],
+      wide: ["episodes"],
+      more: trainFields.more,
+      fixed: { game_mode: "cubeless-money" },
+      models: (m) => m.input_size === 196,
+      defaults: () => ({ ...trainFields.defaults, base_ckpt: production(true), save_path: `working_models/match_${stamp()}.pt` }),
+    },
+    distill: {
+      name: "Distill a model",
+      about: "Teach a model from a stronger one or from labels",
+      gameFromModel: true,
+      main: ["base_ckpt", "hidden", "use_bank_targets", "teacher_ckpt", "bank_path", "epochs", "lr", "end_lr", "save_path"],
+      more: ["batch_size", "lr_schedule", "grad_clip", "device", "save_every_minutes", "auto_resume", "caffeinate"],
+      labels: { base_ckpt: "Model to improve" },
+      defaults: () => ({ game_mode: isMatchTrack() ? "cubeless-money" : "cubeful-money", base_ckpt: production(isMatchTrack()), hidden: [512, 512, 256, 256], use_bank_targets: false, teacher_ckpt: strongest(isMatchTrack()), bank_path: "", epochs: 20, lr: 3e-4, end_lr: 3e-6, batch_size: 2048, lr_schedule: "cosine", grad_clip: 1, device: "mlx", save_every_minutes: 15, auto_resume: true, caffeinate: true, save_path: `working_models/distilled_${stamp()}.pt` }),
+    },
+    variance: { name: "Compare two models", about: "Play a match with dice luck removed", custom: true, defaults: () => ({ side1: state.diffA || strongest(false), side2: state.diffB || production(false), plies1: 0, plies2: 0, pairs: 5000, backend: "auto", caffeinate: true, save_path: `logs/vr_eval_${stamp()}.npz` }) },
+    collect_positions: {
+      name: "Collect positions",
+      about: "Record positions from self-play",
+      gameFromModel: true,
+      main: ["base_ckpt", "episodes", "oneply", "save_path"],
+      more: ["workers", "seed", "caffeinate"],
+      labels: { base_ckpt: "Model that plays", oneply: "Play at 1-ply" },
+      required: ["base_ckpt"],
+      defaults: () => ({ game_mode: isMatchTrack() ? "cubeless-money" : "cubeful-money", base_ckpt: strongest(isMatchTrack()), episodes: 40000, oneply: false, workers: 14, seed: "20261206", caffeinate: true, save_path: `working_models/positions_${stamp()}.npz` }),
+    },
+    label_bank: {
+      name: "Label positions",
+      about: "Score positions with search and rollouts",
+      gameFromModel: true,
+      main: ["base_ckpt", "broad_positions", "hard_positions", "save_path"],
+      more: ["hard_weight", "rollout_trials", "rollout_truncate", "rollout_vr_plies", "explore_prob", "include_siblings", "sibling_top_k", "seed", "workers", "auto_resume", "caffeinate"],
+      labels: { base_ckpt: "Model that labels" },
+      exported: true,
+      required: ["base_ckpt"],
+      defaults: () => {
+        const teacher = state.models.find((m) => m.path === production(isMatchTrack()) && m.bgnv_path) || {};
+        return { game_mode: isMatchTrack() ? "cubeless-money" : "cubeful-money", base_ckpt: teacher.bgnv_path || "", broad_positions: 400000, hard_positions: 30000, hard_weight: 4, rollout_trials: 144, rollout_truncate: 8, rollout_vr_plies: 6, explore_prob: 0.12, include_siblings: false, sibling_top_k: 3, seed: "20261206", workers: 14, auto_resume: true, caffeinate: true, save_path: `working_models/labels_${stamp()}.npz` };
+      },
+    },
+    average_checkpoints: {
+      name: "Average checkpoints",
+      about: "Blend late checkpoints into a steadier one",
+      main: ["ckpts", "save_path"],
+      more: ["caffeinate"],
+      defaults: () => ({ ckpts: [], caffeinate: true, save_path: `working_models/average_${stamp()}.pt` }),
+    },
+    export_bgnv: {
+      name: "Export for Rust",
+      about: "Convert a checkpoint for the analysis engine",
+      main: ["base_ckpt", "save_path"],
+      more: [],
+      labels: { base_ckpt: "Model to export" },
+      required: ["base_ckpt"],
+      defaults: () => {
+        const base = strongest(isMatchTrack());
+        return { base_ckpt: base, save_path: exportPath(base) };
+      },
+    },
+  };
+
+  const exportPath = (pt) => `local-exports/${String(pt || "model").split("/").pop().replace(/\.pt$/, "")}.bin`;
+  const SHAPES = [[512, 512, 256, 256], [768, 768, 256, 256, 256], [768, 768, 512, 256, 256], [768, 512, 256, 256, 256, 256], [1024, 1024, 512, 256, 256]];
+  const formValues = () => (state.forms[state.tool] ??= JOBS[state.tool].defaults());
+
+  /** Open the form filled with a payload from the roadmap, a suggestion or a comparison. */
+  function prepare(payload, stage = null) {
+    const tool = JOBS[payload.tool] ? payload.tool : "train_batch";
+    state.tool = tool;
+    const values = JOBS[tool].defaults();
+    const known = JOBS[tool].custom ? ["side1", "side2", "plies1", "plies2", "pairs", "backend"] : [...JOBS[tool].main, ...JOBS[tool].more, ...(JOBS[tool].gameFromModel ? ["game_mode"] : [])];
+    state.extras = {};
+    for (const [k, v] of Object.entries(payload)) {
+      if (k === "tool" || k === "stage_id" || v === undefined || v === null) continue;
+      if (known.includes(k)) values[k] = FIELDS[k] && FIELDS[k].type === "bool" ? Boolean(v) : v;
+      else if (!(JOBS[tool].fixed && k in JOBS[tool].fixed) && !(JOBS[tool].custom && ["game_mode", "workers"].includes(k))) state.extras[k] = v;
+    }
+    state.forms[tool] = values;
+    state.stage = payload.stage_id ? { id: payload.stage_id, title: stage ? stage.title : payload.stage_id } : null;
+    state.estimate = null;
+    state.power = null;
+    if (location.hash === "#new") renderNew();
+    else location.hash = "#new";
+  }
+
+  function fieldVisible(id, v) {
+    if (id === "hidden") return !v.base_ckpt || Boolean(v.expand);
+    if (id === "expand") return Boolean(v.base_ckpt);
+    if (id === "teacher_ckpt") return !v.use_bank_targets;
+    if (id === "cube_plies") return Boolean(v.oneply) && v.game_mode === "cubeful-money";
+    if (id === "sibling_top_k") return Boolean(v.include_siblings);
+    return true;
+  }
+
+  function modelSelect(id, value, { none, filter = () => true, exported = false, extra = [] } = {}) {
+    const groups = new Map();
+    const pathOf = (m) => (exported ? m.bgnv_path : m.path);
+    for (const m of state.models.filter((x) => filter(x) && pathOf(x))) {
+      const key = `${collectionOf(m)}`;
+      if (!groups.has(key)) groups.set(key, []);
+      const meq = bench(m, "vs_gnubg0_meq");
+      groups.get(key).push(`<option value="${esc(pathOf(m))}" ${pathOf(m) === value ? "selected" : ""}>${esc(m.name)}${meq === null ? "" : ` (${signed(meq)} mEq)`}</option>`);
+    }
+    const listed = !value || extra.some(([v]) => v === value) || state.models.some((m) => filter(m) && pathOf(m) === value);
+    return `<select id="f-${id}" data-field="${id}">
+      ${none ? `<option value="">${none}</option>` : value ? "" : `<option value="">Choose a model</option>`}
+      ${listed ? "" : `<option value="${esc(value)}" selected>${esc(value)} (not created yet)</option>`}
+      ${extra.map(([v, t]) => `<option value="${esc(v)}" ${v === value ? "selected" : ""}>${esc(t)}</option>`).join("")}
+      ${[...groups].map(([k, opts]) => `<optgroup label="${esc(k)}">${opts.join("")}</optgroup>`).join("")}
+    </select>`;
+  }
+
+  function fieldHtml(id, v) {
+    const job = JOBS[state.tool];
+    const f = FIELDS[id];
+    const label = (job.labels && job.labels[id]) || f.label;
+    const value = v[id];
+    if (f.type === "bool") {
+      return `<label class="field-bool ${["expand", "use_bank_targets"].includes(id) ? "field-wide" : ""}"><input type="checkbox" data-field="${id}" ${value ? "checked" : ""} /><span>${label}${f.help ? `<small>${esc(f.help)}</small>` : ""}</span></label>`;
+    }
+    let control;
+    let help = f.help || "";
+    if (f.type === "select") control = `<select id="f-${id}" data-field="${id}">${f.options.map(([o, t]) => `<option value="${o}" ${o === value ? "selected" : ""}>${t}</option>`).join("")}</select>`;
+    else if (f.type === "model") {
+      control = modelSelect(id, value, { none: job.required && job.required.includes(id) ? null : f.none, filter: job.models, exported: job.exported });
+      if (job.exported) help = "Only models already exported for Rust are listed.";
+    } else if (f.type === "shape") {
+      const csv = [].concat(value).join(", ");
+      control = `<input id="f-${id}" data-field="${id}" list="shapes" value="${esc(csv)}" autocomplete="off" /><datalist id="shapes">${SHAPES.map((s) => `<option value="${s.join(", ")}">`).join("")}</datalist>`;
+    } else if (f.type === "lines") control = `<textarea id="f-${id}" data-field="${id}" rows="5" spellcheck="false">${esc([].concat(value).join("\n"))}</textarea>`;
+    else if (f.type === "int") control = `<input id="f-${id}" data-field="${id}" inputmode="numeric" value="${esc(value)}" autocomplete="off" />`;
+    else control = `<input id="f-${id}" data-field="${id}" ${f.type === "float" ? 'inputmode="decimal"' : 'spellcheck="false"'} value="${esc(value)}" autocomplete="off" />`;
+    const wide = f.wide || (job.wide || []).includes(id) || ["model", "lines", "shape"].includes(f.type);
+    return `<div class="field ${wide ? "field-wide" : ""}"><label for="f-${id}">${label}${f.unit ? ` <span class="muted">(${f.unit})</span>` : ""}</label>${control}<small id="h-${id}" data-help="${esc(help)}">${esc(help)}</small></div>`;
+  }
+
+  function renderNew() {
+    $("job-picker").innerHTML =
+      `<legend class="sr-only">Job</legend>` +
+      Object.entries(JOBS)
+        .map(([id, j]) => `<label class="job"><input type="radio" name="job" value="${id}" ${id === state.tool ? "checked" : ""} /><b>${j.name}</b><span>${j.about}</span></label>`)
+        .join("");
+    renderForm();
+    renderSummary();
     scheduleEstimate(0);
   }
 
-  function scheduleEstimate(delay = 160) {
-    clearTimeout(state.estimateTimer);
-    state.estimateTimer = setTimeout(runEstimate, delay);
-  }
-
-  async function runEstimate() {
-    const payload = buildComposerPayload();
-    try {
-      const { data } = await apiPost("/api/estimate", payload);
-      state.lastEstimate = data;
-      renderEstimate(data);
-    } catch (err) {
-      console.warn("Estimate failed:", err);
-    }
-  }
-
-  function renderEstimate(est) {
-    if (!est) return;
-    $("est-params-text").textContent = Number.isFinite(est.params) ? `${C.fmtCompact(est.params)} params (${(est.hidden_sizes || []).join("→")})` : "—";
-
-    const l2Mb = Number(est.l2_mb_10t);
-    const l2Bud = Number(est.l2_budget_mb) || 16.0;
-    const verdict = fmtL2Class(est.l2_verdict);
-
-    const badge = $("est-l2-badge");
-    badge.textContent = Number.isFinite(l2Mb) ? `${l2Mb.toFixed(2)} MB / ${l2Bud.toFixed(1)} MB (${verdict.label})` : "—";
-    badge.className = `badge ${verdict.cls}`;
-
-    // Scale bar to 20 MB max so 16 MB knee line sits at 80%
-    const barPct = Number.isFinite(l2Mb) ? Math.max(3, Math.min(100, (l2Mb / 20.0) * 100)) : 0;
-    const fill = $("est-l2-fill");
-    fill.style.width = `${barPct}%`;
-    fill.className = `l2-bar-fill ${verdict.bar}`;
-
-    $("est-chunk-info").textContent = est.chunk_rows ? `CHUNK_ROWS=${est.chunk_rows} adaptive` : "Adaptive NEON chunking";
-    $("est-wallclock-info").textContent = est.wall_clock_label ? `Est. ${est.wall_clock_label}` : "—";
-
-    if (Number.isFinite(est.est_ep_per_sec) && est.est_ep_per_sec > 0) {
-      $("est-eps-val").textContent = `${C.fmtCompact(est.est_ep_per_sec)} ep/s`;
-    } else if (Number.isFinite(est.est_items_per_sec) && est.est_items_per_sec > 0) {
-      $("est-eps-val").textContent = `${C.fmtCompact(est.est_items_per_sec)} pos/s`;
-    } else {
-      $("est-eps-val").textContent = "—";
-    }
-    $("est-wall-val").textContent = est.wall_clock_label || (Number.isFinite(est.wall_clock_hours) ? `${est.wall_clock_hours.toFixed(2)} h` : "—");
-    $("est-bottleneck-val").textContent = est.bottleneck || "Balanced";
-
-    // Linter warnings & errors
-    const lintBox = $("est-linter-box");
-    const alerts = [];
-    (est.errors || []).forEach((e) => {
-      alerts.push(`<div class="alert-strip err"><strong>BLOCKER [${esc(e.code || "ERR")}]:</strong> <span>${esc(e.message)}</span></div>`);
-    });
-    (est.warnings || []).forEach((w) => {
-      const cls = w.severity === "critical" || w.severity === "error" ? "err" : "warn";
-      alerts.push(
-        `<div class="alert-strip ${cls}"><strong>${esc((w.severity || "WARN").toUpperCase())}:</strong> <span>${esc(w.message)}${
-          w.fix ? ` <em>→ ${esc(w.fix)}</em>` : ""
-        }</span></div>`
-      );
-    });
-    if (!alerts.length) {
-      alerts.push(`<div class="alert-strip ok"><strong>Safety Linter:</strong> Clean M4 Pro configuration — no L2 spills or collector fallback traps detected.</div>`);
-    }
-    lintBox.innerHTML = alerts.join("");
-
-    // CLI preview
-    const envPrefix =
-      est.env && Object.keys(est.env).length
-        ? Object.entries(est.env)
-            .map(([k, v]) => `${k}=${v}`)
-            .join(" ") + " "
-        : "";
-    $("est-cli-preview").textContent = `${envPrefix}${est.command || ""}`;
-    $("comp-launch-btn").disabled = Boolean((est.errors || []).length > 0);
-  }
-
-  // Statistical Power Calculator
-  function schedulePower(delay = 140) {
-    clearTimeout(state.powerTimer);
-    state.powerTimer = setTimeout(runPowerCalc, delay);
-  }
-
-  async function runPowerCalc() {
-    const pairsVal = parseInt($("pwr-pairs").value, 10);
-    const body = {
-      matchup: $("pwr-matchup").value,
-      target_ci_meq: Number.isFinite(pairsVal) && pairsVal > 0 ? null : parseFloat($("pwr-target-ci").value),
-      pairs: Number.isFinite(pairsVal) && pairsVal > 0 ? pairsVal : null,
-      side1: $("pwr-side1").value || null,
-      side2: $("pwr-side2").value || null,
-    };
-    try {
-      const { data } = await apiPost("/api/power", body);
-      state.lastPower = data;
-      $("pwr-tier-badge").textContent = data.tier_label || "Custom";
-      $("pwr-out-games").textContent = `${C.fmtCompact(data.games)} (${C.fmtCompact(data.pairs)}p)`;
-      $("pwr-out-ci").textContent = `±${Number(data.ci_half_width_meq).toFixed(2)} / ${Number(data.mde_80_meq).toFixed(2)} mEq`;
-      $("pwr-out-neon").textContent = Number.isFinite(data.est_minutes_m4_neon) ? fmtDuration(data.est_minutes_m4_neon * 60) : "—";
-      $("pwr-out-rust").textContent = Number.isFinite(data.est_minutes_m4_rust) ? fmtDuration(data.est_minutes_m4_rust * 60) : "—";
-      $("pwr-cmd-box").textContent = data.command_neon || data.command_rust || "—";
-    } catch (err) {
-      console.warn("Power calc failed:", err);
-    }
-  }
-
-  // Launch & Stop Jobs
-  async function startJobPayload(payload) {
-    try {
-      const { data } = await apiPost("/api/jobs/start", payload);
-      if (!data.ok) {
-        toast(data.error || "Failed to start job", "err");
-        return;
-      }
-      toast(`Started job ${data.run_id} (PID ${data.pid})`, "ok");
-      state.selectedRunId = data.run_id;
-      switchTab("command");
-      await loadAllData();
-    } catch (err) {
-      toast(`Start failed: ${err.message}`, "err");
-    }
-  }
-
-  async function stopActiveJob(runId, force = false) {
-    const target = runId || (state.activeJob && state.activeJob.run_id);
-    if (!target) return;
-    try {
-      const url = `/api/jobs/${encodeURIComponent(target)}/stop${force ? "?force=1" : ""}`;
-      const { data } = await apiPost(url, force ? { force: true } : {});
-      if (!data.ok) {
-        toast(data.error || "Stop failed", "err");
-        return;
-      }
-      if (force) {
-        state.stoppingRunId = null;
-        toast(`Force-killed ${target} (SIGKILL)`, "err");
-        await loadAllData();
-      } else {
-        state.stoppingRunId = target;
-        if (state.activeJob && state.activeJob.run_id === target) {
-          state.activeJob.status = "stopping";
-        }
-        toast(`Saving interrupt checkpoint for ${target} (up to ${data.timeout_s || 20}s)…`, "warn");
-        renderTopRibbon();
-        renderCommandCenter();
-        renderHistoryTable();
-      }
-    } catch (err) {
-      toast(`Stop failed: ${err.message}`, "err");
-    }
-  }
-
-  async function resumeRun(runId) {
-    if (!runId) return;
-    try {
-      const { data } = await apiPost(`/api/jobs/${encodeURIComponent(runId)}/resume`, {});
-      if (!data.ok) {
-        toast(data.error || "Failed to resume run", "err");
-        return;
-      }
-      const rk = resumeKindBadge(data.resume_kind);
-      toast(`Resumed ${data.resumed_from || runId} → ${data.run_id} (${rk.text})`, "ok");
-      state.selectedRunId = data.run_id;
-      switchTab("command");
-      await loadAllData();
-    } catch (err) {
-      toast(`Resume failed: ${err.message}`, "err");
-    }
-  }
-
-  // --------------------------------------------------------------------------
-  // Tab 4 — Model Comparison & Pareto Frontier
-  // --------------------------------------------------------------------------
-
-  function getFilteredModels() {
-    const q = ($("models-search") && $("models-search").value.trim().toLowerCase()) || "";
-    const trk = ($("models-track-filter") && $("models-track-filter").value) || "all";
-    const cat = ($("models-cat-filter") && $("models-cat-filter").value) || "all";
-
-    let arr = state.models.filter((m) => {
-      if (cat !== "all" && m.category !== cat) return false;
-      if (trk === "cubeful-money" && !(m.track || "").includes("cubeful")) return false;
-      if (trk === "cubeless_prob5" && !(m.track || "").includes("prob5")) return false;
-      if (trk === "other" && ((m.track || "").includes("cubeful") || (m.track || "").includes("prob5"))) return false;
-      if (q) {
-        const hay = `${m.name} ${m.path} ${m.arch_label} ${m.md5} ${m.track} ${m.category}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
-
-    const key = state.modelSortKey;
-    const dir = state.modelSortDir;
-    const getter = (m) => {
-      if (key === "vs_gnubg0_meq") return m.benchmarks && Number.isFinite(m.benchmarks.vs_gnubg0_meq) ? m.benchmarks.vs_gnubg0_meq : -1e9;
-      if (key === "vs_prod_meq") return m.benchmarks && Number.isFinite(m.benchmarks.vs_prod_meq) ? m.benchmarks.vs_prod_meq : -1e9;
-      if (key === "xg_pr_0ply") return m.benchmarks && Number.isFinite(m.benchmarks.xg_pr_0ply) ? m.benchmarks.xg_pr_0ply : 1e9;
-      return m[key] ?? "";
-    };
-    arr.sort((a, b) => {
-      const va = getter(a);
-      const vb = getter(b);
-      if (typeof va === "number" && typeof vb === "number") return (va - vb) * dir;
-      return String(va).localeCompare(String(vb)) * dir;
-    });
-    return arr;
-  }
-
-  function renderModelsTab() {
-    const filtered = getFilteredModels();
-    $("models-shown-badge").textContent = `${filtered.length} / ${state.models.length} models`;
-
-    if (state.activeTab === "models") {
-      const plotted = filtered.filter((m) => m.benchmarks && Number.isFinite(m.benchmarks.vs_gnubg0_meq));
-      $("pareto-count-label").textContent = `${plotted.length} benchmarked checkpoints`;
-      C.renderParetoScatter($("pareto-chart"), {
-        models: filtered,
-        xMode: state.paretoXMode,
-        height: 345,
-        selectedA: state.diffModelA,
-        selectedB: state.diffModelB,
-        onSelect: (model) => {
-          if (state.diffModelA !== model.path) {
-            state.diffModelB = state.diffModelA || state.diffModelB;
-            state.diffModelA = model.path;
-            $("diff-select-a").value = state.diffModelA;
-            $("diff-select-b").value = state.diffModelB;
-            loadModelDiff();
-            renderModelsTab();
-          }
-        },
-      });
-    }
-
-    const tbody = $("models-tbody");
-    if (!filtered.length) {
-      tbody.innerHTML = `<tr><td colspan="10" style="text-align:center;color:var(--text-muted);padding:20px">No models match current filter.</td></tr>`;
+  function renderForm() {
+    const job = JOBS[state.tool];
+    const v = formValues();
+    const wasOpen = Boolean($("run-form").querySelector("details[open]"));
+    const extras = Object.entries(state.extras);
+    const origin = state.stage ? `<div class="notice"><p>Filled in from the roadmap step <b>${esc(state.stage.title)}</b>. The run will count toward it.</p><button type="button" class="btn btn-small" data-action="detach-stage">Detach</button></div>` : "";
+    const carried = extras.length ? `<p class="hint">Also sent: ${extras.map(([k, val]) => `<code>${esc(k)}=${esc(typeof val === "object" ? JSON.stringify(val) : val)}</code>`).join(", ")}</p>` : "";
+    if (job.custom) {
+      $("run-form").innerHTML = `${origin}${matchForm(v)}${carried}`;
+      renderPrecision();
       return;
     }
-
-    tbody.innerHTML = filtered
-      .map((m) => {
-        const bm = m.benchmarks || {};
-        const l2 = fmtL2Class(m.l2_verdict);
-        const catCls = m.category === "production" ? "emerald" : m.category === "experimental" ? "cyan" : "amber";
-        const rowCls = m.path === state.diffModelA ? "selected-a" : m.path === state.diffModelB ? "selected-b" : "";
-        return `
-          <tr class="${rowCls}">
-            <td>
-              <div class="model-name-cell">
-                <div class="model-name-main" title="${esc(m.path)}">
-                  <span class="badge ${catCls}" style="margin-right:5px;padding:1px 5px;font-size:9.5px">${esc(m.category.slice(0, 4).toUpperCase())}</span>${esc(m.name)}
-                </div>
-                <div class="model-name-path">${esc(m.path)}</div>
-              </div>
-            </td>
-            <td class="mono">${esc(m.arch_label || "—")}</td>
-            <td class="mono right">${C.fmtCompact(m.params)}</td>
-            <td class="right"><span class="badge ${l2.cls}">${Number.isFinite(m.l2_mb_10t) ? m.l2_mb_10t.toFixed(1) + " MB" : "—"}</span></td>
-            <td class="mono right">${Number.isFinite(m.est_2ply_ms) ? m.est_2ply_ms.toFixed(1) + "ms" : "—"}</td>
-            <td class="mono right" style="color:${Number.isFinite(bm.vs_gnubg0_meq) ? "var(--emerald)" : "var(--text-muted)"};font-weight:600">${fmtMeq(bm.vs_gnubg0_meq, bm.vs_gnubg0_ci)}</td>
-            <td class="mono right">${fmtMeq(bm.vs_prod_meq, bm.vs_prod_ci)}</td>
-            <td class="mono right">${Number.isFinite(bm.xg_pr_0ply) ? bm.xg_pr_0ply.toFixed(2) : "—"}</td>
-            <td class="mono" style="color:var(--text-muted)">${esc(m.md5 || "—")}</td>
-            <td class="right">
-              <button type="button" class="btn btn-xs ${m.path === state.diffModelA ? "btn-primary" : ""}" data-assign-a="${esc(m.path)}">A</button>
-              <button type="button" class="btn btn-xs" data-assign-b="${esc(m.path)}">B</button>
-            </td>
-          </tr>
-        `;
-      })
-      .join("");
-
-    tbody.querySelectorAll("[data-assign-a]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        state.diffModelA = btn.getAttribute("data-assign-a");
-        $("diff-select-a").value = state.diffModelA;
-        loadModelDiff();
-        renderModelsTab();
-      });
-    });
-    tbody.querySelectorAll("[data-assign-b]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        state.diffModelB = btn.getAttribute("data-assign-b");
-        $("diff-select-b").value = state.diffModelB;
-        loadModelDiff();
-        renderModelsTab();
-      });
-    });
+    const list = (ids) => {
+      const seen = ids.filter((id) => fieldVisible(id, v));
+      // Keep the "widen" switch next to the model it changes; other switches follow the inputs.
+      const inputs = seen.filter((id) => FIELDS[id].type !== "bool" || ["expand", "use_bank_targets"].includes(id));
+      const bools = seen.filter((id) => !inputs.includes(id));
+      return `<div class="fields">${inputs.map((id) => fieldHtml(id, v)).join("")}${bools.map((id) => fieldHtml(id, v)).join("")}</div>`;
+    };
+    $("run-form").innerHTML = `${origin}
+      <div class="form-head"><h2>${job.name}</h2><button type="button" class="btn btn-small" data-action="reset-form">Reset to defaults</button></div>
+      ${list(job.main)}
+      ${job.more.length ? `<details ${wasOpen ? "open" : ""}><summary>More settings</summary>${list(job.more)}</details>` : ""}
+      ${carried}`;
+    updateHints();
   }
 
-  async function loadModelDiff() {
-    if (!state.diffModelA || !state.diffModelB) return;
-    try {
-      const q = new URLSearchParams({ a: state.diffModelA, b: state.diffModelB });
-      const data = await apiGet(`/api/models/diff?${q.toString()}`);
-      state.diffData = data;
-      renderModelDiff(data);
-    } catch (err) {
-      $("diff-results-area").innerHTML = `<div class="alert-strip warn">${esc(err.message)}</div>`;
+  function updateHints() {
+    const v = formValues();
+    for (const id of Object.keys(v)) {
+      const small = $(`h-${id}`);
+      if (!small || !FIELDS[id] || !FIELDS[id].big) continue;
+      const n = Number(v[id]);
+      small.textContent = [n >= 10000 ? C.fmtCompact(n) : "", small.dataset.help].filter(Boolean).join(". ");
     }
   }
 
-  function renderModelDiff(d) {
-    if (!d || !d.a || !d.b) return;
-    const a = d.a;
-    const b = d.b;
-    const dl = d.delta || {};
+  // --- Match between two models: one question, "how sure do you need to be?"
 
-    const fmtDelta = (val, unit = "", invertGood = false) => {
-      if (!Number.isFinite(val)) return `<span class="delta-neu">—</span>`;
-      const sign = val > 0 ? "+" : "";
-      const good = invertGood ? val < 0 : val > 0;
-      const cls = Math.abs(val) < 1e-6 ? "delta-neu" : good ? "delta-pos" : "delta-neg";
-      return `<span class="${cls} mono">${sign}${Math.abs(val) >= 1000 ? C.fmtCompact(val) : val.toFixed(1)}${unit}</span>`;
-    };
+  const isMatchModel = (path) => {
+    const m = modelAt(path);
+    return m ? m.output_mode === "prob5" || String(m.track).includes("prob5") : /prob5|_p5_/.test(String(path));
+  };
+  const matchBackend = (v) => (v.plies1 > 0 || v.plies2 > 0 ? "rust" : v.backend === "auto" ? "neon" : v.backend);
+  const isGnu = (path) => String(path || "").startsWith("gnubg");
 
-    const fmtParamVal = (v) => {
-      if (v === null || v === undefined) return "—";
-      if (Array.isArray(v)) return JSON.stringify(v);
-      if (typeof v === "object") {
-        const pairs = Object.entries(v).map(([k, val]) => `${k}=${typeof val === "object" && val !== null ? JSON.stringify(val) : val}`);
-        return pairs.join(", ") || "{}";
-      }
-      return String(v);
-    };
-
-    const tpRows = (d.train_params_diff || [])
-      .slice(0, 6)
-      .map(
-        (row) => `
-        <div class="diff-cell label mono">${esc(row.key)}</div>
-        <div class="diff-cell mono" style="font-size:11px">${esc(fmtParamVal(row.a))}</div>
-        <div class="diff-cell mono" style="font-size:11px">${esc(fmtParamVal(row.b))}</div>
-        <div class="diff-cell delta-neu">diff</div>
-      `
-      )
-      .join("");
-
-    const shortArchA = String(a.arch_label || a.name || "A").replace(/^\[|\]$/g, "");
-    const shortArchB = String(b.arch_label || b.name || "B").replace(/^\[|\]$/g, "");
-
-    $("diff-results-area").innerHTML = `
-      <div class="diff-grid">
-        <div class="diff-cell head">Metric</div>
-        <div class="diff-cell head" style="color:var(--cyan)" title="${esc(a.name || a.path)}">A: ${esc(shortArchA)}</div>
-        <div class="diff-cell head" style="color:var(--violet)" title="${esc(b.name || b.path)}">B: ${esc(shortArchB)}</div>
-        <div class="diff-cell head">Delta (A−B)</div>
-
-        <div class="diff-cell label">Params</div>
-        <div class="diff-cell mono">${C.fmtCompact(a.params)}</div>
-        <div class="diff-cell mono">${C.fmtCompact(b.params)}</div>
-        <div class="diff-cell">${fmtDelta(dl.params, Number.isFinite(dl.params_pct) ? ` (${dl.params_pct >= 0 ? "+" : ""}${dl.params_pct.toFixed(0)}%)` : "", true)}</div>
-
-        <div class="diff-cell label">L2 (10-thread)</div>
-        <div class="diff-cell mono">${Number.isFinite(a.l2_mb_10t) ? a.l2_mb_10t.toFixed(1) + " MB" : "—"}</div>
-        <div class="diff-cell mono">${Number.isFinite(b.l2_mb_10t) ? b.l2_mb_10t.toFixed(1) + " MB" : "—"}</div>
-        <div class="diff-cell">${fmtDelta(dl.l2_mb_10t, " MB", true)}</div>
-
-        <div class="diff-cell label">Est. 2-Ply ms</div>
-        <div class="diff-cell mono">${Number.isFinite(a.est_2ply_ms) ? a.est_2ply_ms.toFixed(1) + "ms" : "—"}</div>
-        <div class="diff-cell mono">${Number.isFinite(b.est_2ply_ms) ? b.est_2ply_ms.toFixed(1) + "ms" : "—"}</div>
-        <div class="diff-cell">${fmtDelta(dl.est_2ply_ms, "ms", true)}</div>
-
-        <div class="diff-cell label">vs gnubg 0-ply</div>
-        <div class="diff-cell mono">${fmtMeq(a.benchmarks && a.benchmarks.vs_gnubg0_meq)}</div>
-        <div class="diff-cell mono">${fmtMeq(b.benchmarks && b.benchmarks.vs_gnubg0_meq)}</div>
-        <div class="diff-cell">${fmtDelta(dl.vs_gnubg0_meq, " mEq", false)}</div>
-
-        ${tpRows}
+  function matchForm(v) {
+    const tiers = ((state.system && state.system.gates) || []).map((g) => [g.pairs, g.tier, g.name.replace(/ (Gate|& Ship)$/, "")]);
+    const depth = (id) => `<select id="f-${id}" data-field="${id}">${[0, 1, 2].map((p) => `<option value="${p}" ${Number(v[id]) === p ? "selected" : ""}>${p}-ply${p === 0 ? ", fastest" : p === 2 ? ", slowest" : ""}</option>`).join("")}</select>`;
+    return `
+      <div class="form-head"><h2>Compare two models</h2><button type="button" class="btn btn-small" data-action="reset-form">Reset to defaults</button></div>
+      <div class="fields">
+        <div class="field field-wide"><label for="f-side1">Model A</label>${modelSelect("side1", v.side1)}</div>
+        <div class="field field-wide"><label for="f-side2">Model B</label>${modelSelect("side2", v.side2, { extra: [["gnubg-ext", "GNU Backgammon, 0-ply"]] })}</div>
+        <div class="field"><label for="f-plies1">Search depth of A</label>${depth("plies1")}</div>
+        <div class="field"><label for="f-plies2">Search depth of B</label>${isGnu(v.side2) ? `<input id="f-plies2" value="GNU 0-ply" disabled />` : depth("plies2")}</div>
       </div>
-    `;
+      <h3 class="form-sub">How precise should the result be?</h3>
+      <div class="tiers" role="group" aria-label="Precision">${tiers.map(([pairs, tier, name]) => `<button type="button" data-pairs="${pairs}" aria-pressed="${Number(v.pairs) === pairs}"><b>${esc(tier)}</b><span>${esc(name)}</span><span>${count(pairs * 2, "game")}</span></button>`).join("")}</div>
+      <div class="fields">
+        <div class="field"><label for="f-pairs">Mirrored pairs</label><input id="f-pairs" data-field="pairs" inputmode="numeric" value="${esc(v.pairs)}" autocomplete="off" /><small>Each pair is the same dice played from both sides.</small></div>
+        <div class="field"><label for="f-margin">Margin of error <span class="muted">(± mEq)</span></label><input id="f-margin" inputmode="decimal" autocomplete="off" /><small>Enter a margin to work out the number of pairs.</small></div>
+      </div>
+      <p class="precision" id="precision" role="status"></p>
+      <details><summary>More settings</summary><div class="fields">
+        <div class="field"><label for="f-backend">Engine</label><select id="f-backend" data-field="backend">${[["auto", "Choose automatically"], ["neon", "C engine (NEON)"], ["rust", "Rust engine"]].map(([o, t]) => `<option value="${o}" ${o === v.backend ? "selected" : ""}>${t}</option>`).join("")}</select><small>Searching deeper than 0-ply always uses Rust.</small></div>
+        ${fieldHtml("caffeinate", v)}
+      </div></details>`;
   }
 
-  // --------------------------------------------------------------------------
-  // Tab 5 — Run History & Lineage
-  // --------------------------------------------------------------------------
-
-  function renderHistoryTable() {
-    const toolF = ($("history-tool-filter") && $("history-tool-filter").value) || "all";
-    const statusF = ($("history-status-filter") && $("history-status-filter").value) || "all";
-
-    const filtered = state.runs.filter((r) => {
-      if (toolF !== "all" && r.tool !== toolF) return false;
-      if (statusF !== "all" && r.status !== statusF) return false;
-      return true;
-    });
-
-    $("history-count-badge").textContent = `${filtered.length} runs`;
-    const tbody = $("runs-tbody");
-    if (!filtered.length) {
-      tbody.innerHTML = `<tr><td colspan="10" style="text-align:center;color:var(--text-muted);padding:20px">No runs match current filters.</td></tr>`;
+  function renderPrecision() {
+    const p = state.power;
+    if (!$("precision")) return;
+    if (!p) {
+      $("precision").textContent = "Working out the margin of error…";
       return;
     }
-
-    tbody.innerHTML = filtered
-      .map((r) => {
-        const checked = state.overlayRunIds.has(r.run_id);
-        const pct = Number.isFinite(r.progress_pct) ? `${r.progress_pct.toFixed(0)}%` : "—";
-        const isStopping = r.active && (r.status === "stopping" || state.stoppingRunId === r.run_id);
-        const rk = r.resumable ? resumeKindBadge(r.resume_kind) : null;
-        return `
-          <tr>
-            <td><input type="checkbox" data-overlay-id="${esc(r.run_id)}" ${checked ? "checked" : ""} /></td>
-            <td class="mono" style="font-weight:600">
-              ${esc(r.run_id)}
-              ${r.resumed_from ? `<div class="card-subtitle">← ${esc(r.resumed_from)}</div>` : ""}
-            </td>
-            <td class="mono">${esc(r.tool)}${r.stage_id ? ` <span class="card-subtitle">(${esc(r.stage_id)})</span>` : ""}</td>
-            <td>
-              <div class="row-gap" style="gap:5px">
-                <span class="badge ${statusBadgeClass(isStopping ? "stopping" : r.status)}">${esc(isStopping ? "stopping" : r.status)}</span>
-                ${rk && !r.active ? `<span class="badge ${rk.cls}" title="${esc(r.resume_note || rk.text)}">${esc(rk.short)}</span>` : ""}
-              </div>
-            </td>
-            <td class="mono">${esc(r.arch_label || "—")}</td>
-            <td class="mono right">${pct}</td>
-            <td class="mono right">${Number.isFinite(r.ep_per_sec) && r.ep_per_sec > 0 ? C.fmtCompact(r.ep_per_sec) + " ep/s" : "—"}</td>
-            <td class="mono right">${Number.isFinite(r.loss) ? C.fmtSci(r.loss) : "—"}</td>
-            <td class="mono right">${fmtDuration(r.elapsed_s)}</td>
-            <td class="right">
-              <div class="row-gap" style="justify-content:flex-end;gap:5px">
-                <button type="button" class="btn btn-xs btn-primary" data-inspect-run="${esc(r.run_id)}">Inspect</button>
-                ${
-                  r.resumable && !r.active
-                    ? `<button type="button" class="btn btn-xs btn-emerald" data-resume-run="${esc(r.run_id)}" title="${esc(r.resume_note || "Resume run")}">Resume</button>`
-                    : ""
-                }
-                ${
-                  r.active
-                    ? isStopping
-                      ? `<button type="button" class="btn btn-xs btn-amber" disabled><span class="spinner"></span> Saving…</button><button type="button" class="btn btn-xs btn-danger" data-force-run="${esc(r.run_id)}">Kill</button>`
-                      : `<button type="button" class="btn btn-xs btn-amber" data-stop-run="${esc(r.run_id)}">Save &amp; Pause</button>`
-                    : ""
-                }
-              </div>
-            </td>
-          </tr>
-        `;
-      })
-      .join("");
-
-    tbody.querySelectorAll("[data-overlay-id]").forEach((cb) => {
-      cb.addEventListener("change", () => {
-        const id = cb.getAttribute("data-overlay-id");
-        if (cb.checked) {
-          if (state.overlayRunIds.size >= 4) {
-            cb.checked = false;
-            toast("Select at most 4 runs to overlay cleanly", "warn");
-            return;
-          }
-          state.overlayRunIds.add(id);
-        } else {
-          state.overlayRunIds.delete(id);
-        }
-        renderOverlayChart();
-      });
-    });
-
-    tbody.querySelectorAll("[data-inspect-run]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        state.selectedRunId = btn.getAttribute("data-inspect-run");
-        switchTab("command");
-        loadSelectedRunDetail();
-      });
-    });
-
-    tbody.querySelectorAll("[data-resume-run]").forEach((btn) => {
-      btn.addEventListener("click", () => resumeRun(btn.getAttribute("data-resume-run")));
-    });
-
-    tbody.querySelectorAll("[data-stop-run]").forEach((btn) => {
-      btn.addEventListener("click", () => stopActiveJob(btn.getAttribute("data-stop-run"), false));
-    });
-
-    tbody.querySelectorAll("[data-force-run]").forEach((btn) => {
-      btn.addEventListener("click", () => stopActiveJob(btn.getAttribute("data-force-run"), true));
-    });
+    $("precision").innerHTML = `${count(p.games, "game")} give a margin of <b>± ${p.ci_half_width_meq.toFixed(2)} mEq</b>, enough to reliably detect a difference of <b>${p.mde_80_meq.toFixed(1)} mEq</b> or more.`;
+    if (document.activeElement !== $("f-margin")) $("f-margin").value = p.ci_half_width_meq.toFixed(2);
+    document.querySelectorAll("[data-pairs]").forEach((b) => b.setAttribute("aria-pressed", String(Number(b.dataset.pairs) === p.pairs)));
   }
 
-  async function renderOverlayChart() {
-    if (state.activeTab !== "history") return;
-    const ids = Array.from(state.overlayRunIds);
-    const metric = ($("overlay-metric-select") && $("overlay-metric-select").value) || "loss";
-    const normX = Boolean($("overlay-norm-x") && $("overlay-norm-x").checked);
-
-    const details = await Promise.all(
-      ids.map(async (id) => {
-        if (!state.runCache.has(id)) {
-          try {
-            const d = await apiGet(`/api/runs/${encodeURIComponent(id)}`);
-            state.runCache.set(id, d);
-          } catch {
-            return null;
-          }
-        }
-        return state.runCache.get(id);
-      })
-    );
-
-    const series = [];
-    const legendParts = [];
-    details.forEach((d, idx) => {
-      if (!d || !Array.isArray(d.series) || !d.series.length) return;
-      const color = C.OVERLAY_COLORS[idx % C.OVERLAY_COLORS.length];
-      const maxIdx = Math.max(1, d.series.length - 1);
-      const pts = [];
-      d.series.forEach((pt, i) => {
-        const y = pt[metric];
-        if (!Number.isFinite(y)) return;
-        const x = normX ? (i / maxIdx) * 100 : Number.isFinite(pt.episodes) && pt.episodes > 0 ? pt.episodes : i + 1;
-        pts.push({ x, y });
-      });
-      if (pts.length) {
-        const label = (d.run && d.run.run_id) || ids[idx];
-        series.push({ label, color, points: pts });
-        legendParts.push(`<span class="legend-item"><span class="legend-swatch round" style="background:${color}"></span><span class="mono">${esc(label)}</span></span>`);
-      }
-    });
-
-    $("overlay-legend").innerHTML = legendParts.join("");
-    C.renderMultiLineChart($("overlay-chart"), {
-      series,
-      height: 265,
-      normalizedX: normX,
-      logScale: metric === "lr",
-      yFormat: metric === "ep_per_sec" ? (v) => `${C.fmtCompact(v)} ep/s` : C.fmtSci,
-      xLabel: normX ? "Progress %" : "Episodes / Step",
-    });
+  function matchup(v) {
+    const kind = isMatchModel(v.side1) ? "prob5" : "cubeful";
+    if (v.plies1 >= 2 || v.plies2 >= 2) return `${kind}_2v1`;
+    return isGnu(v.side2) ? `${kind}_vs_gnubg0` : `${kind}_0p`;
   }
 
-  function renderLineage() {
-    if (state.activeTab !== "history" || !state.lineage) return;
-    const trk = ($("lineage-track-filter") && $("lineage-track-filter").value) || "all";
-    const allNodes = state.lineage.nodes || [];
-    const allEdges = state.lineage.edges || [];
+  // --- Payload, estimate, summary
 
-    const nodes =
-      trk === "all"
-        ? allNodes
-        : allNodes.filter((n) => (trk.includes("prob5") ? String(n.track || "").includes("prob5") : String(n.track || "").includes("cubeful") || String(n.track || "").includes("cubeless") || String(n.track || "").includes("dmp")));
-    const ids = new Set(nodes.map((n) => n.id));
-    const edges = allEdges.filter((e) => ids.has(e.from) && ids.has(e.to));
-
-    C.renderLineageTree($("lineage-chart"), { nodes, edges });
+  function toNumber(value, integer) {
+    const n = Number(String(value).trim().replace(/,(?=\d{3}\b)/g, "").replace(",", "."));
+    return Number.isFinite(n) && String(value).trim() !== "" ? (integer ? Math.round(n) : n) : null;
   }
 
-  // --------------------------------------------------------------------------
-  // Tab 6 — System & Gates
-  // --------------------------------------------------------------------------
+  /** Build exactly what the visible form describes, plus any problems found on the way. */
+  function buildPayload() {
+    const v = formValues();
+    const job = JOBS[state.tool];
+    const problems = [];
+    const payload = { tool: state.tool, ...state.extras, ...(job.fixed || {}) };
+    if (state.stage) payload.stage_id = state.stage.id;
 
-  function renderSystemTab() {
-    const sys = state.system;
-    if (!sys) return;
-
-    $("sys-host-meta").textContent = `${sys.host || "localhost"} · ${sys.platform || "macOS arm64"} · ${sys.repo_root || ""}`;
-    $("sys-cpu-badge").textContent = `${sys.cpu_count || "—"} cores`;
-    $("sys-disk-badge").textContent = Number.isFinite(sys.disk_free_gb) ? `${sys.disk_free_gb.toFixed(1)} GB free` : "— GB free";
-    $("sys-l2-badge").textContent = `L2 Budget ${(sys.l2_budget_mb || 16.0).toFixed(1)} MB`;
-
-    const checks = sys.checks || {};
-    $("sys-checks-grid").innerHTML = Object.entries(checks)
-      .map(([key, c]) => {
-        const ok = Boolean(c && c.ok);
-        return `
-          <div class="env-tile">
-            <div class="env-tile-head">
-              <span class="env-tile-name">${esc((c && c.label) || key)}</span>
-              <span class="badge ${ok ? "emerald" : "rose"}">${ok ? "READY" : "MISSING"}</span>
-            </div>
-            <div class="env-tile-detail">${esc((c && c.detail) || "—")}</div>
-            ${c && c.path ? `<div class="env-tile-detail" style="color:var(--text-muted)">${esc(c.path)}</div>` : ""}
-          </div>
-        `;
-      })
-      .join("");
-
-    const gates = sys.gates || [];
-    $("sys-gates-grid").innerHTML = gates
-      .map(
-        (g) => `
-        <div class="gate-card">
-          <div class="row-between">
-            <span class="badge cyan">${esc(g.tier || "TIER")}</span>
-            <span class="mono card-subtitle">${esc(g.runtime_m4 || "")}</span>
-          </div>
-          <div style="font-size:13.5px;font-weight:650;color:var(--text-primary)">${esc(g.name || "")}</div>
-          <div class="row-gap">
-            ${g.games ? `<span class="badge">${C.fmtCompact(g.games)} games</span>` : ""}
-            ${g.ci_target_meq ? `<span class="badge emerald">95% CI ±${esc(g.ci_target_meq)} mEq</span>` : ""}
-          </div>
-          <ul class="gate-list">
-            ${(g.criteria || []).map((cr) => `<li><span class="gate-bullet">✓</span><span>${esc(cr)}</span></li>`).join("")}
-          </ul>
-        </div>
-      `
-      )
-      .join("");
-
-    const bms = sys.reference_benchmarks || [];
-    $("sys-benchmarks-tbody").innerHTML = bms.length
-      ? bms
-          .map((b) => {
-            const name = b.name || b.model || b.label || "—";
-            const scope = b.track || b.scope || b.arch || "—";
-            const meq0 = b.vs_gnubg0_meq ?? b.vs_gnubg0 ?? b.meq;
-            const meq1 = b.vs_gnubg1_meq ?? b.vs_gnubg1;
-            const pr = b.xg_pr_0ply ?? b.xg_pr ?? b.pr;
-            const notes = b.notes || b.detail || b.description || "";
-            return `
-              <tr>
-                <td class="mono" style="font-weight:600">${esc(name)}</td>
-                <td class="mono">${esc(scope)}</td>
-                <td class="mono right" style="color:var(--emerald)">${typeof meq0 === "number" ? fmtMeq(meq0, b.ci) : esc(meq0 ?? "—")}</td>
-                <td class="mono right">${typeof meq1 === "number" ? fmtMeq(meq1) : esc(meq1 ?? "—")}</td>
-                <td class="mono right">${typeof pr === "number" ? pr.toFixed(2) : esc(pr ?? "—")}</td>
-                <td style="color:var(--text-secondary)">${esc(notes)}</td>
-              </tr>
-            `;
-          })
-          .join("")
-      : `<tr><td colspan="6" style="text-align:center;color:var(--text-muted)">No reference benchmarks loaded.</td></tr>`;
-  }
-
-  // --------------------------------------------------------------------------
-  // SSE Live Streaming Engine (/api/events)
-  // --------------------------------------------------------------------------
-
-  function setSseState(status, label) {
-    const dot = $("sse-dot");
-    const txt = $("sse-text");
-    if (!dot || !txt) return;
-    dot.className = `status-dot ${status}`;
-    txt.textContent = label;
-  }
-
-  function connectSSE() {
-    if (state.sse) {
-      try {
-        state.sse.close();
-      } catch {}
+    if (job.custom) {
+      const match = isMatchModel(v.side1);
+      const backend = matchBackend(v);
+      if (!v.side1 || !v.side2) problems.push("Choose both models.");
+      if (!(toNumber(v.pairs, true) >= 10)) problems.push("Mirrored pairs must be a number of at least 10.");
+      return {
+        problems,
+        payload: {
+          ...payload,
+          game_mode: match ? "cubeless-money" : "cubeful-money",
+          side1: v.side1,
+          side2: v.side2,
+          reference: state.extras.reference || production(match),
+          pairs: toNumber(v.pairs, true),
+          backend,
+          workers: backend === "rust" ? 10 : 14,
+          plies1: Number(v.plies1) || 0,
+          plies2: isGnu(v.side2) ? 0 : Number(v.plies2) || 0,
+          caffeinate: Boolean(v.caffeinate),
+          // Without a name of its own, each evaluation would overwrite the last one's data.
+          save_path: state.extras.save_path || v.save_path,
+        },
+      };
     }
-    setSseState("warn", "Connecting");
 
+    for (const id of [...job.main, ...job.more]) {
+      const f = FIELDS[id];
+      const label = (job.labels && job.labels[id]) || f.label;
+      if (!fieldVisible(id, v)) continue;
+      const raw = v[id];
+      if (f.type === "bool") payload[id] = id === "cube_plies" ? Number(Boolean(raw)) : Boolean(raw);
+      else if (f.type === "int" || f.type === "float") {
+        const n = toNumber(raw, f.type === "int");
+        if (n === null) problems.push(`${label} must be a number.`);
+        else if (n < (f.min ?? 0)) problems.push(`${label} must be at least ${(f.min ?? 0).toLocaleString("en-US")}.`);
+        else if (f.max !== undefined && n > f.max) problems.push(`${label} must be at most ${f.max}.`);
+        else payload[id] = n;
+      } else if (f.type === "shape") {
+        const sizes = [].concat(raw).join(",").split(/[\s,]+/).filter(Boolean).map(Number);
+        if (!sizes.length || sizes.some((n) => !Number.isInteger(n) || n <= 0)) problems.push("Network shape must be whole numbers separated by commas.");
+        else payload.hidden = sizes;
+      } else if (f.type === "lines") {
+        payload[id] = [].concat(raw).join("\n").split("\n").map((s) => s.trim()).filter(Boolean);
+        if (payload[id].length < 2) problems.push("List at least two checkpoints, one per line.");
+        else if (payload[id].some((p) => p.includes("*"))) problems.push("Replace the wildcard with the full checkpoint paths.");
+      } else {
+        payload[id] = String(raw ?? "").trim() || null;
+        if (!payload[id] && ((job.required || []).includes(id) || id === "save_path" || id === "bank_path")) problems.push(`${label} is empty.`);
+      }
+    }
+    if (job.gameFromModel) {
+      const path = payload.base_ckpt || payload.teacher_ckpt;
+      const m = state.models.find((x) => x.path === path || x.bgnv_path === path);
+      payload.game_mode = m ? ({ "cubeful-money": "cubeful-money", dmp: "dmp" }[m.track] || "cubeless-money") : v.game_mode;
+    }
+    // The estimate needs the shape of the starting model, which the form does not show.
+    if (!payload.hidden && payload.base_ckpt) {
+      const base = state.models.find((m) => m.path === payload.base_ckpt || m.bgnv_path === payload.base_ckpt);
+      if (base) payload.hidden = layersOf(base);
+      else if (v.hidden && [].concat(v.hidden).length) payload.hidden = [].concat(v.hidden).join(",").split(",").map(Number);
+    }
+    return { payload, problems };
+  }
+
+  let estimateTimer = null;
+  let estimateToken = 0;
+
+  function scheduleEstimate(delay = 200) {
+    clearTimeout(estimateTimer);
+    estimateTimer = setTimeout(runEstimate, delay);
+  }
+
+  async function runEstimate(margin = null) {
+    const token = ++estimateToken;
+    const { payload, problems } = buildPayload();
+    if (problems.length && margin === null) {
+      state.estimate = null;
+      renderSummary();
+      return;
+    }
+    try {
+      if (state.tool === "variance") {
+        const v = formValues();
+        const power = await post("/api/power", { matchup: matchup(v), side1: v.side1, side2: v.side2, ...(margin ? { target_ci_meq: margin } : { pairs: payload.pairs }) });
+        if (token !== estimateToken) return;
+        state.power = power;
+        if (margin) {
+          v.pairs = power.pairs;
+          payload.pairs = power.pairs;
+          $("f-pairs").value = power.pairs;
+        }
+        renderPrecision();
+      }
+      const est = await post("/api/estimate", { ...payload, check_inputs: true });
+      if (token !== estimateToken) return;
+      state.estimate = est;
+    } catch (err) {
+      if (token !== estimateToken) return;
+      state.estimate = { failed: err.message };
+    }
+    renderSummary();
+  }
+
+  function renderSummary() {
+    const el = $("run-summary");
+    const { problems } = buildPayload();
+    const est = state.estimate;
+    if (problems.length) {
+      el.innerHTML = `<h2>Not ready to start</h2><ul class="lint">${problems.map((p) => `<li class="status status-bad">${esc(p)}</li>`).join("")}</ul>${reservationHtml()}<button type="button" class="btn btn-primary btn-block" disabled>Start run</button>`;
+      return;
+    }
+    if (!est) {
+      el.innerHTML = `<h2>Summary</h2><p class="muted">Estimating…</p>${reservationHtml()}`;
+      return;
+    }
+    if (est.failed) {
+      el.innerHTML = `<h2>Summary</h2><p class="status status-bad">The estimate failed: ${esc(est.failed)}</p>${reservationHtml()}<button type="button" class="btn" data-action="re-estimate">Try again</button>`;
+      return;
+    }
+    let time = est.wall_clock_label;
+    if (state.tool === "variance" && state.power) {
+      const minutes = matchBackend(formValues()) === "rust" ? state.power.est_minutes_m4_rust : state.power.est_minutes_m4_neon;
+      if (Number.isFinite(minutes)) time = `~${fmtDuration(minutes * 60)}`;
+    }
+    const rate = est.est_ep_per_sec > 0 ? `${C.fmtCompact(est.est_ep_per_sec)} games/s` : est.est_items_per_sec > 0 ? `${C.fmtCompact(est.est_items_per_sec)} ${state.tool === "variance" ? "pairs/s" : "positions/s"}` : "";
+    const network = ["train_batch", "train_prob5", "distill", "collect_positions", "label_bank"].includes(state.tool);
+    const pct = Math.min(100, (est.l2_mb_10t / 20) * 100);
+    const tone = est.l2_mb_10t > 16 ? "bad" : est.l2_mb_10t > 15 ? "warn" : "good";
+    const lint = [
+      ...(est.errors || []).map((e) => `<li><span class="status status-bad">Blocks the start</span><p>${rich(e.message)}</p></li>`),
+      ...(est.warnings || []).map((w) => `<li><span class="status status-${w.severity === "critical" ? "bad" : "warn"}">${w.severity === "critical" ? "Serious" : "Check"}</span><p>${rich(w.message)}${w.fix ? ` ${rich(w.fix)}` : ""}</p></li>`),
+    ];
+    const blocked = (est.errors || []).length > 0;
+    const live = activeRuns();
+    el.innerHTML = `
+      <h2>Summary</h2>
+      <p class="big-number">${esc(estimateText(time)) || "—"}</p>
+      <p class="muted">estimated on this Mac${rate ? ` at ${esc(rate)}` : ""}</p>
+      ${
+        network && est.l2_mb_10t
+          ? `<div class="cache"><div class="cache-label"><span>L2 cache</span><b>${est.l2_mb_10t.toFixed(1)} of 16 MB</b></div>
+             <div class="cache-bar"><i class="fill-${tone}" style="width:${pct}%"></i><span style="left:80%"></span></div>
+             ${est.l2_mb_10t > 16 ? `<p class="hint">Too large for the shared cache, so it runs slower.</p>` : ""}</div>`
+          : ""
+      }
+      ${lint.length ? `<ul class="lint">${lint.join("")}</ul>` : `<p class="status status-good">No problems found in these settings</p>`}
+      ${live.length ? `<p class="notice">${esc(live[0].run_id)} is running. Two heavy jobs slow each other down, and the server may refuse the second.</p>` : ""}
+      ${reservationHtml()}
+      <button type="button" class="btn btn-primary btn-block" data-action="start" ${blocked ? "disabled" : ""}>Start run</button>
+      <div><div class="cache-label"><span>Command</span><button type="button" class="btn btn-small" data-action="copy-command">Copy</button></div><pre class="command">${esc(est.command || "")}</pre></div>`;
+  }
+
+  async function startFromForm() {
+    await loadReservation();
+    const { payload, problems } = buildPayload();
+    if (problems.length || !state.estimate) return;
+    const ok = await confirmAction({
+      title: `${JOBS[state.tool].name}?`,
+      message: `This starts now${state.tool === "variance" || !payload.save_path ? "" : ` and saves to ${payload.save_path}`}. Estimated time: ${($("run-summary").querySelector(".big-number") || {}).textContent || "unknown"}.`,
+      // Only heavy jobs claim the CPU or GPU, and only those need the reservation.
+      notice: (state.estimate.resources || []).length ? reservationText() : "",
+      command: state.estimate.command,
+      action: "Start run",
+    });
+    if (ok) startJob(payload);
+  }
+
+  // ==========================================================================
+  // System
+  // ==========================================================================
+
+  function renderSystem() {
+    const sys = state.system;
+    const checks = Object.values(sys.checks || {});
+    const missing = checks.filter((c) => !c.ok);
+    $("system-lede").textContent = missing.length ? `${count(missing.length, "component")} missing: ${missing.map((c) => c.label).join(", ")}. Jobs that need them will not start.` : `All ${checks.length} components are ready.`;
+    $("checks").innerHTML = checks
+      .slice()
+      .sort((a, b) => a.ok - b.ok)
+      .map((c) => `<li><span class="status status-${c.ok ? "good" : "bad"}">${c.ok ? "Ready" : "Missing"}</span><div><b>${esc(c.label)}</b><p>${esc(c.detail || "")}</p>${c.path ? `<code>${esc(c.path.replace(`${sys.repo_root}/`, ""))}</code>` : ""}</div></li>`)
+      .join("");
+    const fact = (label, value) => `<div><dt>${label}</dt><dd>${esc(value)}</dd></div>`;
+    $("host-facts").innerHTML = [
+      fact("Name", sys.host || "Unknown"),
+      fact("Processor", `${sys.cpu_count || "?"} cores, ${sys.l2_budget_mb} MB shared L2 cache`),
+      fact("Free disk space", Number.isFinite(sys.disk_free_gb) ? `${Math.round(sys.disk_free_gb).toLocaleString("en-US")} GB` : "Unknown"),
+      fact("Repository", sys.repo_root || ""),
+      fact("Version", `${sys.git_branch || ""} at ${sys.git_commit || "unknown commit"}`),
+    ].join("");
+  }
+
+  // ==========================================================================
+  // Live updates (server-sent events)
+  // ==========================================================================
+
+  let paintTimer = null;
+  const paintSoon = () => {
+    paintTimer ??= setTimeout(() => {
+      paintTimer = null;
+      renderShell();
+      if (state.view === "run") {
+        renderRunHead();
+        renderRunCharts();
+      } else if (state.view === "overview") {
+        // Replace only the live cards; keep keyboard focus elsewhere on the page.
+        for (const run of activeRuns()) {
+          const card = document.querySelector(`[data-live="${CSS.escape(run.run_id)}"]`);
+          if (card && !card.contains(document.activeElement)) card.outerHTML = liveCard(run);
+        }
+      }
+    }, 200);
+  };
+
+  let logTimer = null;
+
+  const LIVE_KEYS = ["episodes", "total_episodes", "items", "total_items", "ep_per_sec", "loss", "val_loss", "lr", "elapsed_s", "eta_s", "total_rounds", "collect_s", "train_s", "pool_size", "avg_game_len", "discarded_overlong", "collector_backend"];
+
+  function mergeMetric(run, d) {
+    for (const k of LIVE_KEYS) if (d[k] !== undefined && d[k] !== null) run[k] = d[k];
+    if (d.items_per_sec && !d.ep_per_sec) run.ep_per_sec = d.items_per_sec;
+    if (d.round ?? d.epoch) run.current_round = d.round ?? d.epoch;
+    if (run.collect_s + run.train_s > 0) run.collect_pct = (run.collect_s / (run.collect_s + run.train_s)) * 100;
+    const done = run.total_episodes > 0 ? run.episodes / run.total_episodes : run.total_items > 0 ? run.items / run.total_items : null;
+    if (Number.isFinite(done)) run.progress_pct = Math.min(100, done * 100);
+  }
+
+  function connect() {
     const es = new EventSource("/api/events");
     state.sse = es;
-
+    const live = () => setConnection("good", "Live");
     es.onopen = () => {
-      state.sseReconnectMs = 1500;
-      setSseState("live", "Live SSE");
+      if (state.retryMs > 1500) refresh(); // catch up on anything missed while offline
+      state.retryMs = 1500;
+      live();
     };
-
-    es.addEventListener("hello", () => {
-      setSseState("live", "Live SSE");
-    });
-
-    es.addEventListener("heartbeat", () => {
-      setSseState("live", "Live SSE");
-    });
-
-    es.addEventListener("job_status", (evt) => {
-      try {
-        const msg = JSON.parse(evt.data);
-        if (msg && msg.run_id) {
-          if (msg.status === "stopping") {
-            state.stoppingRunId = msg.run_id;
-            if (state.activeJob && state.activeJob.run_id === msg.run_id) {
-              state.activeJob.status = "stopping";
-            }
-            renderTopRibbon();
-            renderCommandCenter();
-            return;
-          }
-          if (msg.status === "running") {
-            state.stoppingRunId = null;
-            state.selectedRunId = msg.run_id;
-          } else {
-            if (state.stoppingRunId === msg.run_id) state.stoppingRunId = null;
-            if (msg.status === "interrupted") {
-              toast(`Run ${msg.run_id} saved cleanly & ready to resume`, "ok");
-            }
-          }
-        }
-        loadAllData();
-      } catch {}
-    });
-
-    es.addEventListener("metric", (evt) => {
-      try {
-        const msg = JSON.parse(evt.data);
-        if (!msg || !msg.run_id || !msg.data) return;
-        const d = msg.data;
-
-        if (state.activeJob && state.activeJob.run_id === msg.run_id) {
-          Object.assign(state.activeJob, {
-            episodes: d.episodes ?? state.activeJob.episodes,
-            total_episodes: d.total_episodes ?? state.activeJob.total_episodes,
-            ep_per_sec: d.ep_per_sec ?? state.activeJob.ep_per_sec,
-            loss: d.loss ?? state.activeJob.loss,
-            val_loss: d.val_loss ?? state.activeJob.val_loss,
-            lr: d.lr ?? state.activeJob.lr,
-            elapsed_s: d.elapsed_s ?? state.activeJob.elapsed_s,
-            eta_s: d.eta_s ?? state.activeJob.eta_s,
-            current_round: d.round ?? state.activeJob.current_round,
-            total_rounds: d.total_rounds ?? state.activeJob.total_rounds,
-            collect_s: d.collect_s ?? state.activeJob.collect_s,
-            train_s: d.train_s ?? state.activeJob.train_s,
-            pool_size: d.pool_size ?? state.activeJob.pool_size,
-            avg_game_len: d.avg_game_len ?? state.activeJob.avg_game_len,
-            collector_backend: d.collector_backend ?? state.activeJob.collector_backend,
-          });
-          if (state.activeJob.total_episodes > 0 && Number.isFinite(state.activeJob.episodes)) {
-            state.activeJob.progress_pct = Math.min(100, (state.activeJob.episodes / state.activeJob.total_episodes) * 100);
-          }
-          renderTopRibbon();
-        }
-
-        if (state.selectedRunId === msg.run_id && state.runDetail) {
-          if (d.event === "checkpoint") {
-            state.runDetail.checkpoints = state.runDetail.checkpoints || [];
-            state.runDetail.checkpoints.push(d);
-          } else if (d.event === "eval") {
-            state.runDetail.evals = state.runDetail.evals || [];
-            state.runDetail.evals.push(d);
-          } else {
-            state.runDetail.series = state.runDetail.series || [];
-            state.runDetail.series.push(d);
-            if (state.runDetail.run) {
-              Object.assign(state.runDetail.run, {
-                episodes: d.episodes ?? state.runDetail.run.episodes,
-                total_episodes: d.total_episodes ?? state.runDetail.run.total_episodes,
-                ep_per_sec: d.ep_per_sec ?? state.runDetail.run.ep_per_sec,
-                loss: d.loss ?? state.runDetail.run.loss,
-                val_loss: d.val_loss ?? state.runDetail.run.val_loss,
-                lr: d.lr ?? state.runDetail.run.lr,
-                elapsed_s: d.elapsed_s ?? state.runDetail.run.elapsed_s,
-                eta_s: d.eta_s ?? state.runDetail.run.eta_s,
-                current_round: d.round ?? state.runDetail.run.current_round,
-                total_rounds: d.total_rounds ?? state.runDetail.run.total_rounds,
-                collect_s: d.collect_s ?? state.runDetail.run.collect_s,
-                train_s: d.train_s ?? state.runDetail.run.train_s,
-                pool_size: d.pool_size ?? state.runDetail.run.pool_size,
-                avg_game_len: d.avg_game_len ?? state.runDetail.run.avg_game_len,
-                discarded_overlong: d.discarded_overlong ?? state.runDetail.run.discarded_overlong,
-                collector_backend: d.collector_backend ?? state.runDetail.run.collector_backend,
-              });
-              if (state.runDetail.run.total_episodes > 0 && Number.isFinite(state.runDetail.run.episodes)) {
-                state.runDetail.run.progress_pct = Math.min(100, (state.runDetail.run.episodes / state.runDetail.run.total_episodes) * 100);
-              }
-            }
-          }
-
-          if (!state.chartRenderScheduled) {
-            state.chartRenderScheduled = true;
-            setTimeout(() => {
-              state.chartRenderScheduled = false;
-              renderCommandCenter();
-            }, 140);
-          }
-        }
-      } catch {}
-    });
-
-    es.addEventListener("log", (evt) => {
-      try {
-        const msg = JSON.parse(evt.data);
-        if (!msg || msg.run_id !== state.selectedRunId || typeof msg.line !== "string") return;
-        state.logLines.push(msg.line);
-        if (state.logLines.length > 1500) state.logLines.splice(0, state.logLines.length - 1200);
-        scheduleLogTerminalRender();
-      } catch {}
-    });
-
     es.onerror = () => {
-      setSseState("err", "Reconnecting");
+      setConnection("bad", "Disconnected, retrying");
       es.close();
-      setTimeout(connectSSE, state.sseReconnectMs);
-      state.sseReconnectMs = Math.min(10000, state.sseReconnectMs * 1.5);
+      setTimeout(connect, state.retryMs);
+      state.retryMs = Math.min(10000, state.retryMs * 1.5);
     };
-  }
-
-  // --------------------------------------------------------------------------
-  // Navigation & Event Wiring
-  // --------------------------------------------------------------------------
-
-  function switchTab(tabName) {
-    state.activeTab = tabName;
-    document.querySelectorAll("#main-tabs .tab-btn").forEach((btn) => {
-      btn.classList.toggle("active", btn.getAttribute("data-tab") === tabName);
-    });
-    document.querySelectorAll(".view-panel").forEach((panel) => {
-      panel.classList.toggle("active", panel.id === `view-${tabName}`);
-    });
-
-    // Re-render SVG visualizations now that container has real pixel dimensions
-    requestAnimationFrame(() => {
-      if (tabName === "command") {
-        renderCommandCharts((state.runDetail && state.runDetail.series) || []);
-      } else if (tabName === "pipeline") {
-        renderPipelineTab();
-      } else if (tabName === "models") {
-        renderModelsTab();
-      } else if (tabName === "history") {
-        renderOverlayChart();
-        renderLineage();
-      }
-    });
-  }
-
-  function wireEvents() {
-    // Tabs
-    document.querySelectorAll("#main-tabs .tab-btn").forEach((btn) => {
-      btn.addEventListener("click", () => switchTab(btn.getAttribute("data-tab")));
-    });
-
-    // Track Selector
-    document.querySelectorAll("#track-selector .segmented-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        state.track = btn.getAttribute("data-track");
-        document.querySelectorAll("#track-selector .segmented-btn").forEach((b) => b.classList.toggle("active", b === btn));
-        // Sync sensible composer & power defaults for selected track
-        if (state.track === "cubeless_prob5") {
-          $("comp-tool").value = "train_prob5";
-          $("comp-game-mode").value = "cubeless-money";
-          $("pwr-matchup").value = "prob5_0p";
-        } else {
-          $("comp-tool").value = "train_batch";
-          $("comp-game-mode").value = "cubeful-money";
-          $("pwr-matchup").value = "cubeful_0p";
+    const on = (name, fn) =>
+      es.addEventListener(name, (evt) => {
+        let msg;
+        try {
+          msg = JSON.parse(evt.data);
+        } catch {
+          return;
         }
-        syncComposerToolVisibility();
-        renderPipelineTab();
-        loadAdvisor();
-        scheduleEstimate(0);
-        schedulePower(0);
+        fn(msg);
       });
-    });
 
-    // Refresh, Save & Pause, Force Kill, and Resume buttons
-    $("btn-refresh-all").addEventListener("click", () => {
-      loadAllData();
-      toast("Refreshed dashboard state", "info");
+    on("job_status", (msg) => {
+      if (!msg.run_id) return;
+      if (msg.status === "stopping") state.stopping.add(msg.run_id);
+      else state.stopping.delete(msg.run_id);
+      if (msg.status === "interrupted") toast(`${msg.run_id} is saved and can resume`, "good");
+      if (msg.status === "failed") toast(`${msg.run_id} failed. Open it to read the log.`, "bad");
+      if (msg.status === "completed") toast(`${msg.run_id} is done`, "good");
+      refresh();
     });
-    $("ribbon-stop-btn").addEventListener("click", () => {
-      const id = state.activeJob && state.activeJob.run_id;
-      if (!id) return;
-      openConfirmModal({
-        title: `Save & Pause Job (${id})`,
-        message: "Send SIGTERM so the trainer finishes its current step and atomically saves its .resume.pt / .partial.npz checkpoint (preserving Adam moments & exact LR schedule). Waits up to 20s before force-kill fallback.",
-        confirmLabel: "Save & Pause",
-        confirmClass: "btn-amber",
-        onConfirm: () => stopActiveJob(id, false),
-      });
-    });
-    $("cmd-stop-btn").addEventListener("click", () => $("ribbon-stop-btn").click());
-    const handleForceKill = () => {
-      const id = state.activeJob && state.activeJob.run_id;
-      if (!id) return;
-      openConfirmModal({
-        title: `Force Kill Job (${id})`,
-        message: "Send immediate SIGKILL? Only use this if graceful checkpoint flush is hung; in-flight step progress since the last autosave will be lost.",
-        confirmLabel: "Force Kill (SIGKILL)",
-        confirmClass: "btn-danger",
-        onConfirm: () => stopActiveJob(id, true),
-      });
-    };
-    $("ribbon-force-btn").addEventListener("click", handleForceKill);
-    $("cmd-force-btn").addEventListener("click", handleForceKill);
-
-    $("hero-resume-btn").addEventListener("click", () => {
-      const id = $("hero-resume-btn").dataset.resumeId;
-      if (id) resumeRun(id);
-    });
-    $("cmd-resume-btn").addEventListener("click", () => {
-      const id = $("cmd-resume-btn").dataset.resumeId;
-      if (id) resumeRun(id);
-    });
-    $("cmd-resume-copy-btn").addEventListener("click", () => {
-      const cmd = $("cmd-resume-copy-btn").dataset.resumeCmd;
-      if (cmd) copyText(cmd, "Resume CLI copied");
-    });
-
-    // Hero Quick-Start Actions
-    $("hero-launch-phase0").addEventListener("click", () => {
-      const trackObj = getActivePipelineTrack();
-      const stage = trackObj && (trackObj.stages || []).find((s) => s.id === "phase0_distill_4l");
-      if (stage && stage.composer_preset) {
-        applyPayloadToComposer({ ...stage.composer_preset, stage_id: stage.id });
-        switchTab("composer");
-        toast("Prefilled Phase 0 (5L→4L DAgger) in Composer", "ok");
-      } else {
-        switchTab("pipeline");
+    on("metric", (msg) => {
+      const d = msg.data;
+      if (!msg.run_id || !d) return;
+      const listed = state.runs.find((r) => r.run_id === msg.run_id);
+      const step = d.event !== "checkpoint" && d.event !== "eval";
+      if (listed && step) mergeMetric(listed, d);
+      if (listed && d.event === "eval") listed.latest_eval = d;
+      if (state.runId === msg.run_id && state.run) {
+        const bucket = d.event === "checkpoint" ? "checkpoints" : d.event === "eval" ? "evals" : "series";
+        (state.run[bucket] ??= []).push(d);
+        if (step) mergeMetric(state.run.run, d);
       }
+      paintSoon();
     });
-    $("hero-launch-exit").addEventListener("click", () => {
-      const trackObj = getActivePipelineTrack();
-      const stage = trackObj && (trackObj.stages || []).find((s) => s.id === "phase2_exit_bank_r1");
-      if (stage && stage.composer_preset) {
-        applyPayloadToComposer({ ...stage.composer_preset, stage_id: stage.id });
-      } else {
-        $("comp-tool").value = "label_bank";
-        syncComposerToolVisibility();
-        scheduleEstimate(0);
-      }
-      switchTab("composer");
-      toast("Prefilled Rust ExIt Labeler in Composer", "ok");
+    on("log", (msg) => {
+      if (msg.run_id !== state.runId || typeof msg.line !== "string") return;
+      state.log.push(msg.line);
+      if (state.log.length > 1500) state.log.splice(0, 300);
+      if (state.view === "run") logTimer ??= setTimeout(() => ((logTimer = null), renderLog()), 100);
     });
-    $("hero-open-composer").addEventListener("click", () => switchTab("composer"));
-    $("btn-goto-advisor").addEventListener("click", () => switchTab("composer"));
+  }
 
-    // Command Center controls
-    $("command-run-select").addEventListener("change", (e) => {
-      state.selectedRunId = e.target.value || null;
-      loadSelectedRunDetail();
+  // ==========================================================================
+  // Events
+  // ==========================================================================
+
+  const adviceItem = (el) => ((state.advisor && state.advisor.items) || [])[Number(el.dataset.id)];
+
+  const ACTIONS = {
+    skip: (el, evt) => {
+      evt.preventDefault();
+      $("main").focus();
+    },
+    refresh: () => refresh(),
+    recheck: async () => {
+      await refresh({ recheck: true });
+      toast("Checked this Mac again");
+    },
+    pause: (el) => pauseRun(el.dataset.id),
+    force: (el) => forceStop(el.dataset.id),
+    cancel: (el) => cancelQueued(el.dataset.id),
+    resume: (el) => resumeRun(el.dataset.id),
+    "show-stage": (el, evt) => {
+      evt.preventDefault();
+      state.stageId = el.dataset.id;
+      for (const [id, t] of Object.entries((state.pipeline && state.pipeline.tracks) || {})) if (id === (state.run && state.view === "run" && state.run.run.track) && t.stages.some((s) => s.id === state.stageId)) state.track = id;
+      renderShell();
+      location.hash = "#roadmap";
+    },
+    "prepare-stage": (el) => {
+      const s = trackPlan().stages.find((x) => x.id === el.dataset.id);
+      if (s && s.composer_preset) prepare({ ...s.composer_preset, stage_id: s.id }, s);
+    },
+    "advice-run": (el) => {
+      const { payload } = adviceItem(el).composer_action;
+      prepare(payload, ((trackPlan() || {}).stages || []).find((s) => s.id === payload.stage_id));
+    },
+    "advice-eval": async (el) => {
+      const p = adviceItem(el).power_action;
+      let pairs = p.pairs;
+      if (!pairs) pairs = (await post("/api/power", { matchup: p.matchup, target_ci_meq: p.target_ci_meq }).catch(() => ({}))).pairs;
+      const values = { tool: "variance", pairs: pairs || 5000 };
+      for (const side of ["side1", "side2"]) if (p[side]) values[side] = p[side];
+      prepare(values);
+    },
+    "evaluate-pair": () => prepare({ tool: "variance", side1: state.diffA, side2: state.diffB }),
+    "swap-models": () => {
+      [state.diffA, state.diffB] = [state.diffB, state.diffA];
+      renderModelResults();
+      renderDiff();
+    },
+    "runs-more": () => {
+      state.runsShown += 50;
+      renderRunRows();
+    },
+    "clear-runs": () => {
+      $("runs-search").value = "";
+      $("runs-kind").value = "all";
+      $("runs-status").value = "all";
+      renderRunRows();
+    },
+    "clear-compare": () => {
+      state.compare.clear();
+      renderRunRows();
+      renderCompare();
+    },
+    "clear-models": () => {
+      $("models-search").value = "";
+      $("models-track").value = "all";
+      $("models-category").value = "all";
+      renderModelResults();
+    },
+    "detach-stage": () => {
+      state.stage = null;
+      renderForm();
+    },
+    "reset-form": () => {
+      delete state.forms[state.tool];
+      state.stage = null;
+      state.extras = {};
+      renderNew();
+    },
+    "re-estimate": () => scheduleEstimate(0),
+    start: () => startFromForm(),
+    "copy-command": () => copy(state.estimate.command, "Command"),
+    "copy-run-command": () => copy(state.run.run.command, "Command"),
+    "copy-resume": () => copy(state.run.run.resume_command, "Resume command"),
+    "copy-stage": () => copy(trackPlan().stages.find((s) => s.id === state.stageId).command, "Command"),
+    "copy-log": () => copy(state.log.join("\n"), "Log"),
+  };
+
+  function onClick(evt) {
+    const el = evt.target.closest("[data-action],[data-stage],[data-lineage],[data-track],[data-sort],[data-pick],[data-pareto-x],[data-models-tab],[data-pairs]");
+    if (!el || el.disabled) return;
+    const d = el.dataset;
+    if (d.action) ACTIONS[d.action](el, evt);
+    else if (d.stage) {
+      state.stageId = d.stage;
+      document.querySelectorAll("#roadmap-chart [data-stage]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.stage === d.stage)));
+      renderStage();
+    } else if (d.lineage) {
+      if (state.diffA !== d.lineage) chooseModel("A", d.lineage);
+      location.hash = "#models/compare";
+    } else if (d.track) {
+      state.track = d.track;
+      state.forms = {}; // defaults depend on the game
+      save("puretd-track", d.track);
+      renderShell();
+      renderView();
       loadAdvisor();
-    });
-    $("chk-loss-log").addEventListener("change", () => renderCommandCharts((state.runDetail && state.runDetail.series) || []));
-    $("throughput-secondary-mode").addEventListener("change", () => renderCommandCharts((state.runDetail && state.runDetail.series) || []));
-    $("log-filter-input").addEventListener("input", scheduleLogTerminalRender);
-    $("btn-copy-log").addEventListener("click", () => copyText(state.logLines.slice(-200).join("\n"), "Copied log tail"));
+    } else if (d.sort) {
+      const col = MODEL_COLUMNS.find((c) => c.key === d.sort);
+      state.sort = { key: d.sort, dir: state.sort.key === d.sort ? -state.sort.dir : col.desc ? -1 : 1 };
+      renderModelResults();
+      const again = document.querySelector(`[data-sort="${d.sort}"]`);
+      if (again) again.focus();
+    } else if (d.pick) {
+      chooseModel(d.pick, d.id);
+      const again = document.querySelector(`[data-pick="${d.pick}"][data-id="${CSS.escape(d.id)}"]`);
+      if (again) again.focus();
+    } else if (d.paretoX) {
+      state.paretoX = d.paretoX;
+      document.querySelectorAll("[data-pareto-x]").forEach((b) => b.setAttribute("aria-pressed", String(b === el)));
+      renderModelResults();
+    } else if (d.modelsTab) location.hash = `#models/${d.modelsTab}`;
+    else if (d.pairs) {
+      formValues().pairs = Number(d.pairs);
+      $("f-pairs").value = d.pairs;
+      scheduleEstimate(0);
+    }
+  }
 
-    // Composer controls
-    $("comp-tool").addEventListener("change", () => {
-      state.composerStageId = null;
-      syncComposerToolVisibility();
+  function onFormInput(evt) {
+    const el = evt.target;
+    if (el.id === "f-margin") {
+      const margin = toNumber(el.value, false);
+      if (margin > 0) {
+        clearTimeout(estimateTimer);
+        estimateTimer = setTimeout(() => runEstimate(margin), 350);
+      }
+      return;
+    }
+    const id = el.dataset.field;
+    if (!id) return;
+    const v = formValues();
+    v[id] = el.type === "checkbox" ? el.checked : ["plies1", "plies2"].includes(id) ? Number(el.value) : el.value;
+    if (state.tool === "export_bgnv" && id === "base_ckpt") v.save_path = $("f-save_path").value = exportPath(v.base_ckpt);
+    // These fields decide which other fields apply.
+    if (evt.type === "change" && ["base_ckpt", "expand", "use_bank_targets", "oneply", "game_mode", "include_siblings", "side2"].includes(id)) {
+      renderForm();
+      const again = $("run-form").querySelector(`[data-field="${id}"]`);
+      if (again) again.focus();
+    }
+    updateHints();
+    scheduleEstimate();
+  }
+
+  function wire() {
+    document.addEventListener("click", onClick);
+    window.addEventListener("hashchange", route);
+    $("run-form").addEventListener("input", onFormInput);
+    $("run-form").addEventListener("change", onFormInput);
+    $("run-form").addEventListener("submit", (evt) => evt.preventDefault());
+    $("job-picker").addEventListener("change", (evt) => {
+      state.tool = evt.target.value;
+      state.stage = null;
+      state.extras = {};
+      state.estimate = null;
+      state.power = null;
+      renderForm();
+      renderSummary();
       scheduleEstimate(0);
     });
-    $("comp-arch-preset").addEventListener("change", (e) => {
-      if (e.target.value !== "custom") {
-        $("comp-hidden").value = e.target.value;
-        scheduleEstimate(0);
+
+    const resetRuns = () => {
+      state.runsShown = 50;
+      renderRunRows();
+    };
+    ["runs-search", "runs-kind", "runs-status"].forEach((id) => $(id).addEventListener("input", resetRuns));
+    $("runs-body").addEventListener("change", (evt) => {
+      const id = evt.target.dataset.compare;
+      if (!id) return;
+      if (evt.target.checked && state.compare.size >= 4) {
+        evt.target.checked = false;
+        toast("You can compare up to four runs. Untick one first.");
+        return;
       }
+      state.compare[evt.target.checked ? "add" : "delete"](id);
+      renderCompare();
     });
-    $("comp-hidden").addEventListener("input", () => {
-      const v = $("comp-hidden").value.trim();
-      const sel = $("comp-arch-preset");
-      sel.value = Array.from(sel.options).some((o) => o.value === v) ? v : "custom";
-      scheduleEstimate(180);
-    });
-
-    [
-      "comp-game-mode",
-      "comp-base-ckpt",
-      "comp-teacher-ckpt",
-      "comp-bank-path",
-      "comp-save-path",
-      "comp-episodes",
-      "comp-ep-round",
-      "comp-batch-size",
-      "comp-lr",
-      "comp-end-lr",
-      "comp-grad-clip",
-      "comp-save-every",
-      "comp-workers",
-      "comp-device",
-      "comp-boltzmann",
-      "comp-warmup",
-      "comp-oneply",
-      "comp-pipeline-collect",
-      "comp-expand",
-      "comp-epochs",
-      "comp-lr-schedule",
-      "comp-use-bank-targets",
-      "comp-hard-pos",
-      "comp-broad-pos",
-      "comp-hard-weight",
-      "comp-rollout-trials",
-      "comp-rollout-trunc",
-      "comp-rollout-vr-plies",
-      "comp-label-seed",
-      "comp-explore-prob",
-      "comp-include-siblings",
-      "comp-sibling-top-k",
-      "comp-swa-ckpts",
-      "comp-var-side1",
-      "comp-var-side2",
-      "comp-var-pairs",
-      "comp-var-backend",
-      "comp-var-plies1",
-      "comp-var-plies2",
-      "comp-save-every-min",
-      "comp-auto-resume",
-      "comp-caffeinate",
-    ].forEach((id) => {
-      const el = $(id);
-      if (!el) return;
-      el.addEventListener("input", () => scheduleEstimate(160));
-      el.addEventListener("change", () => scheduleEstimate(0));
+    $("runs-compare").addEventListener("change", (evt) => {
+      if (evt.target.id !== "compare-metric") return;
+      state.compareMetric = evt.target.value;
+      renderCompare();
     });
 
-    $("comp-reset-btn").addEventListener("click", () => {
-      applyPayloadToComposer({
-        tool: state.track === "cubeless_prob5" ? "train_prob5" : "train_batch",
-        game_mode: state.track === "cubeless_prob5" ? "cubeless-money" : "cubeful-money",
-        hidden: [512, 512, 256, 256],
-        episodes: 10000000,
-        episodes_per_round: 20000,
-        batch_size: 2048,
-        lr: 1e-5,
-        end_lr: 3e-7,
-        grad_clip: 1.0,
-        save_every: 1000000,
-        oneply: true,
-        pipeline_collect: true,
-        boltzmann_temp: 0,
-        device: "mlx",
-        workers: 10,
-        auto_resume: true,
-        save_every_minutes: 15,
-        caffeinate: true,
-      });
-      toast("Reset composer to safe M4 Pro defaults", "info");
+    ["models-search", "models-track", "models-category"].forEach((id) => $(id).addEventListener("input", renderModelResults));
+    $("diff-a").addEventListener("change", (evt) => chooseModel("A", evt.target.value));
+    $("diff-b").addEventListener("change", (evt) => chooseModel("B", evt.target.value));
+    $("models-tabs").addEventListener("keydown", (evt) => {
+      const tabs = ["compare", "lineage", "reference"];
+      const step = { ArrowRight: 1, ArrowLeft: -1 }[evt.key];
+      if (!step) return;
+      const next = tabs[(tabs.indexOf(state.modelsTab) + step + tabs.length) % tabs.length];
+      location.hash = `#models/${next}`;
+      $(`tab-${next}`).focus();
     });
 
-    $("comp-copy-cmd").addEventListener("click", () => copyText($("est-cli-preview").textContent, "CLI command copied"));
-    $("comp-launch-btn").addEventListener("click", () => {
-      const payload = buildComposerPayload();
-      const cli = $("est-cli-preview").textContent;
-      openConfirmModal({
-        title: `Launch ${payload.tool}`,
-        message: `Start this job on M4 Pro? Live telemetry and stdout will stream directly to the Command Center.`,
-        cli,
-        confirmLabel: "Launch Job",
-        onConfirm: () => startJobPayload(payload),
-      });
+    $("log-filter").addEventListener("input", renderLog);
+    $("log-follow").addEventListener("change", renderLog);
+    $("run-charts").addEventListener("change", (evt) => evt.target.id === "loss-log" && renderRunCharts());
+    $("run-table").addEventListener("toggle", () => state.run && renderRunCharts());
+
+    const theme = $("theme-select");
+    theme.value = document.documentElement.dataset.theme || "auto";
+    theme.addEventListener("change", () => {
+      if (theme.value === "auto") delete document.documentElement.dataset.theme;
+      else document.documentElement.dataset.theme = theme.value;
+      save("puretd-theme", theme.value);
     });
 
-    // Power Calculator controls
-    $("pwr-target-ci").addEventListener("input", (e) => {
-      $("pwr-ci-readout").textContent = `±${Number(e.target.value).toFixed(2)}`;
-      $("pwr-pairs").value = "";
-      schedulePower(100);
-    });
-    ["pwr-matchup", "pwr-pairs", "pwr-side1", "pwr-side2"].forEach((id) => {
-      const el = $(id);
-      if (el) {
-        el.addEventListener("input", () => schedulePower(140));
-        el.addEventListener("change", () => schedulePower(0));
-      }
-    });
-    $("pwr-copy-btn").addEventListener("click", () => copyText($("pwr-cmd-box").textContent, "VR H2H command copied"));
-    $("pwr-launch-neon").addEventListener("click", () => {
-      if (!state.lastPower || !state.lastPower.composer_payload_neon) return;
-      openConfirmModal({
-        title: "Launch NEON VR H2H Evaluation",
-        message: `Run ${C.fmtCompact(state.lastPower.games)} games (${C.fmtCompact(state.lastPower.pairs)} pairs) on 14-worker NEON C-API?`,
-        cli: state.lastPower.command_neon,
-        confirmLabel: "Launch NEON Eval",
-        onConfirm: () => startJobPayload(state.lastPower.composer_payload_neon),
-      });
-    });
-    $("pwr-launch-rust").addEventListener("click", () => {
-      if (!state.lastPower || !state.lastPower.composer_payload_rust) return;
-      openConfirmModal({
-        title: "Launch Rust VR H2H Evaluation",
-        message: `Run ${C.fmtCompact(state.lastPower.games)} games (${C.fmtCompact(state.lastPower.pairs)} pairs) on Rust puretd_rs (10w × 1t)?`,
-        cli: state.lastPower.command_rust,
-        confirmLabel: "Launch Rust Eval",
-        onConfirm: () => startJobPayload(state.lastPower.composer_payload_rust),
-      });
-    });
-
-    // Models & Pareto controls
-    document.querySelectorAll("#pareto-x-toggle .segmented-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        state.paretoXMode = btn.getAttribute("data-x");
-        document.querySelectorAll("#pareto-x-toggle .segmented-btn").forEach((b) => b.classList.toggle("active", b === btn));
-        renderModelsTab();
-      });
-    });
-    ["models-search", "models-track-filter", "models-cat-filter"].forEach((id) => {
-      const el = $(id);
-      if (el) {
-        el.addEventListener("input", renderModelsTab);
-        el.addEventListener("change", renderModelsTab);
-      }
-    });
-    document.querySelectorAll("#models-table th.sortable").forEach((th) => {
-      th.addEventListener("click", () => {
-        const key = th.getAttribute("data-sort");
-        if (state.modelSortKey === key) state.modelSortDir *= -1;
-        else {
-          state.modelSortKey = key;
-          state.modelSortDir = key === "name" || key === "arch_label" || key === "xg_pr_0ply" ? 1 : -1;
-        }
-        renderModelsTab();
-      });
-    });
-
-    $("diff-select-a").addEventListener("change", (e) => {
-      state.diffModelA = e.target.value;
-      loadModelDiff();
-      renderModelsTab();
-    });
-    $("diff-select-b").addEventListener("change", (e) => {
-      state.diffModelB = e.target.value;
-      loadModelDiff();
-      renderModelsTab();
-    });
-    $("btn-diff-tier1").addEventListener("click", () => {
-      const h2h = state.diffData && state.diffData.suggested_h2h;
-      if (!h2h || !h2h.tier1_payload) return;
-      openConfirmModal({
-        title: "Launch Tier-1 VR H2H (10k games, ~1 min)",
-        message: "Fast luck-adjusted screening between Model A and Model B.",
-        cli: h2h.tier1_cmd,
-        confirmLabel: "Launch Tier-1 H2H",
-        onConfirm: () => startJobPayload(h2h.tier1_payload),
-      });
-    });
-    $("btn-diff-tier2").addEventListener("click", () => {
-      const h2h = state.diffData && state.diffData.suggested_h2h;
-      if (!h2h || !h2h.tier2_payload) return;
-      openConfirmModal({
-        title: "Launch Tier-2 VR H2H (50k games)",
-        message: "High-precision promotion gate H2H between Model A and Model B.",
-        cli: h2h.tier2_cmd,
-        confirmLabel: "Launch Tier-2 H2H",
-        onConfirm: () => startJobPayload(h2h.tier2_payload),
-      });
-    });
-
-    // Run History & Lineage controls
-    ["history-tool-filter", "history-status-filter"].forEach((id) => {
-      $(id).addEventListener("change", renderHistoryTable);
-    });
-    ["overlay-metric-select", "overlay-norm-x"].forEach((id) => {
-      $(id).addEventListener("change", renderOverlayChart);
-    });
-    $("lineage-track-filter").addEventListener("change", renderLineage);
-
-    // Modal wiring
-    $("modal-close-btn").addEventListener("click", closeConfirmModal);
-    $("modal-cancel-btn").addEventListener("click", closeConfirmModal);
-    $("confirm-modal").addEventListener("click", (e) => {
-      if (e.target === $("confirm-modal")) closeConfirmModal();
-    });
-    $("modal-confirm-btn").addEventListener("click", () => {
-      const fn = state.pendingConfirmFn;
-      closeConfirmModal();
-      if (fn) fn();
-    });
-
-    // Responsive chart redraw on window resize
-    let resizeTimer = null;
+    let width = window.innerWidth;
+    let timer = null;
     window.addEventListener("resize", () => {
-      clearTimeout(resizeTimer);
-      resizeTimer = setTimeout(() => {
-        if (state.activeTab === "command") renderCommandCharts((state.runDetail && state.runDetail.series) || []);
-        else if (state.activeTab === "pipeline") renderPipelineTab();
-        else if (state.activeTab === "models") renderModelsTab();
-        else if (state.activeTab === "history") {
-          renderOverlayChart();
-          renderLineage();
-        }
+      if (window.innerWidth === width) return;
+      width = window.innerWidth;
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (!state.loaded) return;
+        if (state.view === "run") state.run && renderRunCharts();
+        else if (["runs", "models", "roadmap"].includes(state.view)) renderView();
       }, 150);
     });
   }
 
-  // --------------------------------------------------------------------------
-  // Bootstrap
-  // --------------------------------------------------------------------------
-
-  document.addEventListener("DOMContentLoaded", () => {
-    wireEvents();
-    syncComposerToolVisibility();
-    loadAllData();
-    connectSSE();
-  });
+  wire();
+  route();
+  refresh();
+  connect();
+  const recheckReservation = () => !document.hidden && ["overview", "new"].includes(state.view) && loadReservation();
+  document.addEventListener("visibilitychange", recheckReservation);
+  setInterval(recheckReservation, 30000);
 })();

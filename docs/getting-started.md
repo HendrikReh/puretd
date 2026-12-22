@@ -126,7 +126,7 @@ Round   25/25 | episodes 100000/100000 | pool 241880 | recent batch loss 0.0044 
 
 ## 5. Launching the Live Control Room Web App
 
-Visualize your pipeline, live metrics, model Pareto frontier, and Steering Advisor in the browser:
+Follow running jobs, compare models, and set up new runs in the browser:
 
 ```bash
 .venv/bin/python tools/training_dashboard.py --host 127.0.0.1 --port 8765 --open
