@@ -95,7 +95,7 @@ for b in "${backends[@]}"; do
     mv -f "$OUT/.tmp.$$.libpuretd_$b.so" "$OUT/libpuretd_$b.so"
     echo "[$b] -> $OUT/libpuretd_$b.so"
     gcc $BASE_CFLAGS -o "$OUT/.tmp.$$.puretd_selfplay_$b" example_selfplay.c \
-        -L"$OUT" -lpuretd_$b -Wl,-rpath,"$(cd "$OUT" && pwd)" -lm
+        -L"$OUT" -lpuretd_$b -Wl,-rpath,@loader_path -lm
     mv -f "$OUT/.tmp.$$.puretd_selfplay_$b" "$OUT/puretd_selfplay_$b"
     echo "[$b] -> $OUT/puretd_selfplay_$b"
     built+=("$b")

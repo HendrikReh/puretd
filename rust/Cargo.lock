@@ -78,14 +78,14 @@ dependencies = [
 
 [[package]]
 name = "puretd-capi-neon"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "puretd-nn",
 ]
 
 [[package]]
 name = "puretd-nn"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "cc",
  "libc",
@@ -97,7 +97,7 @@ dependencies = [
 
 [[package]]
 name = "puretd-search"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "libc",
  "puretd-nn",
@@ -109,7 +109,7 @@ dependencies = [
 
 [[package]]
 name = "puretd-sys"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "cc",
  "libc",
