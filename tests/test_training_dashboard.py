@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 from pathlib import Path
@@ -15,6 +16,7 @@ import urllib.request
 
 import pytest
 
+from tools import suite_queue
 from tools.dashboard.advisor import build_advisor, calculate_power
 from tools.dashboard.registry import (
     _read_tail_lines,
@@ -1623,6 +1625,75 @@ def test_http_jobs_chain_and_jobs_listing(tmp_path: Path):
         srv.shutdown()
         srv.server_close()
         t.join(timeout=3)
+
+
+@pytest.fixture
+def reservation_server(tmp_path: Path, monkeypatch):
+    """A dashboard on an empty repo root, with its own reservation queue."""
+    monkeypatch.setattr(suite_queue, "DATABASE", tmp_path / "queue" / "training.sqlite3")
+    (tmp_path / "note.md").write_text("Plan and report", encoding="utf-8")
+    root = tmp_path / "repo"
+    (root / "tools").mkdir(parents=True)
+    srv = create_server(host="127.0.0.1", port=0, repo_root=root, quiet=True)
+    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+    t.start()
+    yield f"http://127.0.0.1:{srv.server_address[1]}", root
+    srv.shutdown()
+    srv.server_close()
+    t.join(timeout=3)
+
+
+def _queue(command: str, note: Path) -> None:
+    suite_queue.update(argparse.Namespace(
+        command=command, run_id="neondojo-07", owner="codex/contact", plan=note, report=note, decision="stop",
+    ))
+
+
+def test_reservation_appears_while_active_and_clears_when_finished(reservation_server, tmp_path: Path):
+    base, _ = reservation_server
+    _queue("reserve", tmp_path / "note.md")
+    code, res = _http_json(f"{base}/api/reservation")
+    assert code == 200 and res["ok"] is True
+    assert set(res["active"]) == {"run_id", "owner", "started_utc"}
+    assert (res["active"]["run_id"], res["active"]["owner"]) == ("neondojo-07", "codex/contact")
+
+    # Read on every request, so a finished reservation disappears at once.
+    _queue("finish", tmp_path / "note.md")
+    assert _http_json(f"{base}/api/reservation") == (200, {"ok": True, "active": None})
+
+
+def test_reservation_missing_queue_is_not_created(reservation_server):
+    base, _ = reservation_server
+    assert _http_json(f"{base}/api/reservation") == (200, {"ok": True, "active": None})
+    assert not suite_queue.DATABASE.parent.exists()
+
+
+def test_reservation_unreadable_queue_is_reported(reservation_server):
+    base, _ = reservation_server
+    suite_queue.DATABASE.parent.mkdir()
+    suite_queue.DATABASE.write_bytes(b"not a database" * 100)
+    code, res = _http_json(f"{base}/api/reservation")
+    assert code == 200
+    assert res["ok"] is False and res["active"] is None and res["error"]
+    assert _http_json(f"{base}/api/system")[0] == 200
+
+
+def test_reservation_does_not_block_a_heavy_start_or_change_the_queue(reservation_server, tmp_path: Path):
+    base, root = reservation_server
+    _queue("reserve", tmp_path / "note.md")
+    before = suite_queue.status()
+    (root / "tools" / "collect_positions.py").write_text("print('stub')\n", encoding="utf-8")
+    (root / "best_models").mkdir()
+    (root / "best_models" / "seed.pt").write_bytes(b"seed")
+    body = {
+        "tool": "collect_positions", "base_ckpt": "best_models/seed.pt",
+        "save_path": "working_models/bank.npz", "games": 100, "caffeinate": False,
+    }
+    # The start confirmation mentions the reservation for jobs that claim a resource.
+    assert _http_json(f"{base}/api/estimate", method="POST", body=body)[1]["resources"] == ["cpu"]
+    code, res = _http_json(f"{base}/api/jobs/start", method="POST", body=body)
+    assert code == 201 and res["ok"] is True
+    assert suite_queue.status() == before
 
 
 def test_variance_command_includes_out_pair_start_and_seed(tmp_path: Path):

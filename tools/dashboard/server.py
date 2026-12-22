@@ -13,10 +13,12 @@ import json
 import mimetypes
 from pathlib import Path
 import queue
+import sqlite3
 import threading
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
+from .. import suite_queue
 from . import __version__
 from .advisor import build_advisor, calculate_power
 from .registry import (
@@ -43,6 +45,20 @@ _MIME_OVERRIDES = {
     ".png": "image/png",
     ".ico": "image/x-icon",
 }
+
+
+def read_reservation() -> dict[str, Any]:
+    """Return the shared-Mac reservation from `tools/suite_queue.py` without changing the queue.
+
+    A queue that does not exist yet has no reservation. `ok` is false only when it cannot be read.
+    """
+    try:
+        active = suite_queue.status()["active"]
+        if active is not None:
+            active = {key: active[key] for key in ("run_id", "owner", "started_utc")}
+    except (OSError, sqlite3.Error, LookupError) as exc:
+        return {"ok": False, "active": None, "error": str(exc)}
+    return {"ok": True, "active": active}
 
 
 class DashboardServer(ThreadingHTTPServer):
@@ -222,6 +238,10 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/system":
             force = (qs.get("refresh", ["0"])[0] in ("1", "true"))
             self._send_json(200, inspect_system(self.server.repo_root, force=force))
+            return
+
+        if path == "/api/reservation":
+            self._send_json(200, read_reservation())
             return
 
         if path == "/api/models":

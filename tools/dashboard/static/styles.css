@@ -516,6 +516,7 @@ main {
 
 .load-error,
 .notice {
+  overflow-wrap: anywhere;
   padding: 10px 14px;
   border-radius: 6px;
   background: var(--warn-soft);
@@ -540,6 +541,7 @@ div.notice {
 }
 
 #run-notice:empty,
+#overview-reservation:empty,
 #overview-next:empty {
   display: none;
 }

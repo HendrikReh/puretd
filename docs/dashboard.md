@@ -93,7 +93,7 @@ Choose one of eight jobs. The form shows the settings that job uses, with the le
 - Missing input files and unsafe settings appear before you start. **Start run** stays disabled until every blocking problem is fixed, and asks for confirmation.
 - **Compare two models** asks how precise the result should be. Choose a tier, a number of mirrored pairs or a margin of error, and the form works out the others.
 
-> **Shared Mac:** The dashboard does not read the reservation queue. Check `python3 tools/suite_queue.py status` before you start a heavy job.
+> **Shared Mac:** While a job from any of the three repositories holds the [Mac reservation](https://github.com/HendrikReh/puretd/blob/main/experiments/suite/README.md#reserve-the-mac), **Overview** and the **Summary** show its owner and run ID. The confirmation repeats them when you start a heavy job or resume a run. The dashboard only reads the queue. It does not block the start, and it does not reserve or release the Mac, so use `python3 tools/suite_queue.py reserve` before a heavy job and `finish` after it.
 
 ---
 

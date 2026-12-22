@@ -13,6 +13,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 - `/api/runs` includes the latest evaluation of each run as `latest_eval`. `/api/estimate` accepts `check_inputs` to report missing input files.
+- The dashboard shows who has reserved the shared Mac, and for which run, on Overview, in the New run summary and when you confirm a heavy job or a resume. It reads the queue through the new `/api/reservation` endpoint and does not block the start.
 
 ### Fixed
 - The elapsed time of a run that ended before recording metrics no longer keeps counting.

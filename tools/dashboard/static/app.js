@@ -15,6 +15,7 @@
     view: "overview",
     track: load("puretd-track") === "cubeless_prob5" ? "cubeless_prob5" : "cubeful-money",
     system: null,
+    reservation: null, // { ok, active: { run_id, owner, started_utc } | null }
     models: [],
     pipeline: null,
     runs: [],
@@ -227,10 +228,13 @@
     if (tone !== "bad") setTimeout(() => el.remove(), 5000);
   }
 
-  function confirmAction({ title, message, command, action, danger = false }) {
+  function confirmAction({ title, message, notice, command, action, danger = false }) {
     const dlg = $("confirm");
+    if (dlg.open) return Promise.resolve(false); // a second click must not confirm twice
     $("confirm-title").textContent = title;
     $("confirm-message").textContent = message;
+    $("confirm-notice").textContent = notice || "";
+    $("confirm-notice").hidden = !notice;
     $("confirm-command").textContent = command || "";
     $("confirm-command").hidden = !command;
     $("confirm-ok").textContent = action;
@@ -296,6 +300,7 @@
       renderShell();
       renderView();
       loadAdvisor();
+      loadReservation();
     } catch (err) {
       if (token !== loadToken) return;
       $("load-error").innerHTML = `<strong>Could not load the dashboard data.</strong> ${esc(err.message)}. Check that <code>tools/training_dashboard.py</code> is still running. <button type="button" class="btn btn-small" data-action="refresh">Try again</button>`;
@@ -310,6 +315,37 @@
       state.advisor = { items: [], failed: true };
     }
     if (state.view === "overview") renderSuggestions();
+  }
+
+  /** Other repositories reserve this Mac too, so read the queue again whenever it matters. */
+  async function loadReservation() {
+    const before = reservationText();
+    try {
+      state.reservation = await get("/api/reservation");
+    } catch {
+      state.reservation = { ok: false, active: null };
+    }
+    if (!state.loaded || reservationText() === before) return;
+    if (state.view === "overview") renderReservation();
+    if (state.view === "new") renderSummary();
+  }
+
+  function reservationText() {
+    const r = state.reservation;
+    if (!r) return "";
+    if (!r.ok) return "The shared-Mac reservation could not be read. Check that no other repository is using this Mac.";
+    if (!r.active) return "";
+    const since = r.active.started_utc ? ` since ${fmtWhen(r.active.started_utc).replace(/^(Today|Yesterday)/, (d) => d.toLowerCase())}` : "";
+    return `This Mac is reserved by ${r.active.owner} for ${r.active.run_id}${since}. Start a heavy job only if it belongs to that reservation.`;
+  }
+
+  const reservationHtml = () => {
+    const text = reservationText();
+    return text ? `<p class="notice">${esc(text)}</p>` : "";
+  };
+
+  function renderReservation() {
+    $("overview-reservation").innerHTML = reservationHtml();
   }
 
   async function runDetail(id) {
@@ -385,10 +421,12 @@
   }
 
   async function resumeRun(id) {
+    await loadReservation();
     const run = state.runs.find((r) => r.run_id === id) || {};
     const ok = await confirmAction({
       title: "Resume this run?",
       message: `${id}: ${RESUME_NOTES[run.resume_kind] || "Continues from its saved state."}`,
+      notice: reservationText(),
       command: run.resume_command,
       action: "Resume run",
     });
@@ -434,6 +472,7 @@
     if (changed) window.scrollTo(0, 0);
     if (view === "run") loadRun();
     if (state.loaded) renderView();
+    if (state.loaded && (view === "overview" || view === "new")) loadReservation();
   }
 
   function renderView() {
@@ -567,6 +606,7 @@
       : last
         ? `The last run, ${last.run_id}, ended ${fmtWhen(last.ended_at).replace(/^(Today|Yesterday)/, (d) => d.toLowerCase())}.`
         : "Nothing has been recorded yet. Start with the first step below.";
+    renderReservation();
     $("overview-live").innerHTML = active.map(liveCard).join("") + (queued.length ? `<section class="panel"><div class="panel-head"><h2>Up next</h2></div>${runList(queued)}</section>` : "");
     $("overview-live").hidden = !active.length && !queued.length;
     renderNextStep();
@@ -1670,15 +1710,15 @@
     const { problems } = buildPayload();
     const est = state.estimate;
     if (problems.length) {
-      el.innerHTML = `<h2>Not ready to start</h2><ul class="lint">${problems.map((p) => `<li class="status status-bad">${esc(p)}</li>`).join("")}</ul><button type="button" class="btn btn-primary btn-block" disabled>Start run</button>`;
+      el.innerHTML = `<h2>Not ready to start</h2><ul class="lint">${problems.map((p) => `<li class="status status-bad">${esc(p)}</li>`).join("")}</ul>${reservationHtml()}<button type="button" class="btn btn-primary btn-block" disabled>Start run</button>`;
       return;
     }
     if (!est) {
-      el.innerHTML = `<h2>Summary</h2><p class="muted">Estimating…</p>`;
+      el.innerHTML = `<h2>Summary</h2><p class="muted">Estimating…</p>${reservationHtml()}`;
       return;
     }
     if (est.failed) {
-      el.innerHTML = `<h2>Summary</h2><p class="status status-bad">The estimate failed: ${esc(est.failed)}</p><button type="button" class="btn" data-action="re-estimate">Try again</button>`;
+      el.innerHTML = `<h2>Summary</h2><p class="status status-bad">The estimate failed: ${esc(est.failed)}</p>${reservationHtml()}<button type="button" class="btn" data-action="re-estimate">Try again</button>`;
       return;
     }
     let time = est.wall_clock_label;
@@ -1709,16 +1749,20 @@
       }
       ${lint.length ? `<ul class="lint">${lint.join("")}</ul>` : `<p class="status status-good">No problems found in these settings</p>`}
       ${live.length ? `<p class="notice">${esc(live[0].run_id)} is running. Two heavy jobs slow each other down, and the server may refuse the second.</p>` : ""}
+      ${reservationHtml()}
       <button type="button" class="btn btn-primary btn-block" data-action="start" ${blocked ? "disabled" : ""}>Start run</button>
       <div><div class="cache-label"><span>Command</span><button type="button" class="btn btn-small" data-action="copy-command">Copy</button></div><pre class="command">${esc(est.command || "")}</pre></div>`;
   }
 
   async function startFromForm() {
+    await loadReservation();
     const { payload, problems } = buildPayload();
     if (problems.length || !state.estimate) return;
     const ok = await confirmAction({
       title: `${JOBS[state.tool].name}?`,
       message: `This starts now${state.tool === "variance" || !payload.save_path ? "" : ` and saves to ${payload.save_path}`}. Estimated time: ${($("run-summary").querySelector(".big-number") || {}).textContent || "unknown"}.`,
+      // Only heavy jobs claim the CPU or GPU, and only those need the reservation.
+      notice: (state.estimate.resources || []).length ? reservationText() : "",
       command: state.estimate.command,
       action: "Start run",
     });
@@ -2078,4 +2122,7 @@
   route();
   refresh();
   connect();
+  const recheckReservation = () => !document.hidden && ["overview", "new"].includes(state.view) && loadReservation();
+  document.addEventListener("visibilitychange", recheckReservation);
+  setInterval(recheckReservation, 30000);
 })();
