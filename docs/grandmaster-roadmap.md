@@ -76,7 +76,7 @@ flowchart LR
     P2 -->|"0-Ply & 2-Ply Gate"| P3
 ```
 
-![Grandmaster Pipeline DAG in the Control Room](assets/dashboard-pipeline.png)
+![The money roadmap in the Control Room](assets/dashboard-roadmap.png)
 
 > **Fastest Shortcut to Super-Grandmaster:** You can skip Phase 1 initially and run **Phase 2 (Rust ExIt Round 1)** directly from the existing `5L [768,768,256,256,256]` teacher (`16039ea7` / `b8d4306c`), distilling its 2-ply / 3-ply-cube / VR-rollout bank into **both** `5L` and `4L` in under 2 minutes on MLX GPU.
 

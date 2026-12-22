@@ -1524,7 +1524,15 @@ def parse_metrics_jsonl(
 
     elapsed_s = last_point.get("elapsed_s") or _safe_float(run_end.get("elapsed_s"))
     if elapsed_s is None and active_info and active_info.get("started_epoch"):
-        elapsed_s = round(time.time() - float(active_info["started_epoch"]), 1)
+        # A finished job stopped its clock at `ended_at`; only a live one counts up to now.
+        end_epoch = time.time() if active else None
+        if not active and ended_at:
+            try:
+                end_epoch = datetime.fromisoformat(str(ended_at)).timestamp()
+            except ValueError:
+                pass
+        if end_epoch is not None:
+            elapsed_s = max(0.0, round(end_epoch - float(active_info["started_epoch"]), 1))
 
     inferred_root = repo_root
     if inferred_root is None and metrics_path.parent.parent.name == "runs":
@@ -1596,6 +1604,7 @@ def parse_metrics_jsonl(
         "resources": (active_info or {}).get("resources"),
         "depends_on": list((active_info or {}).get("depends_on") or []),
         "cancel_reason": (active_info or {}).get("cancel_reason"),
+        "latest_eval": evals[-1] if evals else None,
         **resume_info,
     }
     return {

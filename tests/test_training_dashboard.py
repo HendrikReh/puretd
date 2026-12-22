@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
+import re
 import shutil
 import threading
 import time
@@ -411,6 +412,7 @@ def test_jsonl_run_parsing_and_log_discovery(tmp_path: Path):
     assert len(parsed["series"]) == 1
     assert len(parsed["checkpoints"]) == 1
     assert len(parsed["evals"]) == 1
+    assert parsed["run"]["latest_eval"]["mean_meq"] == 2.1
 
     scanned = scan_runs(tmp_path)
     rids = {r["run_id"] for r in scanned["runs"]}
@@ -561,6 +563,49 @@ def test_static_frontend_assets_served(live_server):
             assert resp.status == 200
             assert expected_ctype in resp.headers.get("Content-Type", "")
             assert len(resp.read()) > 100
+
+
+def test_static_frontend_script_matches_page():
+    """Every element id the script looks up exists in the page or in markup the script writes."""
+    static = REPO_ROOT / "tools" / "dashboard" / "static"
+    page = (static / "index.html").read_text(encoding="utf-8")
+    script = (static / "app.js").read_text(encoding="utf-8")
+    defined = set(re.findall(r'\bid="([\w-]+)"', page + script))
+    looked_up = set(re.findall(r'\$\("([\w-]+)"\)', script))
+    # Form fields (`f-<field>`) and run charts (`chart-<name>`) get their ids from templates.
+    missing = {i for i in looked_up - defined if not i.startswith(("f-", "chart-"))}
+    assert not missing
+    actions = set(re.findall(r'data-action="([\w-]+)"', page + script))
+    handlers = script[script.index("const ACTIONS = {"):]
+    assert not {a for a in actions if not re.search(rf'^    "?{a}"?: ', handlers, re.M)}
+
+
+def test_estimate_checks_inputs_only_on_request(live_server):
+    base, _ = live_server
+    body = {"tool": "export_bgnv", "base_ckpt": "working_models/does_not_exist.pt"}
+    body_distill = {"tool": "distill", "base_ckpt": "working_models/does_not_exist.pt", "bank_path": "working_models/no.npz"}
+    for payload in (body, body_distill):
+        _, soft = _http_json(f"{base}/api/estimate", method="POST", body=payload)
+        _, strict = _http_json(f"{base}/api/estimate", method="POST", body={**payload, "check_inputs": True})
+        assert not [e for e in soft["errors"] if e["code"] == "missing_input"]
+        assert [e for e in strict["errors"] if e["code"] == "missing_input"]
+
+
+def test_elapsed_time_stops_when_a_run_without_metrics_ends(tmp_path: Path):
+    info = {
+        "tool": "train_batch",
+        "status": "failed",
+        "active": False,
+        "started_at": "2026-12-07T20:29:03+00:00",
+        "started_epoch": 1796675343.0,
+        "ended_at": "2026-12-07T20:29:08+00:00",
+    }
+    metrics = tmp_path / "runs" / "crashed" / "metrics.jsonl"
+    metrics.parent.mkdir(parents=True)
+    ended = parse_metrics_jsonl(metrics, "crashed", active_info=info)["run"]
+    assert ended["elapsed_s"] == 5.0
+    unknown = parse_metrics_jsonl(metrics, "crashed", active_info={**info, "ended_at": None})["run"]
+    assert unknown["elapsed_s"] is None
 
 
 # ---------------------------------------------------------------------------

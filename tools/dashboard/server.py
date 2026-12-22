@@ -327,7 +327,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/estimate":
-            self._send_json(200, estimate_job(self.server.repo_root, body))
+            # `check_inputs` applies the file checks that `/api/jobs/start` makes.
+            strict = body.get("check_inputs") is True
+            self._send_json(200, estimate_job(self.server.repo_root, body, strict_inputs=strict))
             return
 
         if path == "/api/power":

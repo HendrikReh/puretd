@@ -306,7 +306,7 @@ def build_advisor(
             "id": "resumable_run_available",
             "severity": "warning",
             "category": "strategy",
-            "title": f"Paused / Interrupted Run Ready to Resume: `{rr['run_id']}`",
+            "title": f"`{rr['run_id']}` stopped early and can resume",
             "evidence": f"{r_note} (`{rr.get('resume_state_path') or 'checkpoint'}`).",
             "recommendation": (
                 "Click Resume Run to pick up seamlessly with exact Adam optimizer moments and LR schedule preserved."
@@ -376,7 +376,7 @@ def build_advisor(
                 "id": "nan_loss_spike",
                 "severity": "critical",
                 "category": "anomaly",
-                "title": "Loss Divergence / NaN Detected — Rollback & Clip Gradients",
+                "title": "Loss spiked or became invalid: go back to a good checkpoint",
                 "evidence": (
                     f"Non-finite (NaN/Inf) loss serialized in recent rounds of `{run_id}`."
                     if has_nan
@@ -411,7 +411,7 @@ def build_advisor(
                 "id": "python_collector_fallback",
                 "severity": "critical",
                 "category": "throughput",
-                "title": f"Slow Collector Active (`{cb}` instead of `neon`)",
+                "title": f"Games are being collected the slow way (`{cb}` instead of `neon`)",
                 "evidence": (
                     f"Run `{run_id}` reports `collector_backend={cb}` "
                     f"(throughput: {target_run.get('ep_per_sec') or 'n/a'} ep/s). "
@@ -450,7 +450,7 @@ def build_advisor(
                     "id": "zero_ply_loss_floor",
                     "severity": "warning",
                     "category": "strategy",
-                    "title": "0-Ply Loss Floor Reached — Transition to `--oneply`",
+                    "title": "Loss has flattened: switch to one-ply training targets",
                     "evidence": (
                         f"Recent 6-round 0-ply loss is {tail_losses[-1]:.5f} "
                         f"(Δ = {rel_drop * 100:+.2f}% over 6 rounds; floor ~0.004)."
@@ -496,7 +496,7 @@ def build_advisor(
                 "id": "ecore_chunk_straggler",
                 "severity": "warning",
                 "category": "throughput",
-                "title": "Set `BG_COLLECT_CHUNK_EPS=4` for 5L+ 1-Ply on M4 Pro",
+                "title": "Use smaller collection chunks for this large model",
                 "evidence": (
                     f"1-ply run `{run_id}` ({arch_lbl}) is running without `BG_COLLECT_CHUNK_EPS=4` "
                     f"(current throughput: {target_run.get('ep_per_sec') or 'n/a'} ep/s)."
@@ -531,7 +531,7 @@ def build_advisor(
                     "id": "bottleneck_ratio",
                     "severity": "warning",
                     "category": "throughput",
-                    "title": f"CPU NEON Collection Bottleneck ({c_pct:.0f}% collect / {100 - c_pct:.0f}% train)",
+                    "title": f"Collecting games takes most of the time ({c_pct:.0f}%)",
                     "evidence": f"Round timing: `collect_s={c_s:.2f}s` vs `train_s={t_s:.2f}s` (MLX GPU mostly idle).",
                     "recommendation": (
                         "Expected for 1-ply TD on M4 Pro (~96% CPU-bound). Ensure `--pipeline-collect` is enabled "
@@ -545,7 +545,7 @@ def build_advisor(
                     "id": "bottleneck_ratio",
                     "severity": "warning",
                     "category": "throughput",
-                    "title": f"CPU Training Bottleneck ({100 - c_pct:.0f}% train) — Enable `--device mlx`",
+                    "title": f"Training on the CPU takes most of the time ({100 - c_pct:.0f}%)",
                     "evidence": f"Round timing: `train_s={t_s:.2f}s` vs `collect_s={c_s:.2f}s` on `{target_run.get('device') or 'cpu'}`.",
                     "recommendation": "Switch to `--device mlx` for 5.6×–10× faster Metal GPU updates on M4 Pro.",
                     "composer_action": {
@@ -565,7 +565,7 @@ def build_advisor(
                     "id": "bottleneck_ratio",
                     "severity": "healthy",
                     "category": "throughput",
-                    "title": f"Pipeline Balanced ({c_pct:.0f}% NEON collect / {100 - c_pct:.0f}% MLX train)",
+                    "title": f"Collecting ({c_pct:.0f}%) and training ({100 - c_pct:.0f}%) are balanced",
                     "evidence": f"`collect_s={c_s:.2f}s`, `train_s={t_s:.2f}s`, throughput `{target_run.get('ep_per_sec') or '—'} ep/s`.",
                     "recommendation": "Hardware utilization is healthy; keep monitoring loss stability and schedule Tier-1 VR eval at the next checkpoint.",
                     "composer_action": None,
@@ -579,7 +579,7 @@ def build_advisor(
                 "id": "overlong_discards",
                 "severity": "warning",
                 "category": "anomaly",
-                "title": f"Elevated Overlong-Game Discards ({disc} in last round)",
+                "title": f"Many overlong games were discarded ({disc} in the last round)",
                 "evidence": f"`discarded_overlong={disc}` in `{run_id}` suggests policy oscillation or weak bearoff play.",
                 "recommendation": "Inspect recent checkpoint with a quick 1,000-pair VR H2H and check LR / `--grad-clip 1.0`.",
                 "composer_action": None,
@@ -607,7 +607,7 @@ def build_advisor(
                 "id": "untapped_5l_to_4l_distill",
                 "severity": "opportunity",
                 "category": "strategy",
-                "title": f"Untapped +{gap} mEq Free Gain: Distill 5L → Fast 4L (0% Latency Cost)",
+                "title": f"The fast 4-layer model trails the 5-layer model by {gap} mEq: distill to close the gap",
                 "evidence": (
                     f"`{teacher['name']}` ({t_score:+.1f} mEq vs gnubg0) sits +{gap} mEq ahead of "
                     f"4L prod `{student['name']}` ({s_score:+.1f} mEq), yet no 5L→4L distilled checkpoint exists."
@@ -649,7 +649,7 @@ def build_advisor(
         "id": "cube_plies_blindspot",
         "severity": "opportunity",
         "category": "strategy",
-        "title": "Break the 1-Ply & `cube_plies=0` Ceiling with Native Rust ExIt",
+        "title": "Train on deeper search labels to improve cube decisions",
         "evidence": (
             f"Curated checkpoints show `collect_engine.cube_plies={cf_cube_plies if cf_cube_plies is not None else 0}` "
             "(zero dice expectation on cube targets). Meanwhile Rust 2-ply beats 1-ply by +18.24 mEq (cubeful) / "
@@ -692,7 +692,7 @@ def build_advisor(
             "id": "swa_eligible",
             "severity": "opportunity",
             "category": "strategy",
-            "title": f"Tail-{len(g['tail_paths'])} SWA Eligible for `{g['stem']}`",
+            "title": f"Average the last {len(g['tail_paths'])} checkpoints of `{g['stem']}`",
             "evidence": f"Found {g['count']} periodic checkpoints in `working_models/{g['stem']}_ep*.pt` without an averaged SWA output.",
             "recommendation": "Average the last 5 checkpoints in float64 via `tools/average_checkpoints.py` for free SGD variance reduction.",
             "composer_action": {
@@ -713,7 +713,7 @@ def build_advisor(
                 "id": "swa_eligible",
                 "severity": "opportunity",
                 "category": "strategy",
-                "title": f"Tail-{len(tail_paths)} SWA Ready from Recent Run Checkpoints",
+                "title": f"Average the last {len(tail_paths)} checkpoints of the recent run",
                 "evidence": f"Run logged {len(checkpoints)} periodic checkpoints (`--save-every`).",
                 "recommendation": "Average the final tail checkpoints in float64 to stabilize late-stage weights.",
                 "composer_action": {
@@ -748,7 +748,7 @@ def build_advisor(
                     "id": "h2h_power_check",
                     "severity": "warning",
                     "category": "eval",
-                    "title": f"Underpowered H2H ({mean:+.2f} ± {half_w:.2f} mEq crosses 0) — Add {add_pairs:,} Pairs",
+                    "title": f"Result still unclear ({mean:+.2f} ± {half_w:.2f} mEq): play {add_pairs:,} more pairs",
                     "evidence": (
                         f"Latest VR eval ({cur_pairs:,} pairs) gave {mean:+.2f} [{ci_lo:+.2f}, {ci_hi:+.2f}] mEq "
                         f"(measured σ_pair ≈ {sigma_track:.0f} mEq)."
@@ -768,7 +768,7 @@ def build_advisor(
                 "id": "h2h_power_check",
                 "severity": "opportunity",
                 "category": "eval",
-                "title": f"Unrated Checkpoint `{wm['name']}` — Run Tier-1 VR Screening",
+                "title": f"`{wm['name']}` has no strength result yet",
                 "evidence": f"`{wm['path']}` has no recorded VR H2H result yet.",
                 "recommendation": "Run a 5,000-pair (10k game, ~1 min on M4 Pro NEON) Tier-1 VR check (±4.0 mEq cubeful / ±1.7 mEq prob5).",
                 "composer_action": None,
@@ -785,7 +785,7 @@ def build_advisor(
         "id": "l2_headroom",
         "severity": "healthy",
         "category": "strategy",
-        "title": f"5L-Wide `[768,768,512,256,256]` Fits M4 Pro 16 MB L2 ({l2_5lw['l2_mb_10t']} MB)",
+        "title": f"The wide 5-layer model fits the M4 Pro L2 cache ({l2_5lw['l2_mb_10t']} of 16 MB)",
         "evidence": (
             f"Adaptive `CHUNK_ROWS={l2_5lw['chunk_rows']}` keeps 10-thread live footprint at "
             f"{l2_5lw['l2_mb_10t']} MB ({l2_5lw['l2_pct']}% of 16 MB L2) — avoiding the 16 MB spill cliff."

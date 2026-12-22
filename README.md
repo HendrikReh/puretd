@@ -67,12 +67,12 @@ double match point, where winning the game wins the match.
 .venv/bin/python tools/training_dashboard.py --host 127.0.0.1 --port 8765 --open
 ```
 
-The [local dashboard](docs/dashboard.md) opens in your browser. The Command
-Center shows the active job, learning rate, loss and throughput. Use the
-model inventory to compare saved checkpoints. Press **Ctrl+C** in the terminal
-to stop the server.
+The [local dashboard](docs/dashboard.md) opens in your browser. It shows what
+is running, what finished and what to do next. You can also compare saved
+checkpoints and set up new runs. Press **Ctrl+C** in the terminal to stop the
+server.
 
-[![PureTD Command Center with training progress, loss, throughput and the live run log](docs/assets/dashboard-command-center.png)](docs/dashboard.md)
+[![PureTD Control Room with a training run's loss, learning rate and speed](docs/assets/dashboard-run.png)](docs/dashboard.md)
 
 ## Current models and results
 

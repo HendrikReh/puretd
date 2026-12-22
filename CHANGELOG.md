@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+- The Control Room dashboard is redesigned around six pages: Overview, Runs, Models, Roadmap, New run and System. Each page and run has its own address. Run pages show only what the job recorded, and evaluations open with a verdict, 95% interval and quality checks. The dashboard supports light and dark themes, keyboard use and narrow windows.
+- New run shows and sends only the settings that the chosen job uses. It checks for missing input files before the start. Starting, pausing, resuming and stopping a run all ask for confirmation. The roadmap and model comparison now open this form instead of starting jobs directly.
+- Evaluations started from the dashboard save to their own `logs/vr_eval_<time>.npz` file instead of overwriting `logs/vr_eval.npz`.
+
+### Added
+- `/api/runs` includes the latest evaluation of each run as `latest_eval`. `/api/estimate` accepts `check_inputs` to report missing input files.
+
+### Fixed
+- The elapsed time of a run that ended before recording metrics no longer keeps counting.
+
 ## [0.1.6] — 2026-12-14
 
 ### Changed

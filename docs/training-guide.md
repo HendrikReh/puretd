@@ -151,15 +151,15 @@ caffeinate -i env BG_ROUND_TIMING=1 BG_COLLECT_CHUNK_EPS=4 .venv/bin/python trai
 
 ## 6. Bulletproof Interruptions & Exact One-Click Resume
 
-Multi-day runs will be interrupted by macOS sleep, reboots, `Ctrl+C`, or clicking **Save & Pause** in the dashboard. PureTD handles interruptions cleanly without losing Adam momentum or resetting your LR schedule:
+Multi-day runs will be interrupted by macOS sleep, reboots, `Ctrl+C`, or clicking **Save and pause** in the dashboard. PureTD handles interruptions cleanly without losing Adam momentum or resetting your LR schedule:
 
 - **Pure `.pt` checkpoints + atomic `.resume.pt` sidecars:** Regular `.pt` files remain small and 100% compatible with `export_bgnv_stdlib.py` and upstream `load()`. Alongside `--save foo.pt`, PureTD atomically maintains `foo.pt.resume.pt` (via temp file + `os.replace`) storing:
   - latest model weights,
   - **exact Adam `m` / `v` / `step`** in a portable format (you can even resume a `--device mlx` run on `--device cpu` or vice versa),
   - exact schedule progress (`episodes_done`, `total_episodes`, `lr`, `end_lr`, `warmup_cycles`, `elapsed_s`), and epoch shuffle state (in `distill.py`).
-- **Graceful `SIGINT` / `SIGTERM` flush:** Pressing `Ctrl+C` (or clicking **Save & Pause** in the dashboard) finishes the current round/step, writes `<root>_interrupt_ep<N>.pt` and `<save>.resume.pt`, logs `status="interrupted"`, and exits cleanly with code `0`.
+- **Graceful `SIGINT` / `SIGTERM` flush:** Pressing `Ctrl+C` (or clicking **Save and pause** in the dashboard) finishes the current round/step, writes `<root>_interrupt_ep<N>.pt` and `<save>.resume.pt`, logs `status="interrupted"`, and exits cleanly with code `0`.
 - **Time-based safety net:** `--save-every-minutes 15` (enabled by default whenever `--save` is set; pass `0` to disable) ensures even a sudden power cut loses at most 15 minutes of work.
-- **Zero-friction resume:** Simply re-run the exact same command with `--auto-resume`, pass `--resume-state working_models/cf_5l_1ply.pt.resume.pt`, or click **Resume Run** in the [Control Room Web App](dashboard.md). On normal completion, PureTD cleans up `.resume.pt` automatically and never overwrites an existing final `.pt` file.
+- **Zero-friction resume:** Simply re-run the exact same command with `--auto-resume`, pass `--resume-state working_models/cf_5l_1ply.pt.resume.pt`, or click **Resume run** in the [Control Room Web App](dashboard.md). On normal completion, PureTD cleans up `.resume.pt` automatically and never overwrites an existing final `.pt` file.
 
 ---
 
