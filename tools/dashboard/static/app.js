@@ -249,6 +249,7 @@
     try {
       await navigator.clipboard.writeText(text);
       toast(`${what} copied`);
+      return true;
     } catch {
       toast("Could not copy. Select the text and press ⌘C.", "bad");
     }
@@ -1789,8 +1790,60 @@
       fact("Processor", `${sys.cpu_count || "?"} cores, ${sys.l2_budget_mb} MB shared L2 cache`),
       fact("Free disk space", Number.isFinite(sys.disk_free_gb) ? `${Math.round(sys.disk_free_gb).toLocaleString("en-US")} GB` : "Unknown"),
       fact("Repository", sys.repo_root || ""),
-      fact("Version", `${sys.git_branch || ""} at ${sys.git_commit || "unknown commit"}`),
+      fact("Version", `${sys.about && sys.about.version ? `${sys.about.version}, ` : ""}${sys.git_branch || ""} at ${sys.git_commit || "unknown commit"}`),
     ].join("");
+  }
+
+  // ==========================================================================
+  // About
+  // ==========================================================================
+
+  /** The dialog's rows, also used for the copied text. The Mac's name and folders stay out of it. */
+  function aboutFacts() {
+    const sys = state.system || {};
+    const a = sys.about || {};
+    const known = (rows) => rows.filter(([, value]) => value);
+    const branch = sys.git_branch && sys.git_branch !== "unknown" ? sys.git_branch : "";
+    return {
+      version: known([
+        ["Version", a.version || "Unknown"],
+        ["Git commit", a.commit || "Unknown"],
+        ["Committed", a.commit_date && `${a.commit_date}${branch ? ` on ${branch}` : ""}`],
+        ["Local changes", { true: "Yes, tracked files differ from this commit", false: "None" }[a.modified]],
+      ]),
+      tech: known([
+        ["C API", a.c_api_abi && `ABI version ${a.c_api_abi}`],
+        ["Python", a.python || "No .venv found"],
+        ["PyTorch", a.torch || "Not installed"],
+        ["MLX", a.mlx || "Not installed"],
+        ["macOS", a.macos],
+        ["Processor", [a.chip, sys.cpu_count && `${sys.cpu_count} cores`].filter(Boolean).join(", ")],
+      ]),
+      copyright: [a.copyright && `Copyright ${a.copyright.replace(/^\(c\)/i, "©")}`, a.license].filter(Boolean).join(". "),
+    };
+  }
+
+  function openAbout() {
+    const dlg = $("about");
+    if (dlg.open) return;
+    if (!state.system) {
+      toast("Version details are still loading. Try again in a moment.");
+      return;
+    }
+    const { version, tech, copyright } = aboutFacts();
+    const rows = (facts) => facts.map(([label, value]) => `<div><dt>${esc(label)}</dt><dd>${esc(value)}</dd></div>`).join("");
+    $("about-version").innerHTML = rows(version);
+    $("about-tech").innerHTML = rows(tech);
+    $("about-copyright").textContent = copyright;
+    $("about-copy").textContent = "Copy details";
+    dlg.showModal();
+  }
+
+  async function copyAbout() {
+    const { version, tech, copyright } = aboutFacts();
+    const text = ["PureTD", ...[...version, ...tech].map(([label, value]) => `${label}: ${value}`), copyright].join("\n");
+    // The page behind an open dialog is dimmed, so the button itself confirms.
+    if (await copy(text, "Details")) $("about-copy").textContent = "Copied";
   }
 
   // ==========================================================================
@@ -1896,6 +1949,8 @@
       evt.preventDefault();
       $("main").focus();
     },
+    about: openAbout,
+    "copy-about": copyAbout,
     refresh: () => refresh(),
     recheck: async () => {
       await refresh({ recheck: true });

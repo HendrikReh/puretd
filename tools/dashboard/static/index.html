@@ -38,6 +38,7 @@
       <a class="side-job" id="side-job" href="#overview" hidden></a>
       <div class="side-status" id="connection" role="status"><span class="dot"></span><span id="connection-text">Connecting</span></div>
       <div class="side-status" id="repo-label"></div>
+      <button type="button" class="side-link" data-action="about" aria-haspopup="dialog">About PureTD</button>
       <label class="theme-field">Theme
         <select id="theme-select">
           <option value="auto">Match macOS</option>
@@ -302,6 +303,36 @@
       <div class="dialog-actions">
         <button class="btn" value="cancel" id="confirm-cancel">Cancel</button>
         <button class="btn btn-primary" value="ok" id="confirm-ok"></button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="about" aria-labelledby="about-title">
+    <form method="dialog">
+      <header class="about-head">
+        <img src="/static/logo.svg" alt="" width="52" height="52" />
+        <div>
+          <h2 id="about-title">PureTD</h2>
+          <p class="muted">Self-play backgammon engine for Apple Silicon</p>
+        </div>
+      </header>
+      <dl class="facts" id="about-version"></dl>
+      <section aria-labelledby="about-tech-h">
+        <h3 id="about-tech-h">Technical information</h3>
+        <dl class="facts" id="about-tech"></dl>
+      </section>
+      <footer class="about-legal">
+        <p id="about-copyright"></p>
+        <p>Apple Silicon fork of <a href="https://github.com/alexstrehl/puretd" target="_blank" rel="noopener">alexstrehl/puretd</a>. The gnubg benchmark patch is licensed under GPL-3.0-or-later.</p>
+        <p class="about-links">
+          <a href="https://hendrikreh.github.io/puretd/" target="_blank" rel="noopener">Handbook</a>
+          <a href="https://github.com/HendrikReh/puretd/releases" target="_blank" rel="noopener">Releases</a>
+          <a href="https://github.com/HendrikReh/puretd" target="_blank" rel="noopener">Source code</a>
+        </p>
+      </footer>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="about-copy" data-action="copy-about">Copy details</button>
+        <button class="btn btn-primary" value="close" id="about-close" autofocus>Close</button>
       </div>
     </form>
   </dialog>

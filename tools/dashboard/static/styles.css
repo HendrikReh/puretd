@@ -370,6 +370,23 @@ main:focus {
   background: #ff8f8a;
 }
 
+.side-link {
+  justify-self: start;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.side-link:hover {
+  color: #fff;
+}
+
 .theme-field {
   display: flex;
   justify-content: space-between;
@@ -1931,6 +1948,32 @@ dialog p {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
+}
+
+.about-head {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+#about h3 {
+  margin-bottom: 8px;
+  font-size: 14px;
+}
+
+.about-legal {
+  display: grid;
+  gap: 6px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+  color: var(--text-2);
+  font-size: 13px;
+}
+
+.about-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
 }
 
 .toasts {

@@ -28,7 +28,7 @@ Start the local server from the `puretd` root (no Node.js, npm, or extra Python 
 
 > **Apple Silicon Metal Tip:** Start the dashboard from a normal macOS Terminal window so child jobs launched with `--device mlx` have full Metal GPU access.
 
-The sidebar stays visible on every page. It shows the running job, the connection to the server and the current Git commit. The theme follows macOS unless you choose light or dark. Every page and every run has its own address, so you can bookmark it or use the browser's Back button.
+The sidebar stays visible on every page. It shows the running job, the connection to the server and the current Git commit. **About PureTD** opens a dialog with the version, the full commit, the copyright and technical details such as the PyTorch, MLX and macOS versions. **Copy details** copies them for a bug report, without the name of your Mac or any folders. The theme follows macOS unless you choose light or dark. Every page and every run has its own address, so you can bookmark it or use the browser's Back button.
 
 ---
 

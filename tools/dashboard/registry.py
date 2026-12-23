@@ -1881,6 +1881,42 @@ def _quick_cmd(cmd: list[str], cwd: Path, timeout: float = 2.0) -> str | None:
         return None
 
 
+def _first_match(path: Path, pattern: str) -> str:
+    """First group of `pattern` in the file, or "" when either is missing."""
+    try:
+        found = re.search(pattern, path.read_text(encoding="utf-8"), re.M)
+    except (OSError, UnicodeDecodeError):
+        return ""
+    return found.group(1).strip() if found else ""
+
+
+def _inspect_about(repo_root: Path) -> dict[str, Any]:
+    """Version, commit, copyright and build facts for the About dialog. Unknown values are empty."""
+    head = (_quick_cmd(["git", "log", "-1", "--format=%H %cs"], repo_root) or "").split()
+    known = len(head) == 2 and re.fullmatch(r"[0-9a-f]{40,64}", head[0]) is not None
+    changes = _quick_cmd(["git", "--no-optional-locks", "status", "--porcelain", "--untracked-files=no"], repo_root) if known else None
+
+    def package(name: str) -> str:
+        for info in (repo_root / ".venv" / "lib").glob(f"python*/site-packages/{name}-*.dist-info"):
+            return info.name.removesuffix(".dist-info").removeprefix(f"{name}-")
+        return ""
+
+    return {
+        # The Rust workspace carries the release number of all of PureTD.
+        "version": _first_match(repo_root / "rust" / "Cargo.toml", r'^version = "([^"]+)"'),
+        "commit": head[0] if known else "",
+        "commit_date": head[1] if known else "",
+        "modified": None if changes is None else bool(changes),
+        "copyright": _first_match(repo_root / "LICENSE", r"^Copyright (.+)$"),
+        "license": _first_match(repo_root / "LICENSE", r"\A(.+)$"),
+        "c_api_abi": _first_match(repo_root / "c_api" / "puretd.h", r"^#define BGC_ABI_VERSION (\d+)"),
+        "torch": package("torch"),
+        "mlx": package("mlx"),
+        "macos": platform.mac_ver()[0],
+        "chip": _quick_cmd(["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"], repo_root) or "",
+    }
+
+
 def inspect_system(repo_root: Path, force: bool = False) -> dict[str, Any]:
     """Inspect M4 Pro environment readiness (cached 15s per repo_root for fast polling)."""
     root_key = str(repo_root.resolve())
@@ -1999,6 +2035,7 @@ def inspect_system(repo_root: Path, force: bool = False) -> dict[str, Any]:
         "repo_root": str(repo_root),
         "git_branch": git_branch,
         "git_commit": git_commit,
+        "about": {**_inspect_about(repo_root), "python": py_ver if venv_ok else ""},
         "checks": {
             "venv": {
                 "ok": venv_ok,
