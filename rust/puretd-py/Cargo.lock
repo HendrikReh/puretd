@@ -108,7 +108,7 @@ dependencies = [
 
 [[package]]
 name = "puretd-nn"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "cc",
  "libc",
@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "puretd-py"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "puretd-nn",
  "puretd-search",
@@ -126,7 +126,7 @@ dependencies = [
 
 [[package]]
 name = "puretd-search"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "libc",
  "puretd-nn",
@@ -136,7 +136,7 @@ dependencies = [
 
 [[package]]
 name = "puretd-sys"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "cc",
  "libc",
