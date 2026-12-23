@@ -8,6 +8,7 @@ import math
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import threading
 import time
 import urllib.error
@@ -17,6 +18,7 @@ import urllib.request
 import pytest
 
 from tools import suite_queue
+from tools.dashboard import registry
 from tools.dashboard.advisor import build_advisor, calculate_power
 from tools.dashboard.registry import (
     _read_tail_lines,
@@ -103,6 +105,44 @@ def test_health_and_system_endpoints(live_server):
         assert "ok" in sys_info["checks"][key]
     assert len(sys_info["gates"]) == 3
     assert len(sys_info["reference_benchmarks"]) >= 4
+
+
+def test_system_reports_the_about_facts(live_server):
+    base, _ = live_server
+    _, sys_info = _http_json(f"{base}/api/system")
+    about = sys_info["about"]
+    assert f'version = "{about["version"]}"' in (REPO_ROOT / "rust" / "Cargo.toml").read_text(encoding="utf-8")
+    assert re.fullmatch(r"[0-9a-f]{40}", about["commit"])
+    assert about["commit"].startswith(sys_info["git_commit"])
+    assert re.fullmatch(r"\d{4}-\d\d-\d\d", about["commit_date"])
+    license_text = (REPO_ROOT / "LICENSE").read_text(encoding="utf-8")
+    assert about["license"] == license_text.splitlines()[0]
+    assert about["copyright"] and f"Copyright {about['copyright']}\n" in license_text
+    assert f"#define BGC_ABI_VERSION {about['c_api_abi']}\n" in (REPO_ROOT / "c_api" / "puretd.h").read_text(encoding="utf-8")
+
+
+def test_about_facts_of_a_checkout_with_changes_and_of_a_bare_folder(tmp_path: Path, monkeypatch):
+    clear_caches()
+    empty = inspect_system(tmp_path)["about"]
+    assert not any(empty[k] for k in ("version", "commit", "commit_date", "modified", "copyright", "license", "torch", "python"))
+
+    def git(*args: str) -> None:
+        identity = ["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"]
+        subprocess.run(["git", *identity, *args], cwd=tmp_path, check=True, capture_output=True)
+
+    (tmp_path / "LICENSE").write_text("MIT License\n\nCopyright (c) 2026 Someone\n", encoding="utf-8")
+    git("init")
+    git("add", "LICENSE")
+    git("commit", "-m", "first")
+    clean = inspect_system(tmp_path, force=True)["about"]
+    assert (clean["copyright"], clean["license"], clean["modified"]) == ("(c) 2026 Someone", "MIT License", False)
+    (tmp_path / "LICENSE").write_text("changed", encoding="utf-8")
+    assert inspect_system(tmp_path, force=True)["about"]["modified"] is True
+
+    # A git status that fails or times out must not read as "no changes".
+    quick_cmd = registry._quick_cmd
+    monkeypatch.setattr(registry, "_quick_cmd", lambda cmd, cwd: None if "status" in cmd else quick_cmd(cmd, cwd))
+    assert inspect_system(tmp_path, force=True)["about"]["modified"] is None
 
 
 def test_models_inventory_benchmarks_and_speed(live_server):

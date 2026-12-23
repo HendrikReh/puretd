@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- The Control Room has an **About PureTD** dialog with the version, Git commit, copyright, licence and technical details, and a button that copies them. `/api/system` returns the same facts as `about`.
+
 ## [0.1.7] — 2026-12-22
 
 ### Changed
