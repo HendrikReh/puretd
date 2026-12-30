@@ -61,7 +61,7 @@ def test_check_game_mode_rejects_mismatches():
 def test_cubeful_bank_keys_and_width(tmp_path):
     model, d = _run(tmp_path, _nets()["cubeful-money"], "cf")
     assert set(d.files) == {"enc", "model", "model_md5", "game_mode", "jacoby",
-                            "oneply", "seed", "games", "argv"}
+                            "oneply", "seed", "games", "argv", "game_ids", "game_offsets"}
     assert d["enc"].dtype == np.float32 and d["enc"].shape[1] == 200
     assert str(d["game_mode"]) == "cubeful-money" and bool(d["jacoby"])
     assert str(d["model"]) == "cf.pt"
@@ -91,3 +91,38 @@ def test_prob5_rows_match_trainer_collector(tmp_path):
     assert np.array_equal(d["enc"], np.concatenate(encs))
     assert np.array_equal(d["tgt"], np.concatenate(tgts))
     assert d["tgt"].shape == (len(d["enc"]), 5)
+
+
+def test_native_indexed_rounds_bound_buffers_and_preserve_discards(monkeypatch):
+    from types import SimpleNamespace
+    import time
+    import export_weights
+    from puretd.training import threaded_collect
+
+    batches = []
+
+    class Collector:
+        def submit_round(self, path, count, rng, **kwargs):
+            assert kwargs["chunk_eps"] == 1
+            start = sum(batches)
+            batches.append(count)
+            ids = np.arange(start, start + count)
+            sizes = (ids % 3).tolist()
+            rows = np.repeat(ids, sizes).astype(np.float32)
+            return SimpleNamespace(get_assembled=lambda: (
+                rows[:, None], -rows, sizes.count(0), sizes))
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(export_weights, "export_live", lambda *args: None)
+    monkeypatch.setattr(threaded_collect, "ThreadedCollector", lambda *args, **kw: Collector())
+    lengths = []
+    x, y, discarded, kept = cp._collect_via_c(
+        SimpleNamespace(input_size=1), "cubeless-money", 513, 2, 1, False, "neon",
+        SimpleNamespace(progress=lambda **kw: None), time.perf_counter(), game_lengths=lengths)
+    assert max(batches) <= 64
+    assert lengths == [i % 3 for i in range(513)]
+    assert discarded == 171 and kept == 342
+    np.testing.assert_array_equal(x[:, 0], np.repeat(np.arange(513), lengths))
+    np.testing.assert_array_equal(y, -x[:, 0])

@@ -44,7 +44,12 @@ def _collect(tmp_path, name, model, seed=3, games=2):
 @pytest.fixture
 def model_path(tmp_path):
     path = str(tmp_path / "cubeful.pt")
-    _cubeful_net().save(path)
+    import torch
+
+    # A random untrained actor can discard both games at the ply limit.
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(3)
+        _cubeful_net().save(path)
     return path
 
 
@@ -54,6 +59,10 @@ def test_bank_layout_and_weights(tmp_path, model_path):
         assert {"enc", "w", "game_mode", "model", "meta"} <= set(d.files)
         assert str(d["game_mode"]) == "cubeful-money"
         enc, w = d["enc"], d["w"]
+        offsets = d["game_offsets"]
+        assert offsets.shape == (3,) and offsets[0] == 0 and offsets[-1] == len(enc)
+        assert np.all(np.diff(offsets) >= 0)
+        assert len(d["game_ids"]) == 2
     assert enc.dtype == np.float32 and enc.ndim == 2 and enc.shape[1] == 200
     assert len(enc) > 0 and w.shape == (len(enc),)
     assert np.isfinite(w).all() and (w > 0).all() and w.max() <= 3.0

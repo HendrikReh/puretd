@@ -17,7 +17,7 @@ Targets are not written unless --targets: a bank is labelled later
 
 npz keys: `enc` (N x features); with --targets `tgt` (N for scalar nets,
 N x 5 for prob5); metadata model, model_md5, game_mode, jacoby, oneply,
-seed, games, argv.
+seed, games, argv, game_offsets, game_ids.
 
 Usage:
   python tools/collect_positions.py --model best_models/cubeful_money_512_512_256_256.pt \\
@@ -123,7 +123,7 @@ def _plan_python_chunks(total_games: int, workers: int) -> list[int]:
 
 
 def _worker(args):
-    """Play n_games. Return (enc, tgt, n_discarded, n_kept)."""
+    """Play n_games. Preserve attempted game order, including empty discards."""
     if len(args) == 8:
         (wid, n_games, model_path, game_mode, jacoby, oneply, base_seed, want_targets) = args
     else:
@@ -157,8 +157,10 @@ def _worker(args):
             return collect_episode(agent, mode, rng, oneply=oneply)
 
     encs, tgts, n_disc, n_kept = [], [], 0, 0
+    lengths = []
     for _ in range(n_games):
         enc, tgt = play()
+        lengths.append(len(enc))
         if len(enc):
             encs.append(enc.astype(np.float32, copy=False))
             if want_targets:
@@ -172,7 +174,7 @@ def _worker(args):
         if want_targets
         else np.empty((0, *tgt_tail), np.float32)
     )
-    return enc_out, tgt_out, n_disc, n_kept
+    return enc_out, tgt_out, n_disc, n_kept, lengths
 
 
 def _worker_indexed(args):
@@ -203,13 +205,13 @@ def _collect_via_c(
     mlog: MetricsLogger,
     t0: float,
     want_targets: bool = True,
+    game_lengths=None,
 ):
     """Collect `games` episodes via in-process ThreadedCollector + C/NEON.
 
-    Runs a single dynamic round across all workers (zero per-wave tail
-    barriers), reports live progress via `as_completed`, drops `tgt` arrays
-    immediately when `want_targets=False`, and assembles output via progressive
-    copy+free to avoid 2x `np.concatenate` peak RAM.
+    Indexed collection bounds per-game futures and preserves submission order.
+    Aggregate callers can still use a single dynamic round. Both paths assemble
+    output progressively to release source chunks as they are copied.
     """
     import numpy as np
     import export_weights
@@ -229,7 +231,44 @@ def _collect_via_c(
         bin_path = os.path.join(td, "model.bin")
         export_weights.export_live(net, bin_path)
 
-        if workers <= 1:
+        if game_lengths is not None:
+            # One task per game retains exact discard boundaries. Compact live
+            # rows in bounded rounds so futures cannot pin an entire bank of
+            # oversized native output buffers.
+            tc = threaded_collect.ThreadedCollector(workers, backend, arena_slots=1)
+            rng = random.Random(seed * 100_003)
+            limit = max(64, 16 * workers)
+            last_progress = t0
+            try:
+                for start in range(0, games, limit):
+                    count = min(limit, games - start)
+                    enc, tgt, discarded, sizes = tc.submit_round(
+                        bin_path, count, rng, oneply=False, jacoby=jac,
+                        max_plies=DEFAULT_MAX_EPISODE_PLIES, use_arena=False, chunk_eps=1,
+                    ).get_assembled()
+                    if (len(sizes) != count or sizes.count(0) != discarded
+                            or sum(sizes) != (0 if enc is None else len(enc))):
+                        raise RuntimeError("Inconsistent native game boundaries")
+                    game_lengths.extend(sizes)
+                    n_disc += discarded
+                    if enc is not None:
+                        enc_chunks.append(enc if enc.flags.owndata else enc.copy())
+                        if want_targets:
+                            tgt_chunks.append(tgt if tgt.flags.owndata else tgt.copy())
+                    done = start + count
+                    now = time.perf_counter()
+                    if done == games or now - last_progress >= 2.0:
+                        elapsed = now - t0
+                        mlog.progress(
+                            items=done, total_items=games, discarded_overlong=n_disc,
+                            items_per_sec=round(done / max(elapsed, 1e-9), 2),
+                            elapsed_s=round(elapsed, 3),
+                            eta_s=round(elapsed * (games - done) / done, 2),
+                        )
+                        last_progress = now
+            finally:
+                tc.close()
+        elif workers <= 1:
             eng = Engine(bin_path, backend)
             try:
                 w_enc, w_tgt, w_disc = eng.collect(
@@ -357,6 +396,8 @@ def main(argv=None):
                     help="Path to write JSONL telemetry (or set BG_METRICS_LOG)")
     ap.add_argument("--out", required=True)
     a = ap.parse_args(argv)
+    if a.games <= 0:
+        ap.error("--games must be positive")
     os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "1")
     import numpy as np
     from c_api import puretd_py as P
@@ -412,10 +453,11 @@ def main(argv=None):
 
     t0 = time.perf_counter()
     try:
+        lengths = []
         if use_c:
             enc, tgt, n_disc, n_games = _collect_via_c(
                 net, game_mode, a.games, workers, a.seed, a.jacoby,
-                a.backend, mlog, t0, want_targets=a.targets,
+                a.backend, mlog, t0, want_targets=a.targets, game_lengths=lengths,
             )
         else:
             tgt_tail = (5,) if game_mode == "cubeless-prob5" else ()
@@ -425,8 +467,9 @@ def main(argv=None):
                 for i, n in enumerate(chunk_sizes) if n
             ]
             if len(jobs) == 1:
-                enc, tgt, n_disc, n_games = _worker(jobs[0])
+                enc, tgt, n_disc, n_games, lengths = _worker(jobs[0])
             else:
+                ordered_lengths = [None] * len(jobs)
                 ordered_enc = [None] * len(jobs)
                 ordered_tgt = [None] * len(jobs) if a.targets else []
                 n_disc = 0
@@ -435,9 +478,10 @@ def main(argv=None):
                 last_prog = t0
                 indexed_jobs = list(enumerate(jobs))
                 with mp.get_context("spawn").Pool(min(workers, len(jobs))) as pool:
-                    for idx, (w_enc, w_tgt, w_disc, w_kept) in pool.imap_unordered(
+                    for idx, (w_enc, w_tgt, w_disc, w_kept, w_lengths) in pool.imap_unordered(
                         _worker_indexed, indexed_jobs, chunksize=1
                     ):
+                        ordered_lengths[idx] = w_lengths
                         ordered_enc[idx] = w_enc
                         if a.targets:
                             ordered_tgt[idx] = w_tgt
@@ -458,6 +502,7 @@ def main(argv=None):
                                 discarded_overlong=n_disc,
                             )
                             last_prog = now
+                lengths = [n for chunk in ordered_lengths for n in chunk]
                 enc = _assemble_and_free(ordered_enc, (net.input_size,), np.float32)
                 tgt = (
                     _assemble_and_free(ordered_tgt, tgt_tail, np.float32)
@@ -475,7 +520,10 @@ def main(argv=None):
                     discarded_overlong=n_disc,
                 )
         dt = time.perf_counter() - t0
-        extra = {"tgt": tgt} if a.targets else {}
+        from tools.bank_split import game_index
+        extra = game_index(enc, lengths, a.games, n_disc)
+        if a.targets:
+            extra["tgt"] = tgt
         np.savez(a.out, enc=enc, **extra, model=os.path.basename(a.model),
                  model_md5=_md5(a.model), game_mode=game_mode, jacoby=a.jacoby,
                  oneply=a.oneply, seed=a.seed, games=n_games, argv=" ".join(sys.argv))
