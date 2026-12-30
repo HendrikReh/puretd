@@ -18,7 +18,7 @@ import urllib.request
 import pytest
 
 from tools import suite_queue
-from tools.dashboard import registry
+from tools.dashboard import lifecycle, registry
 from tools.dashboard.advisor import build_advisor, calculate_power
 from tools.dashboard.registry import (
     _read_tail_lines,
@@ -1181,6 +1181,13 @@ for _ in range(200):
                 break
             time.sleep(0.05)
 
+        record = lifecycle.read_record(tmp_path, run1_id)
+        assert record["pid"] == record["pgid"] == start_res["pid"]
+        assert record["process_started"] and record["execution_id"]
+        observer = JobManager(tmp_path, EventBroadcaster())
+        assert observer.active_job()["status"] == "detached"
+        observer.shutdown()
+
         # 2. Graceful Save & Pause via POST /api/jobs/<id>/stop
         code_stop, stop_res = _http_json(f"{base}/api/jobs/{run1_id}/stop", method="POST", body={})
         assert code_stop == 200 and stop_res["ok"] is True
@@ -1215,6 +1222,10 @@ for _ in range(200):
         assert res_out["resume_kind"] == "exact_state"
         assert "--resume-state" in res_out["argv"]
         run2_id = res_out["run_id"]
+        assert lifecycle.read_record(tmp_path, run1_id)["resumed_as"] == run2_id
+        assert lifecycle.read_record(tmp_path, run2_id)["execution_id"] != record["execution_id"]
+        observer._refresh_recovery(force=True)
+        assert observer.snapshot()[run1_id]["status"] == "interrupted"
 
         # Wait for resumed job to finish cleanly
         deadline = time.time() + 5.0
@@ -2496,3 +2507,255 @@ def test_dashboard_resume_preserves_saved_dmp_mode(tmp_path, monkeypatch):
     train_batch.main()
     checkpoint = torch.load(tmp_path / "working_models/dmp.pt", weights_only=True)
     assert checkpoint["train_params"]["game_mode"] == "dmp"
+
+
+def _previous_job(tmp_path, run_id="previous", **changes):
+    record = {
+        "run_id": run_id, "tool": "train_batch", "active": True, "status": "running",
+        "execution_id": "original", "pid": 42, "pgid": 42, "process_started": "first",
+        "save_path": "working_models/previous.pt", **changes,
+    }
+    lifecycle.write_record(tmp_path, run_id, record)
+    return record
+
+
+@pytest.mark.parametrize("table,changes,status", [
+    ({42: (42, "first")}, {}, "detached"),
+    ({42: (42, "later")}, {}, "unknown"),
+    ({42: (11, "first")}, {}, "unknown"),
+    ({42: (42, "first")}, {"process_started": None}, "unknown"),
+    ({43: (42, "later")}, {}, "unknown"),
+    ({}, {"status": "starting", "pid": None}, "unknown"),
+    (None, {}, "unknown"),
+    ({}, {"status": "queued", "active": False, "pid": None}, "held"),
+])
+def test_restart_is_read_only(tmp_path, monkeypatch, dashboard_reservation, table, changes, status):
+    original = _previous_job(tmp_path, **changes)
+    monkeypatch.setattr(lifecycle, "processes", lambda: table)
+    monkeypatch.setattr(lifecycle.os, "killpg", lambda *_: pytest.fail("signalled an unowned group"))
+    manager = JobManager(tmp_path, EventBroadcaster())
+    job = manager.snapshot()["previous"]
+    assert job["recovered"] and job["status"] == status and job["recovery_note"]
+    assert bool(manager.active_jobs()) == (status != "held")
+    assert not manager.queued_jobs()
+    assert manager.stop_job("previous", force=True)[0] == 409
+    assert manager.resume_job("previous")[0] == 409
+    if status != "held":
+        code, result = manager.start_job({"tool": "train_batch", "reservation": dashboard_reservation,
+                                          "allow_concurrent": True})
+        assert code == 409 and result["active_run_id"] == "previous"
+    assert scan_runs(tmp_path)["runs"][0]["status"] == status
+    manager.shutdown()
+    assert lifecycle.read_record(tmp_path, "previous") == original
+
+
+@pytest.mark.parametrize("outcome,execution,status", [
+    ("completed", "original", "completed"),
+    ("failed", "original", "failed"),
+    ("completed", "different", "interrupted"),
+    (None, "original", "interrupted"),
+])
+def test_restart_observes_group_exit(tmp_path, monkeypatch, outcome, execution, status):
+    _previous_job(tmp_path)
+    table = {42: (42, "first")}
+    monkeypatch.setattr(lifecycle, "processes", lambda: table)
+    manager = JobManager(tmp_path, EventBroadcaster())
+    assert manager.active_job()["status"] == "detached"
+    monkeypatch.setenv("BG_EXECUTION_ID", execution)
+    with MetricsLogger(tmp_path / "runs/previous/metrics.jsonl", run_id="previous") as logger:
+        assert logger.log("run_start")["execution_id"] == execution
+        if outcome:
+            result = logger.log("run_end", status=outcome, resume_state_path="working_models/other.pt.resume.pt")
+            assert result["execution_id"] == execution
+    (tmp_path / "working_models").mkdir()
+    (tmp_path / "working_models/previous.pt.resume.pt").write_bytes(b"fixture")
+    (tmp_path / "working_models/other.pt.resume.pt").write_bytes(b"unrelated")
+    table.clear()
+    manager._refresh_recovery(force=True)
+    assert not manager.active_jobs()
+    run = registry.read_run_detail(tmp_path, "previous", manager.snapshot())["run"]
+    assert run["status"] == status
+    if status == "interrupted":
+        assert run["resumable"] and run["resume_kind"] == "exact_state"
+        assert run["resume_state_path"] == "working_models/previous.pt.resume.pt"
+
+
+def test_recovery_reads_record_before_process_snapshot(tmp_path, monkeypatch):
+    _previous_job(tmp_path, status="queued", active=False, pid=None)
+    def probe():
+        _previous_job(tmp_path)
+        return {}
+
+    monkeypatch.setattr(lifecycle, "processes", probe)
+    manager = JobManager(tmp_path, EventBroadcaster())
+    assert manager.snapshot()["previous"]["status"] == "held"
+    monkeypatch.setattr(lifecycle, "processes", lambda: {42: (42, "first")})
+    manager._refresh_recovery(force=True)
+    assert manager.active_job()["status"] == "detached"
+
+
+def test_unreadable_record_blocks_heavy_work_and_is_visible(tmp_path, monkeypatch):
+    directory = tmp_path / "runs" / "lost"
+    directory.mkdir(parents=True)
+    (directory / "job_meta.json").write_text("{")
+    monkeypatch.setattr(lifecycle, "processes", lambda: {})
+    srv = create_server(port=0, repo_root=tmp_path, quiet=True)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    base = _base_url(srv)
+    try:
+        assert _http_json(f"{base}/api/health")[1]["busy"]
+        assert _http_json(f"{base}/api/jobs")[1]["active_job"]["status"] == "unknown"
+        assert _http_json(f"{base}/api/runs/lost")[1]["run"]["recovered"]
+        assert _http_json(f"{base}/api/jobs/lost/stop", "POST", {"force": True})[0] == 409
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=3)
+
+
+def test_failed_record_replace_preserves_state_and_prevents_spawn(tmp_path, monkeypatch, dashboard_reservation):
+    record = _previous_job(tmp_path, status="completed", active=False)
+
+    def fail(*args):
+        raise OSError("no space")
+
+    monkeypatch.setattr(lifecycle.os, "replace", fail)
+    with pytest.raises(OSError, match="no space"):
+        lifecycle.write_record(tmp_path, "previous", {**record, "status": "queued"})
+    assert lifecycle.read_record(tmp_path, "previous") == record
+    assert [p.name for p in (tmp_path / "runs/previous").iterdir()] == ["job_meta.json"]
+    manager = JobManager(tmp_path, EventBroadcaster())
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: pytest.fail("unrecorded launch"))
+    code, result = manager.start_job({"tool": "train_batch", "reservation": dashboard_reservation})
+    assert code == 500 and "no space" in result["error"]
+    assert not manager.snapshot()
+
+
+def test_stop_refuses_changed_process_group(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    manager = JobManager(tmp_path, EventBroadcaster())
+    manager._jobs["previous"] = _previous_job(tmp_path)
+    manager._procs["previous"] = SimpleNamespace(pid=42, poll=lambda: None)
+    monkeypatch.setattr(lifecycle.os, "getpgid", lambda _: 11)
+    monkeypatch.setattr(lifecycle.os, "killpg", lambda *_: pytest.fail("wrong process group"))
+    assert manager.stop_job("previous", force=True)[0] == 409
+    manager.shutdown()
+
+def test_restart_discovers_later_worker_and_owner_result(tmp_path, dashboard_reservation, monkeypatch):
+    lifecycle.write_record(tmp_path, "legacy", {"resumed_as": "previous"})
+    manager = JobManager(tmp_path, EventBroadcaster())
+    assert not manager.active_jobs()
+    assert manager._replacement_run_id_locked("legacy") == "previous"
+
+    table = {42: (42, "first")}
+    monkeypatch.setattr(lifecycle, "processes", lambda: table)
+    _previous_job(tmp_path)
+    code, result = manager.start_job({"tool": "train_batch", "reservation": dashboard_reservation})
+    assert code == 409 and result["active_run_id"] == "previous"
+    table.clear()
+    manager._refresh_recovery(force=True)
+    assert manager.snapshot()["previous"]["status"] == "interrupted"
+    _previous_job(tmp_path, status="failed", active=False, resumed_as="retry")
+    manager._refresh_recovery(force=True)
+    assert manager.snapshot()["previous"]["status"] == "failed"
+    assert manager._replacement_run_id_locked("legacy") == "retry"
+
+
+def test_shutdown_waits_for_child_registration(tmp_path, dashboard_reservation, monkeypatch):
+    manager = JobManager(tmp_path, EventBroadcaster())
+    (tmp_path / "train_batch.py").write_text("import time; time.sleep(30)")
+    probing = threading.Event()
+    release = threading.Event()
+    real_identity = lifecycle.worker_identity
+
+    def blocking_probe(pid):
+        probing.set()
+        release.wait(timeout=10)
+        return real_identity(pid)
+
+    monkeypatch.setattr(lifecycle, "worker_identity", blocking_probe)
+    start = threading.Thread(target=manager.start_job, args=({
+        "run_id": "starting", "tool": "train_batch", "reservation": dashboard_reservation, "caffeinate": False,
+    },))
+    start.start()
+    try:
+        assert probing.wait(timeout=10)
+        assert lifecycle.read_record(tmp_path, "starting")["status"] == "starting"
+        shutdown = threading.Thread(target=manager.shutdown)
+        shutdown.start()
+        shutdown.join(timeout=0.1)
+        assert shutdown.is_alive()
+    finally:
+        release.set()
+        start.join(timeout=10)
+        manager.shutdown()
+    shutdown.join(timeout=10)
+    assert not shutdown.is_alive()
+    assert lifecycle.read_record(tmp_path, "starting")["status"] == "stopped"
+    assert not manager.active_jobs()
+
+def test_restart_checks_legacy_run_id_before_using_resume_paths(tmp_path, monkeypatch):
+    legacy = _previous_job(tmp_path)
+    del legacy["execution_id"]
+    lifecycle.write_record(tmp_path, "previous", legacy)
+    monkeypatch.setattr(lifecycle, "processes", lambda: {})
+    (tmp_path / "working_models").mkdir()
+    (tmp_path / "working_models/other.pt.resume.pt").touch()
+    with MetricsLogger(tmp_path / "runs/previous/metrics.jsonl", run_id="other") as logger:
+        logger.log("run_end", status="completed", resume_state_path="working_models/other.pt.resume.pt")
+    run = registry.read_run_detail(tmp_path, "previous")["run"]
+    assert run["status"] == "interrupted" and not run["resumable"]
+
+
+def test_restart_new_worker_at_final_launch_check(tmp_path, dashboard_reservation, monkeypatch):
+    from contextlib import contextmanager
+
+    manager = JobManager(tmp_path, EventBroadcaster())
+    guard = suite_queue.launch_guard
+    monkeypatch.setattr(lifecycle, "processes", lambda: {42: (42, "first")})
+
+    @contextmanager
+    def interleave(expected):
+        _previous_job(tmp_path)
+        with guard(expected):
+            yield
+
+    monkeypatch.setattr(suite_queue, "launch_guard", interleave)
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: pytest.fail("conflicting launch"))
+    code, result = manager.start_job({"tool": "train_batch", "reservation": dashboard_reservation})
+    assert code == 409 and result["active_run_id"] == "previous"
+    assert set(manager.snapshot()) == {"previous"}
+
+
+def test_restart_resume_preserves_final_owner_result(tmp_path, monkeypatch):
+    _previous_job(tmp_path)
+    (tmp_path / "working_models").mkdir()
+    (tmp_path / "working_models/previous.pt.resume.pt").touch()
+    monkeypatch.setattr(lifecycle, "processes", lambda: {})
+    manager = JobManager(tmp_path, EventBroadcaster())
+
+    def launch(payload):
+        _previous_job(tmp_path, active=False, status="failed", exit_code=17)
+        manager._refresh_recovery(force=True)
+        return 201, {"run_id": "retry"}
+
+    monkeypatch.setattr(manager, "start_job", launch)
+    assert manager.resume_job("previous")[0] == 201
+    saved = lifecycle.read_record(tmp_path, "previous")
+    assert saved["resumed_as"] == "retry"
+    assert saved["status"] == "failed" and saved["exit_code"] == 17
+    assert "recovered" not in saved
+
+
+def test_worker_pause_uses_latest_matching_execution(tmp_path):
+    path = tmp_path / "metrics.jsonl"
+    record = {"execution_id": "original"}
+    with MetricsLogger(path, run_id="previous") as logger:
+        logger.log("run_end", status="interrupted", **record)
+        assert registry.worker_reported_pause(path, "previous", record)
+        logger.log("run_end", status="interrupted", execution_id="other")
+        assert not registry.worker_reported_pause(path, "previous", record)
+        logger.log("run_end", status="completed", **record)
+        assert not registry.worker_reported_pause(path, "previous", record)

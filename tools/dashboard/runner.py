@@ -24,7 +24,7 @@ import time
 from typing import Any
 
 from .. import suite_queue
-from . import label_bank
+from . import label_bank, lifecycle
 from .paths import OUTPUTS, confined, job_path, safe_run, valid_id
 from .advisor import POWER_PROFILES
 from .registry import (
@@ -34,6 +34,8 @@ from .registry import (
     parse_metrics_jsonl,
     read_run_detail,
     recommended_collect_workers,
+    reconcile_job,
+    worker_reported_pause,
 )
 
 GRACEFUL_STOP_TIMEOUT_S = 20.0
@@ -1051,6 +1053,16 @@ def _preflight_reservation(reservation):
         return _reservation_failure(exc)
 
 
+class _WorkerConflict(Exception):
+    """A previous session may still be using the shared Mac."""
+
+    def response(self):
+        return 409, {
+            "ok": False, "active_run_id": self.args[0],
+            "error": "Check the worker from the previous dashboard session before starting heavy work.",
+        }
+
+
 class JobManager:
     """Manages allowlisted background jobs with resource-aware concurrency, DAG chaining, and SSE streaming."""
 
@@ -1064,12 +1076,47 @@ class JobManager:
         self._verified_completed_deps: dict[str, set[str]] = {}
         self._resuming: set[str] = set()
         self._shutting_down = False
+        self._recovery_lock = threading.Lock()
+        self._next_probe = 0.0
+        self._launch_lock = threading.RLock()
+        self._refresh_recovery()
+
+    def _refresh_recovery(self, *, force=False) -> None:
+        """Observe previous sessions without adopting processes or replaying queues."""
+        with self._recovery_lock:
+            if not force and time.monotonic() < self._next_probe:
+                return
+            with self._lock:
+                previous = {rid for rid, job in self._jobs.items() if job.get("recovered")}
+                owned = self._jobs.keys() - previous
+            # Discover workers started by another dashboard since our last check.
+            # Read identities before the process snapshot to avoid inferring an
+            # exit for a worker launched between these two operations.
+            records = lifecycle.observed_records(self.repo_root, owned, previous)
+            table = lifecycle.processes() if any(map(lifecycle.pending, records.values())) else None
+            observed = {
+                rid: (reconcile_job(self.repo_root, rid, record, table)
+                      if lifecycle.pending(record) else {**record, "recovered": True})
+                for rid, record in records.items()
+            }
+            with self._lock:
+                for rid in previous - records.keys():
+                    job = self._jobs.get(rid)
+                    if job and job.get("recovered") and not job.get("active"):
+                        del self._jobs[rid]
+                for rid, info in observed.items():
+                    current = self._jobs.get(rid)
+                    if current is None or current.get("recovered"):
+                        self._jobs[rid] = {**info, "run_id": rid}
+            self._next_probe = time.monotonic() + 2.0
 
     def snapshot(self) -> dict[str, dict[str, Any]]:
+        self._refresh_recovery()
         with self._lock:
             return {k: dict(v) for k, v in self._jobs.items()}
 
     def active_job(self) -> dict[str, Any] | None:
+        self._refresh_recovery()
         with self._lock:
             for info in self._jobs.values():
                 if info.get("active"):
@@ -1077,6 +1124,7 @@ class JobManager:
         return None
 
     def active_jobs(self) -> list[dict[str, Any]]:
+        self._refresh_recovery()
         with self._lock:
             return [dict(info) for info in self._jobs.values() if info.get("active")]
 
@@ -1125,24 +1173,17 @@ class JobManager:
             cand = f"{base}_{int(time.time() * 1000) % 10000}_{suffix}" if suffix > 1 else f"{base}_{int(time.time() * 1000) % 10000}"
         return cand
 
-    def _write_job_meta(self, run_id: str, info: dict[str, Any]) -> None:
-        if not safe_run(self.repo_root, run_id):
-            return
-        meta_path = self.repo_root / "runs" / run_id / "job_meta.json"
+    def _write_job_meta(self, run_id: str, info: dict[str, Any]) -> bool:
         try:
-            meta_path.parent.mkdir(parents=True, exist_ok=True)
-            meta_path.write_text(json.dumps(info, indent=2), encoding="utf-8")
-        except OSError:
-            pass
+            info.pop("persistence_error", None)
+            lifecycle.write_record(self.repo_root, run_id, info)
+            return True
+        except (OSError, ValueError, TypeError) as exc:
+            info["persistence_error"] = f"Cannot save job state: {exc}"
+            return False
 
     def _read_job_meta(self, run_id: str) -> dict[str, Any]:
-        if not safe_run(self.repo_root, run_id):
-            return {}
-        try:
-            meta = json.loads((self.repo_root / "runs" / run_id / "job_meta.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return {}
-        return meta if isinstance(meta, dict) else {}
+        return lifecycle.read_record(self.repo_root, run_id)
 
     def _replacement_run_id_locked(self, run_id: str) -> str:
         """Follow the resume chain for a dependency on an earlier run."""
@@ -1167,6 +1208,8 @@ class JobManager:
         # no durable job record to notify dependants until the worker exists.
         if dep and dep.get("status") == "starting" and not dep.get("queued_at"):
             return "missing", None
+        if dep and dep.get("recovered") and (dep.get("active") or dep.get("status") == "held"):
+            return "failed", dep
         if dep_id in self._resuming:
             return "pending", dep
         if dep is None:
@@ -1212,10 +1255,13 @@ class JobManager:
 
         allow_concurrent = bool(payload.get("allow_concurrent", False))
 
+        self._refresh_recovery(force=True)
         # Validate dependencies & reserve run_id under lock
         verified_done: set[str] = set()
         has_pending_deps = False
         with self._lock:
+            if self._shutting_down:
+                return 409, {"ok": False, "error": "Dashboard is shutting down."}
             dep_ids = list(dict.fromkeys(self._replacement_run_id_locked(dep) for dep in dep_ids))
             for dep_id in dep_ids:
                 dep_state, dep_info = self._inspect_dep_status_locked(dep_id)
@@ -1257,6 +1303,11 @@ class JobManager:
             }
 
         req_resources = _job_resource_classes(tool, est_soft["argv"])
+        if est_soft["requires_reservation"]:
+            with self._lock:
+                for other in self._jobs.values():
+                    if other.get("recovered") and other.get("active"):
+                        return _WorkerConflict(other["run_id"]).response()
         run_dir = self.repo_root / "runs" / safe_rid
         metrics_abs = self.repo_root / metrics_rel
         log_abs = run_dir / "stdout.log"
@@ -1275,6 +1326,7 @@ class JobManager:
                     return failure
             queued_iso = datetime.now(timezone.utc).isoformat()
             meta = {
+                **lifecycle.new_execution(),
                 "run_id": safe_rid,
                 "tool": tool,
                 "status": "queued",
@@ -1307,13 +1359,22 @@ class JobManager:
                 "original_payload": dict(payload),
             }
             with self._lock:
+                if self._shutting_down:
+                    return 409, {"ok": False, "error": "Dashboard is shutting down."}
                 if safe_rid in self._jobs:
                     return 409, {"ok": False, "error": "Job ID already claimed. Retry the request."}
                 # A resume can replace a parent while command estimation is in progress.
                 dep_ids = list(dict.fromkeys(self._replacement_run_id_locked(dep) for dep in dep_ids))
                 meta["depends_on"] = dep_ids
                 meta["original_payload"]["depends_on"] = dep_ids
-                self._write_job_meta(safe_rid, meta)
+                try:
+                    if not safe_run(self.repo_root, safe_rid):
+                        raise OSError("Invalid run directory")
+                    run_dir.mkdir(parents=True, exist_ok=False)
+                except OSError as exc:
+                    return 500, {"ok": False, "error": f"Cannot reserve job directory: {exc}"}
+                if not self._write_job_meta(safe_rid, meta):
+                    return 500, {"ok": False, "error": meta["persistence_error"]}
                 self._jobs[safe_rid] = meta
                 self._queue_order.append(safe_rid)
                 if verified_done:
@@ -1409,18 +1470,19 @@ class JobManager:
                 "argv": est["argv"],
             }
 
-        return self._spawn_job_process(
-            safe_rid=safe_rid,
-            tool=tool,
-            payload=payload,
-            est=est,
-            req_resources=req_resources,
-            dep_ids=dep_ids,
-            allow_concurrent=allow_concurrent,
-            pce_cfg=pce_cfg,
-            metrics_rel=metrics_rel,
-            track=track,
-        )
+        with self._launch_lock:
+            return self._spawn_job_process(
+                safe_rid=safe_rid,
+                tool=tool,
+                payload=payload,
+                est=est,
+                req_resources=req_resources,
+                dep_ids=dep_ids,
+                allow_concurrent=allow_concurrent,
+                pce_cfg=pce_cfg,
+                metrics_rel=metrics_rel,
+                track=track,
+            )
 
     def _spawn_job_process(
         self,
@@ -1466,43 +1528,18 @@ class JobManager:
         proc_env["BG_RUN_ID"] = safe_rid
         proc_env["PYTHONUNBUFFERED"] = "1"
 
-        # Immediate, dequeued, resumed and automatic jobs all pass this final gate.
-        # The local resource override never bypasses the shared suite reservation.
-        guard = (suite_queue.launch_guard(payload.get("reservation"))
-                 if est["requires_reservation"] else nullcontext())
-        try:
-            with guard:
-                if not safe_run(self.repo_root, safe_rid):
-                    raise OSError("Invalid run directory")
-                run_dir.mkdir(parents=True, exist_ok=True)
-                (self.repo_root / "working_models").mkdir(parents=True, exist_ok=True)
-                proc = subprocess.Popen(
-                    est["argv"],
-                    cwd=str(self.repo_root),
-                    env=proc_env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    bufsize=1,
-                    start_new_session=True,
-                )
-        except (suite_queue.ReservationError, OSError) as exc:
-            # Queued failures are persisted and cascaded by _launch_queued_job.
-            if queued_at is None:
-                with self._lock:
-                    self._jobs.pop(safe_rid, None)
-                self._process_queue()
-            if isinstance(exc, suite_queue.ReservationError):
-                return _reservation_failure(exc)
-            return 500, {"ok": False, "error": f"Failed to launch process: {exc}"}
-
         started_iso = datetime.now(timezone.utc).isoformat()
+        identity = lifecycle.new_execution()
+        if queued_at is not None:
+            with self._lock:
+                identity["execution_id"] = self._jobs[safe_rid]["execution_id"]
         meta = {
+            **identity,
             "run_id": safe_rid,
             "tool": tool,
-            "status": "running",
+            "status": "starting",
             "active": True,
-            "pid": proc.pid,
+            "pid": None,
             "stage_id": payload.get("stage_id"),
             "track": track,
             "started_at": started_iso,
@@ -1529,6 +1566,54 @@ class JobManager:
             "resumed_from": payload.get("resumed_from"),
             "original_payload": dict(payload),
         }
+        proc_env["BG_EXECUTION_ID"] = identity["execution_id"]
+        recorded = False
+        # Immediate, dequeued, resumed and automatic jobs all pass this final gate.
+        # The local resource override never bypasses the shared suite reservation.
+        guard = (suite_queue.launch_guard(payload.get("reservation"))
+                 if est["requires_reservation"] else nullcontext())
+        try:
+            with guard:
+                if self._shutting_down:
+                    raise OSError("Dashboard is shutting down")
+                if est["requires_reservation"]:
+                    self._refresh_recovery(force=True)
+                    with self._lock:
+                        for job in self._jobs.values():
+                            if job.get("recovered") and job.get("active"):
+                                raise _WorkerConflict(job["run_id"])
+                if not safe_run(self.repo_root, safe_rid):
+                    raise OSError("Invalid run directory")
+                run_dir.mkdir(parents=True, exist_ok=queued_at is not None)
+                (self.repo_root / "working_models").mkdir(parents=True, exist_ok=True)
+                lifecycle.write_record(self.repo_root, safe_rid, meta)
+                recorded = True
+                proc = subprocess.Popen(
+                    est["argv"],
+                    cwd=str(self.repo_root),
+                    env=proc_env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    bufsize=1,
+                    start_new_session=True,
+                )
+        except (_WorkerConflict, suite_queue.ReservationError, OSError, ValueError, TypeError) as exc:
+            if recorded and queued_at is None:
+                meta.update(status="failed", active=False, error=str(exc), ended_at=datetime.now(timezone.utc).isoformat())
+                self._write_job_meta(safe_rid, meta)
+            # Queued failures are persisted and cascaded by _launch_queued_job.
+            if queued_at is None:
+                with self._lock:
+                    self._jobs.pop(safe_rid, None)
+                self._process_queue()
+            if isinstance(exc, _WorkerConflict):
+                return exc.response()
+            if isinstance(exc, suite_queue.ReservationError):
+                return _reservation_failure(exc)
+            return 500, {"ok": False, "error": f"Failed to launch process: {exc}"}
+
+        meta.update(lifecycle.worker_identity(proc.pid), status="running")
         self._write_job_meta(safe_rid, meta)
 
         with self._lock:
@@ -1828,7 +1913,23 @@ class JobManager:
             self.broadcaster.publish("job_status", ev)
 
         for rid in ready_ids:
-            self._launch_queued_job(rid)
+            with self._launch_lock:
+                self._launch_queued_job(rid)
+
+    def _signal_owned_locked(self, run_id, proc, sig):
+        """Signal only our unreaped child in its own session. The watcher takes the same lock."""
+        info = self._jobs.get(run_id)
+        if (self._procs.get(run_id) is not proc or not info or not info.get("active")
+                or info.get("recovered") or info.get("pid") != proc.pid
+                or info.get("pgid") != proc.pid or proc.poll() is not None):
+            return False
+        try:
+            if os.getpgid(proc.pid) != proc.pid:
+                return False
+            os.killpg(proc.pid, sig)
+            return True
+        except OSError:
+            return False
 
     def stop_job(
         self,
@@ -1841,6 +1942,8 @@ class JobManager:
         with self._lock:
             proc = self._procs.get(run_id)
             info = self._jobs.get(run_id)
+            if info and info.get("recovered"):
+                return 409, {"ok": False, "error": "Recovered jobs are read-only in this session."}
             if timeout_s is None:
                 effective_timeout_s = (
                     ONEPLY_GRACEFUL_STOP_TIMEOUT_S
@@ -1888,44 +1991,35 @@ class JobManager:
 
         sig = signal.SIGKILL if force else signal.SIGTERM
         with self._lock:
+            if info.get("stop_requested") and (not force or info.get("force_killed")):
+                return 200, {"ok": True, "run_id": run_id, "status": info["status"],
+                             "forced": info["force_killed"], "timeout_s": info.get("graceful_stop_timeout_s", 0)}
+            if not self._signal_owned_locked(run_id, proc, sig):
+                return 409, {"ok": False, "error": "Cannot verify a live worker in this session."}
             info["stop_requested"] = True
             info["force_killed"] = bool(force)
-            info["status"] = "killed" if force else "stopping"
-            if not force:
-                info["graceful_stop_timeout_s"] = effective_timeout_s
-
-        try:
-            pgid = os.getpgid(proc.pid)
-            os.killpg(pgid, sig)
-        except ProcessLookupError:
-            pass
-        except PermissionError:
-            proc.kill() if force else proc.terminate()
+            info["status"] = "stopping"
+            info["graceful_stop_timeout_s"] = 0 if force else effective_timeout_s
+            self._write_job_meta(run_id, info)
 
         if not force:
-            # Non-blocking watchdog: give the trainer up to effective_timeout_s to flush its interrupt checkpoint
             def _escalation_watchdog() -> None:
                 deadline = time.monotonic() + max(0.5, float(effective_timeout_s))
                 while time.monotonic() < deadline:
-                    if proc.poll() is not None:
-                        return
-                    time.sleep(0.2)
-                if proc.poll() is None:
                     with self._lock:
+                        if self._procs.get(run_id) is not proc or info.get("force_killed"):
+                            return
+                    time.sleep(0.2)
+                with self._lock:
+                    if not info.get("force_killed") and self._signal_owned_locked(run_id, proc, signal.SIGKILL):
                         info["force_killed"] = True
-                    try:
-                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                    except (ProcessLookupError, PermissionError):
-                        try:
-                            proc.kill()
-                        except OSError:
-                            pass
+                        self._write_job_meta(run_id, info)
 
             threading.Thread(target=_escalation_watchdog, daemon=True).start()
 
         self.broadcaster.publish("job_status", {
             "run_id": run_id,
-            "status": "killed" if force else "stopping",
+            "status": "stopping",
             "pid": proc.pid,
             "exit_code": None,
             "tool": info.get("tool"),
@@ -1938,18 +2032,21 @@ class JobManager:
         return 200, {
             "ok": True,
             "run_id": run_id,
-            "status": "killed" if force else "stopping",
+            "status": "stopping",
             "forced": force,
             "timeout_s": 0 if force else effective_timeout_s,
         }
 
     def resume_job(self, old_run_id: str, overrides: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
         """One-click seamless resume of an interrupted/paused run preserving Adam+LR or partial bank."""
+        self._refresh_recovery(force=True)
         detail = read_run_detail(self.repo_root, old_run_id, self.snapshot())
         if detail is None:
             return 404, {"ok": False, "error": f"Run {old_run_id!r} not found"}
 
         run = detail["run"]
+        if run.get("recovered") and (run["active"] or run["status"] == "held"):
+            return 409, {"ok": False, "error": "This run belongs to another dashboard session."}
         if not run.get("resumable"):
             if run.get("status") == "interrupted":
                 self._process_queue()
@@ -2026,8 +2123,20 @@ class JobManager:
             rebound_children: list[str] = []
             rebound_events: list[dict[str, Any]] = []
             with self._lock:
-                predecessor = self._jobs.get(old_run_id, old_meta)
-                predecessor["resumed_as"] = new_run_id
+                current = self._jobs.get(old_run_id)
+                if current is None or current.get("recovered"):
+                    # Merge the link into the latest owner result. The launch may
+                    # have taken long enough for an inferred exit to be resolved.
+                    predecessor = self._read_job_meta(old_run_id)
+                    if lifecycle.pending(predecessor):
+                        predecessor.update(active=False, status=run["status"])
+                    predecessor.setdefault("run_id", old_run_id)
+                    predecessor.setdefault("status", run["status"])
+                else:
+                    predecessor = current
+                predecessor.setdefault("resumed_as", new_run_id)
+                if current is not None:
+                    current["resumed_as"] = predecessor["resumed_as"]
                 self._write_job_meta(old_run_id, predecessor)
                 for child_id, child_info in self._jobs.items():
                     deps = child_info.get("depends_on") or []
@@ -2077,31 +2186,30 @@ class JobManager:
                     })
         except Exception:
             pass
-        rc = proc.wait()
+        # Do not reap between the stop handler's identity check and killpg.
+        while True:
+            with self._lock:
+                rc = proc.poll()
+                if rc is not None:
+                    break
+            time.sleep(0.05)
         ended_iso = datetime.now(timezone.utc).isoformat()
         with self._lock:
+            self._procs.pop(run_id, None)
             info = self._jobs.get(run_id)
             if info:
                 was_stopped = bool(info.get("stop_requested")) or rc in (-signal.SIGTERM, 143)
                 # Detect clean interrupt save from metrics.jsonl or sidecar files
-                interrupted_clean = False
-                m_path = Path(info["metrics_path"]) if info.get("metrics_path") else None
-                if m_path and m_path.is_file():
-                    try:
-                        for raw in reversed(m_path.read_text(encoding="utf-8", errors="replace").splitlines()[-10:]):
-                            ev = json.loads(raw)
-                            if ev.get("event") == "run_end" and ev.get("status") == "interrupted":
-                                interrupted_clean = True
-                                break
-                    except Exception:
-                        pass
+                interrupted_clean = worker_reported_pause(log_abs.with_name("metrics.jsonl"), run_id, info)
                 sp = info.get("save_path")
                 if not interrupted_clean and was_stopped and sp:
                     if any((self.repo_root / f"{sp}{suffix}").is_file()
                            for suffix in (".resume.pt", *label_bank.PARTIAL_SUFFIXES)):
                         interrupted_clean = True
 
-                if interrupted_clean:
+                if info.get("force_killed"):
+                    final_status = "killed"
+                elif interrupted_clean:
                     final_status = "interrupted"
                 elif was_stopped:
                     final_status = "stopped"
@@ -2281,14 +2389,26 @@ class JobManager:
             time.sleep(0.2)
 
     def shutdown(self) -> None:
-        with self._lock:
+        # Wait until any child between Popen and watcher registration is visible.
+        with self._launch_lock, self._lock:
             self._shutting_down = True
             queued_ids = [
                 rid for rid in self._queue_order
                 if rid in self._jobs and self._jobs[rid].get("status") == "queued"
             ]
-            active_ids = [rid for rid, info in self._jobs.items() if info.get("active")]
+            workers = list(self._procs.items())
         for rid in queued_ids:
             self.stop_job(rid)
-        for rid in active_ids:
-            self.stop_job(rid)
+        # A child may have exited just before stop_job checked it. Its watcher
+        # still needs to finish persisting the result before the process exits.
+        active_ids = [
+            rid for rid, proc in workers
+            if self.stop_job(rid)[0] == 200 or getattr(proc, "returncode", None) is not None
+        ]
+        # Let the watcher publish the final record before the launcher exits.
+        deadline = time.monotonic() + ONEPLY_GRACEFUL_STOP_TIMEOUT_S + 2
+        while active_ids and time.monotonic() < deadline:
+            with self._lock:
+                if not any(self._jobs[rid].get("active") for rid in active_ids):
+                    break
+            time.sleep(0.05)

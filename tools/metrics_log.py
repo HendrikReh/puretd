@@ -114,6 +114,8 @@ class MetricsLogger:
             "run_id": self.run_id,
             "event": str(event),
         }
+        if event in ("run_start", "run_end") and os.environ.get("BG_EXECUTION_ID"):
+            record["execution_id"] = os.environ["BG_EXECUTION_ID"]
         if self.tool is not None:
             record["tool"] = self.tool
         for k, v in fields.items():

@@ -146,3 +146,19 @@ A missing or mismatched reservation returns HTTP 409. An unreadable queue or pla
 2. **Finding a resumable run:** The dashboard looks for a `.resume.pt` file, a saved `.pt` checkpoint or a partial ExIt bank. The labeler can restore a clean pause from `.partial.npz` and replay complete batches from `.partial.shards` after a crash. Keep both files next to the original output if both exist.
 3. **Resume run** relaunches the job with `--resume-state` or `label_bank --resume` and records its parent run. For label banks the dashboard recovers the teacher, seed, position counts, sibling settings and rollout options from the launch record. This also works for command-line runs that log to `runs/<run_id>/metrics.jsonl`. The new run writes its own log.
 4. **Queued jobs:** Jobs queued behind a paused or interrupted run keep waiting while it can be resumed, and follow the resumed run's new run ID (including jobs you queue during or after the resume). If the interrupted run has nothing to resume from, its queued dependents and their own dependents are cancelled.
+
+### After a restart
+
+Each dashboard job has a unique execution ID in `runs/<run_id>/job_meta.json`. The dashboard replaces this file atomically as the job changes state. A launch requires a saved starting record. Python workers include the execution ID in their start and end events. Resuming creates a new run and a new execution ID.
+
+When you reopen the dashboard, check **Runs** before starting work.
+
+| Status | What to do |
+| --- | --- |
+| Running elsewhere | The worker’s process ID, group and start time match. Watch its progress here. Use the original dashboard for controls if that session is still available. |
+| Ownership unknown | The dashboard cannot confirm who owns the worker or whether its group has exited. Check the original session, Activity Monitor and the run log. A reused process ID alone cannot identify a worker. |
+| On hold | An earlier session queued this job. Check that session and its dependencies before resubmitting. The new session never replays the old queue. |
+
+The first two states keep `/api/health` busy and block heavy launches, even with `allow_concurrent`. The dashboard checks again as you view the runs. It sends signals only to workers it launched in the current session. Closing the dashboard normally cancels its own queue and requests a graceful stop for its own workers. A crash can leave a worker running or interrupt it before its final save.
+
+Once the worker and its group have exited, the dashboard uses the final job record or an explicit end event to determine the outcome. Without a confirmed outcome it treats the run as interrupted. Check the saved files and the current [Mac reservation](#reserve-the-shared-mac) before choosing **Resume run**. If an unreadable or incomplete record stays unresolved, first verify all workers for that run have stopped. Close the dashboard, archive the entire run directory outside `runs/` and reopen the dashboard. Keep the archive and checkpoints for recovery.
