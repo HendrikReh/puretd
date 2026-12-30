@@ -20,7 +20,6 @@ import atexit
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 import ctypes
-import math
 import multiprocessing as mp
 import os
 import random
@@ -45,6 +44,7 @@ from encoding import CubePerspective
 from modes import GameMode, cube_perspective
 from puretd.training.pool_guard import (PoolWatch, WorkerDied, announce_restart,
                         max_pool_restarts, shutdown_pool, GuardedPool)
+from puretd.training.resume import td_progress
 from puretd.training import row_transport
 from puretd.training import threaded_collect
 
@@ -1203,6 +1203,9 @@ class Trainer:
                 "(two collectors for the same rounds). Drop one of the two "
                 "flags."
             )
+        episodes_played, start_round_idx, num_rounds = td_progress(
+            resume_state, num_episodes, episodes_per_round,
+        )
         if isinstance(self.optimizer, torch.optim.SGD) or self._optimizer_cls is torch.optim.SGD:
             import warnings
             warnings.warn(
@@ -1873,14 +1876,9 @@ class Trainer:
             round_seeds[r_idx] = h.seeds
             return h
 
-        num_rounds = math.ceil(num_episodes / episodes_per_round)
-        start_round_idx = 0
-        episodes_played = 0
         prior_elapsed_s = 0.0
         if resume_state is not None:
             _rsched = resume_state.get("schedule") or {}
-            start_round_idx = int(_rsched.get("round_idx", 0))
-            episodes_played = int(_rsched.get("episodes_done", 0))
             prior_elapsed_s = float(_rsched.get("elapsed_s", 0.0))
             if next_save is not None:
                 while next_save <= episodes_played:
@@ -2247,6 +2245,7 @@ class Trainer:
                         metrics_out["shm_overflows"] = shm.overflows
 
                 episodes_played += round_size
+                self._last_train_status.update(episodes_done=episodes_played, round_idx=round_idx + 1)
                 _collect_dt = time.perf_counter() - _t_collect_start
                 if metrics_out is not None:
                     metrics_out.setdefault("collection_times", []).append(
@@ -2620,9 +2619,6 @@ class Trainer:
                             resume_state_path=saved_sidecar,
                         )
                     last_autosave_t = time.perf_counter()
-
-                self._last_train_status["episodes_done"] = episodes_played
-                self._last_train_status["round_idx"] = round_idx + 1
 
                 if (
                     interrupt_guard is not None

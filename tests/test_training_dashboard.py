@@ -2022,12 +2022,18 @@ def test_dashboard_exact_resume_uses_saved_architecture(tmp_path, tool):
         "resume_state_path": str(sidecar.relative_to(tmp_path)),
         "save_path": "working_models/m.pt",
         "episodes": 4,
+        "end_lr": 0.0009,
+        "warmup_cycles": 10,
+        "epochs_per_round": 3,
         "device": "cpu",
         "workers": 1,
         "pipeline_collect": False,
         "caffeinate": False,
     }, strict_inputs=True)
     assert estimate["ok"], estimate["errors"]
+    recipe_flags = {"--num-episodes", "--episodes-per-round", "--epochs-per-round",
+                    "--batch-size", "--lr", "--end-lr", "--grad-clip", "--warmup-cycles"}
+    assert recipe_flags.isdisjoint(estimate["argv"])
 
     proc = subprocess.run(
         [sys.executable, str(REPO_ROOT / f"{tool}.py"), *estimate["argv"][2:], "--no-c-collect"],
@@ -2071,3 +2077,31 @@ def test_train_batch_resume_state_validates_explicit_hidden(tmp_path, hidden_opt
         assert proc.returncode == 0, proc.stdout + proc.stderr
         assert "hidden=[32, 16]" in proc.stdout
         assert (tmp_path / "working_models" / "m.pt").is_file()
+
+
+def test_dashboard_resume_preserves_saved_dmp_mode(tmp_path, monkeypatch):
+    import sys
+    import torch
+    import train_batch
+    from model import TDNetwork
+    from tools.metrics_log import build_resume_payload, extract_torch_optimizer_state, save_resume_state
+
+    net = TDNetwork(hidden_sizes=[8], input_size=196, output_mode="probability")
+    side = tmp_path / "dmp.pt.resume.pt"
+    save_resume_state(side, build_resume_payload(
+        tool="train_batch", net=net,
+        optimizer_state=extract_torch_optimizer_state(torch.optim.Adam(net.parameters()), net),
+        schedule=dict(episodes_done=2, total_episodes=3, round_idx=1, episodes_per_round=2, lr=1e-4),
+        train_params=dict(game_mode="dmp"), paths=dict(save_path="dmp.pt"),
+    ))
+    estimate = estimate_job(tmp_path, {
+        "tool": "train_batch", "resume_state_path": side.name, "save_path": "dmp.pt",
+        "device": "cpu", "workers": 1, "pipeline_collect": False, "caffeinate": False,
+    }, strict_inputs=True)
+    assert estimate["ok"], estimate["errors"]
+    assert "--game-mode" not in estimate["argv"]
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", [*estimate["argv"][1:], "--no-c-collect"])
+    train_batch.main()
+    checkpoint = torch.load(tmp_path / "dmp.pt", weights_only=True)
+    assert checkpoint["train_params"]["game_mode"] == "dmp"
