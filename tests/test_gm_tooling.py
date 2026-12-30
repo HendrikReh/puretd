@@ -295,6 +295,9 @@ def test_collect_positions_neon_threaded_cubeful_and_prob5(tmp_path):
         "--metrics-log", str(cf_log), "--out", str(cf_out),
     ])
     with np.load(cf_out) as d:
+        assert len(d["game_ids"]) == 8
+        assert d["game_offsets"].shape == (9,)
+        assert d["game_offsets"][-1] == len(d["enc"])
         assert d["enc"].shape[1] == 200 and len(d["enc"]) > 0
         assert d["tgt"].shape == (len(d["enc"]),)
     cf_recs = _read_jsonl(cf_log)
@@ -361,6 +364,7 @@ def test_distill_exit_bank_targets_weights_cosine_and_metrics(tmp_path):
     assert res["val_loss"] < res["val_loss0"]
     stu = load_model(str(out_cf))
     tp = stu._train_params
+    assert tp["bank_split"]["status"] == "unvalidated-legacy"
     assert tp["use_bank_targets"] is True
     assert tp["use_weights"] is True
     assert tp["lr_schedule"] == "cosine"
@@ -370,6 +374,7 @@ def test_distill_exit_bank_targets_weights_cosine_and_metrics(tmp_path):
     assert recs[0]["event"] == "run_start"
     epochs = [r for r in recs if r["event"] == "epoch"]
     assert len(epochs) == 6
+    assert all("diagnostic_loss" in event and "val_loss" not in event for event in epochs)
     # Cosine schedule: LR strictly decreases and ends near end_lr
     assert epochs[-1]["lr"] < epochs[0]["lr"]
     assert recs[-1]["event"] == "run_end" and recs[-1]["status"] == "ok"
@@ -398,6 +403,8 @@ def test_distill_exit_bank_targets_weights_cosine_and_metrics(tmp_path):
     # Prob5 ExIt bank
     x_p5 = rng.standard_normal((n, 196)).astype(np.float32)
     tgt_p5 = rng.uniform(0.05, 0.95, size=(n, 5)).astype(np.float32)
+    from model import prob5_postprocess
+    tgt_p5 = prob5_postprocess(torch.from_numpy(tgt_p5)).numpy()
     w_p5 = np.where(np.arange(n) % 5 == 0, 3.0, 1.0).astype(np.float32)
     meta_p5 = np.frombuffer(json.dumps({"mode": "prob5"}).encode("utf-8"), dtype=np.uint8)
     bank_p5 = tmp_path / "exit_p5.npz"
@@ -453,6 +460,8 @@ def test_distill_mlx_matches_cpu_parity(tmp_path, kind, schedule):
         net = ProbNetwork(hidden_sizes=[32, 16])
         x = rng.standard_normal((n, 196)).astype(np.float32)
         tgt = rng.uniform(0.05, 0.95, size=(n, 5)).astype(np.float32)
+        from model import prob5_postprocess
+        tgt = prob5_postprocess(torch.from_numpy(tgt)).numpy()
     w = rng.uniform(0.5, 3.0, size=n).astype(np.float32)
 
     base_pt = tmp_path / f"base_{kind}.pt"

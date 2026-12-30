@@ -4,6 +4,8 @@ PureTD, [NeonGammon](https://github.com/HendrikReh/neongammon) and [NeonDojo](ht
 
 **Baseline.** Keep Stage 11R as the production reference and default. Compare against the original opt-in Stage 12 with the [pinned 5L-Wide exports](https://github.com/HendrikReh/neondojo/blob/main/tools/puretd/assets.sha256) and original Snake specialist. Standalone PureTD, the NeonGammon wheel and NeonDojo have separate release decisions. Keep experimental checkpoints outside packaged assets.
 
+**Game partitions.** Before generating labels, freeze source games and their legal successors with the [version 1 contract](game-partitions-v1.md). Check the [synthetic interchange fixture](synthetic-games-v1.json) and follow the [bank preparation and coverage guide](../../docs/training-guide.md#8-fast-position-collection--mlx-distillation). Existing banks without game identities can provide diagnostics only.
+
 ## Work in priority order
 
 | ID | Lead | Decision and next step |

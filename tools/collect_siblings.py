@@ -17,7 +17,7 @@ Output `.npz` is directly compatible with
 
 npz keys: `enc` (N x 200 cubeful features), `w` (N per-row sample weights),
 `game_mode` ("cubeful-money"), `model` (acting model basenames joined by "+"),
-and `meta` (JSON: mode, models, games, kept, discarded, row counts, seed).
+`game_offsets`, `game_ids` and `meta` (JSON with counts, models and seed).
 
 Usage:
   python tools/collect_siblings.py \\
@@ -74,6 +74,7 @@ def _worker(args):
 
     enc_chunks: list[np.ndarray] = []
     w_chunks: list[np.ndarray] = []
+    lengths = []
     n_kept = 0
     n_disc = 0
     n_checker_rows = 0
@@ -215,10 +216,12 @@ def _worker(args):
             if finished and game_encs:
                 enc_chunks.append(np.concatenate(game_encs, axis=0))
                 w_chunks.append(np.concatenate(game_ws, axis=0))
+                lengths.append(game_chk + game_cub)
                 n_kept += 1
                 n_checker_rows += game_chk
                 n_cube_rows += game_cub
             else:
+                lengths.append(0)
                 n_disc += 1
 
     enc_out = (
@@ -231,7 +234,7 @@ def _worker(args):
         if w_chunks
         else np.empty((0,), dtype=np.float32)
     )
-    return enc_out, w_out, n_kept, n_disc, n_checker_rows, n_cube_rows
+    return enc_out, w_out, n_kept, n_disc, n_checker_rows, n_cube_rows, lengths
 
 
 def _run_tasks(tasks, workers):
@@ -316,12 +319,14 @@ def main(argv=None):
                 )
                 wid += 1
 
+    lengths = [None] * len(tasks)
     encs = [None] * len(tasks)
     ws = [None] * len(tasks)
     tot_kept = tot_disc = tot_chk = tot_cub = 0
     done_tasks = 0
 
-    for idx, (e, w, kept, disc, chk, cub) in _run_tasks(tasks, args.workers):
+    for idx, (e, w, kept, disc, chk, cub, sizes) in _run_tasks(tasks, args.workers):
+        lengths[idx] = sizes
         encs[idx] = e
         ws[idx] = w
         tot_kept += kept
@@ -368,8 +373,11 @@ def main(argv=None):
             "seed": args.seed,
         }
     )
+    from tools.bank_split import game_index
+    sizes = [size for chunk in lengths for size in chunk]
     np.savez(
         args.out,
+        **game_index(enc_all, sizes, args.games, tot_disc),
         enc=enc_all,
         w=w_all,
         game_mode=np.array("cubeful-money"),

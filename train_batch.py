@@ -591,6 +591,9 @@ def main():
     base_ckpt = getattr(args, "resume", None) or getattr(args, "expand", None) or getattr(args, "expand_depth", None)
     if base_ckpt:
         train_params["base_ckpt"] = os.path.basename(base_ckpt)
+    if resume_state is not None:
+        previous = (resume_state.get("train_params") or {}).get("sampled_regimes", {})
+        train_params["sampled_regimes"] = dict(previous)
     if resume_state_src:
         train_params["resumed_from_state"] = os.path.basename(resume_state_src)
 

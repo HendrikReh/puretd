@@ -1,0 +1,311 @@
+{
+  "exclusions_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+  "namespace": "fixture-1",
+  "partitions": {
+    "test": {
+      "counts": {
+        "kept": 2
+      },
+      "records": [
+        {
+          "actor": 0,
+          "away": [
+            0,
+            0
+          ],
+          "board": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            -2,
+            -2,
+            1
+          ],
+          "crawford": false,
+          "cube": 1,
+          "dice": [
+            2,
+            1
+          ],
+          "game": "e",
+          "group": "e",
+          "jacoby": true,
+          "owner": "centered",
+          "partition": "test",
+          "root": "0000000000000000000000000000000000000000000000fefe01",
+          "source": "synthetic",
+          "status": "kept",
+          "successors": [
+            "0000000000000000000000000000000000000000000000fefe01"
+          ],
+          "trajectory": "e",
+          "turn": 0
+        },
+        {
+          "actor": 0,
+          "away": [
+            0,
+            0
+          ],
+          "board": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            1,
+            1,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            -2,
+            -2,
+            0
+          ],
+          "crawford": false,
+          "cube": 1,
+          "dice": [
+            2,
+            1
+          ],
+          "game": "a",
+          "group": "a",
+          "jacoby": true,
+          "owner": "centered",
+          "partition": "test",
+          "root": "0000000000010100000000000000000000000000000000fefe00",
+          "source": "synthetic",
+          "status": "kept",
+          "successors": [
+            "0000000002000000000000000000000000000000000000fefe00",
+            "0000000100010000000000000000000000000000000000fefe00",
+            "0000010000000100000000000000000000000000000000fefe00"
+          ],
+          "trajectory": "a",
+          "turn": 0
+        }
+      ],
+      "sha256": "3c2a3c1c5166df96f7879eacacca33a31bf48e1ee07f816daa1147b477c5a305"
+    },
+    "train": {
+      "counts": {
+        "earlier_split": 1,
+        "kept": 1
+      },
+      "records": [
+        {
+          "actor": 0,
+          "away": [
+            0,
+            0
+          ],
+          "board": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            1,
+            1,
+            0,
+            0,
+            0,
+            -2,
+            -2,
+            0
+          ],
+          "crawford": false,
+          "cube": 1,
+          "dice": [
+            2,
+            1
+          ],
+          "game": "c",
+          "group": "c",
+          "jacoby": true,
+          "owner": "centered",
+          "partition": "train",
+          "root": "0000000000000000000000000000000000000101000000fefe00",
+          "source": "synthetic",
+          "status": "kept",
+          "successors": [
+            "0000000000000000000000000000000000020000000000fefe00",
+            "0000000000000000000000000000000001000100000000fefe00",
+            "0000000000000000000000000000000100000001000000fefe00"
+          ],
+          "trajectory": "c",
+          "turn": 0
+        },
+        {
+          "actor": 0,
+          "away": [
+            0,
+            0
+          ],
+          "board": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            1,
+            1,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            -2,
+            -2,
+            0
+          ],
+          "crawford": false,
+          "cube": 1,
+          "dice": [
+            2,
+            1
+          ],
+          "game": "d",
+          "group": "d",
+          "jacoby": true,
+          "owner": "centered",
+          "partition": "train",
+          "root": "0000000000010100000000000000000000000000000000fefe00",
+          "source": "synthetic",
+          "status": "earlier_split",
+          "successors": [
+            "0000000002000000000000000000000000000000000000fefe00",
+            "0000000100010000000000000000000000000000000000fefe00",
+            "0000010000000100000000000000000000000000000000fefe00"
+          ],
+          "trajectory": "d",
+          "turn": 0
+        }
+      ],
+      "sha256": "d625463ed8f44fc82ddf17305ff1e7b5a7baa82e4dc0411181817869a708b6d8"
+    },
+    "validation": {
+      "counts": {
+        "kept": 1
+      },
+      "records": [
+        {
+          "actor": 0,
+          "away": [
+            0,
+            0
+          ],
+          "board": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            1,
+            1,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            -2,
+            -2,
+            0
+          ],
+          "crawford": false,
+          "cube": 1,
+          "dice": [
+            2,
+            1
+          ],
+          "game": "b",
+          "group": "b",
+          "jacoby": true,
+          "owner": "centered",
+          "partition": "validation",
+          "root": "0000000000000000000001010000000000000000000000fefe00",
+          "source": "synthetic",
+          "status": "kept",
+          "successors": [
+            "0000000000000000000200000000000000000000000000fefe00",
+            "0000000000000000010001000000000000000000000000fefe00",
+            "0000000000000001000000010000000000000000000000fefe00"
+          ],
+          "trajectory": "b",
+          "turn": 0
+        }
+      ],
+      "sha256": "dbfa6014dfdc74563a5ac30af4fbeaa5a58ec821d5b3d2c672343d4f38a85683"
+    }
+  },
+  "raw_sha256": "ac0dee9ca971e5ddea62c212ca22740f2c60dedd536234578e3dab46a26b10ea",
+  "schema": "suite-games-v1"
+}

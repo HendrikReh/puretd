@@ -71,6 +71,12 @@ def training_bank(parent, records, *, limits=None, arms=None):
         mask[i, :n] = True
         for arm, values in weights.items():
             values[i] = row["weights"][arm]
+    from training_audit import check_targets, check_weights
+    if not np.isfinite(bank.x.numpy()).all():
+        raise ValueError("Non-finite suite encodings")
+    check_targets(teacher[mask], "prob5", mover_equity=scores[mask])
+    for arm, values in weights.items():
+        check_weights(values, arm)
     return (bank.x.numpy(), bank.probs.numpy(), ids, teacher, scores, mask), weights
 
 

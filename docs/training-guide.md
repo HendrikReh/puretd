@@ -194,17 +194,46 @@ Averaging the last 5–8 low-LR `--save-every` checkpoints (Stochastic Weight Av
 
 ## 8. Fast Position Collection & MLX Distillation
 
-Both position-bank collection and distillation run on the native Apple Silicon stack:
+Both collectors write game offsets including zero-length discards and content IDs for identical trajectories. Native position collection schedules one game per task to retain boundaries, so an older collection seed may give different games. Distillation allocates whole games across all input files, dropping training rows that share a board with validation in either orientation, regardless of cube context. This is a development check. Self-play encodings cannot prove complete exclusion of unseen legal alternatives. Legacy banks with no game index produce **unvalidated diagnostics** only. The dashboard omits their validation curve. Do not mix indexed and legacy banks.
+
+For independent split evidence, prepare the bank from a frozen, label-free suite manifest. Supply its canonical SHA-256 from the run plan and a JSON array of protected board IDs to both commands. Use the same mode as the teacher. The preparation step regenerates legal plays and checks the raw catalogue before deriving rows. Use money scores `[0, 0]` for money modes and `[1, 1]` for DMP. Choose `roots` for checker roots or `siblings` for nonterminal alternatives and applicable cubeful rows.
+
+~~~sh
+.venv/bin/python -m tools.bank_split --split-manifest "$MANIFEST" --split-sha256 "$DIGEST" --protected "$CATALOGUE" --kind siblings --mode cubeless-prob5 --out development.npz
+.venv/bin/python tools/distill.py --split-manifest "$MANIFEST" --split-sha256 "$DIGEST" --protected "$CATALOGUE" --rows development.npz --teacher "$TEACHER" --hidden 128 --metrics-log metrics.jsonl --out student.pt
+~~~
+
+Any positive validation fraction uses the frozen membership exactly. Zero omits validation rows completely. Keep the turn IDs and split metadata aligned with the rows when adding targets or weights. Across all files, supply each derived row of the selected kind exactly once. Missing, duplicate or unverified derivations fail before teacher inference. A verified split establishes membership only. Teacher provenance and historical catalogue completeness require separate review. An exact sidecar resume requires the original training inputs and split receipt. Older sidecars without this evidence fail the check. A weights-only `--resume` needs the same verified manifest to retain verified status. Other warm starts, including `--init-from`, produce diagnostics only on frozen banks.
+
+### Training preflight and candidate support
+
+For a frozen bank add `--coverage-plan scope.json` to distillation. Freeze the thresholds with the run plan before looking at outcomes. For example, `{"mode":"cubeless-prob5","scope":"narrow","minimum":{"contact":10,"bar":2}}` supports a contact study only. The numeric example checks presence and does not establish statistical power. The preflight counts training rows with positive sample weight. It counts forced passes and Jacoby states once per contributing parent turn. Overlapping slices are intentional.
+
+Full coverage requires explicit positive minima for `race`, `bearoff`, `contact`, `bar` and `forced_pass`. Money models also require `gammon` and `backgammon` potential. Cubeful money adds `centered`, `owned`, `jacoby_on` and `jacoby_off`. Use a narrow scope for specialists or single-rule experiments. Feature-only banks cannot establish which rolls were blocked. Jacoby counts describe the source turns. The encoder has no Jacoby bit, so a frozen cubeful run using a single teacher requires one rule setting matching its recorded `jacoby` flag. For mixed settings supply precomputed targets and review their rule provenance separately.
+
+Frozen precomputed labels need scalar NPZ fields `perspective="on-roll"` and `unit` equal to `prob5`, `equity` or `probability` as appropriate. The fit checks Prob5 nesting, finite encodings, target ranges and effective weight separately in each selected partition. The suite contact fit additionally compares teacher probabilities to the mover's equity with a single sign reversal. The existing suite replay checks exact terminal grades. The TD trainers record up to 256 live rows per round under `sampled_regimes`. These counts describe the sample only. They cannot establish full coverage or whole-game isolation.
+
+Record the bank SHA-256 from the printed split or run-start metrics and the split digest independently. Recheck a candidate against those inputs and the frozen scope.
+
+```sh
+.venv/bin/python -m tools.training_audit student.pt --coverage-plan scope.json --bank-sha256 "$BANK_DIGEST" --split-sha256 "$DIGEST"
+```
+
+The check requires a verified split, validation rows, finite scores and the original thresholds. A passing narrow plan remains narrow. Strength, model selection and release checks are separate.
+
+### Collecting new self-play games
+
+Both position-bank collection and distillation run on the native Apple Silicon stack.
 
 ```bash
-# 1. Collect 60,000 teacher games in ~15 seconds via 14-thread NEON
+# 1. Collect 60,000 teacher games via 14-thread NEON
 .venv/bin/python tools/collect_positions.py \
   --model best_models/experimental/cubeful_money_768_768_256_256_256.pt \
   --game-mode cubeful-money --jacoby \
   --games 60000 --workers 14 --seed 20261206 \
   --out working_models/cf_5l_bank_r0.npz
 
-# 2. Distill on MLX Metal GPU (~30–45 s for 2.5M rows × 15 epochs)
+# 2. Distill on MLX Metal GPU
 .venv/bin/python tools/distill.py \
   --teacher best_models/experimental/cubeful_money_768_768_256_256_256.pt \
   --resume best_models/cubeful_money_512_512_256_256.pt \

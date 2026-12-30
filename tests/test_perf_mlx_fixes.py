@@ -43,7 +43,7 @@ from puretd.training import threaded_collect
 import train_batch
 import train_online
 import train_prob5 as TP
-from model import ProbNetwork, TDNetwork, load_model
+from model import ProbNetwork, TDNetwork, load_model, prob5_postprocess
 from modes import CubefulMoneyMode, DMPMode
 from td_agent import TDAgent, td_mse_loss
 from tools import distill
@@ -1057,7 +1057,7 @@ def test_distill_pytorch_fused_adam_lr_clamp_and_async_autosave(tmp_path):
     np.savez(
         bank_path,
         enc=rng.standard_normal((120, 196)).astype(np.float32),
-        tgt=rng.uniform(0.05, 0.95, size=(120, 5)).astype(np.float32),
+        tgt=prob5_postprocess(torch.from_numpy(rng.uniform(0.05, 0.95, size=(120, 5)).astype(np.float32))).numpy(),
         game_mode="cubeless-prob5",
     )
 
@@ -1102,7 +1102,7 @@ def test_distill_mlx_resident_split_unweighted_pipelined_and_bf16(tmp_path, monk
     np.savez(
         bank_path,
         enc=rng.standard_normal((160, 196)).astype(np.float32),
-        tgt=rng.uniform(0.05, 0.95, size=(160, 5)).astype(np.float32),
+        tgt=prob5_postprocess(torch.from_numpy(rng.uniform(0.05, 0.95, size=(160, 5)).astype(np.float32))).numpy(),
         game_mode="cubeless-prob5",
     )
 

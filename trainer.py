@@ -2354,6 +2354,9 @@ class Trainer:
                 else:
                     pool_enc = np.concatenate(enc_chunks, axis=0)
                     pool_tgt = np.concatenate(tgt_chunks, axis=0)
+                from tools.training_audit import observe_round
+                sample = observe_round(enc_chunks, tgt_chunks, round_valid_idx,
+                                       output_mode, train_params)
                 ph["assemble"] = time.perf_counter() - _t
                 _t = time.perf_counter()
                 if _dump_dir:
@@ -2515,6 +2518,7 @@ class Trainer:
                         episodes=episodes_played,
                         total_episodes=num_episodes,
                         pool_size=int(n),
+                        sampled_regimes=sample,
                         avg_game_len=round(n / kept_eps, 2),
                         loss=round_avg_loss,
                         val_loss=None,

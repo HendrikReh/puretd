@@ -1171,6 +1171,9 @@ def train(
     )
     if epochs_per_round < 1:
         raise ValueError(f"epochs_per_round must be >= 1 (got {epochs_per_round!r})")
+    if oneply:
+        from tools.training_audit import check_rolls
+        check_rolls(_DICE_OUTCOMES)
     if replay_rounds < 1:
         raise ValueError(f"replay_rounds must be >= 1 (got {replay_rounds!r})")
     if online_swa_tail < 0:
@@ -2272,6 +2275,9 @@ def train(
                     if len(tgt_chunks) == 1
                     else np.concatenate(tgt_chunks, axis=0)
                 )
+            from tools.training_audit import observe_round
+            sample = observe_round(enc_chunks, tgt_chunks, round_valid_idx,
+                                   "prob5", train_params)
             ph["assemble"] = time.perf_counter() - _t
             _t = time.perf_counter()
             if _dump_dir:
@@ -2554,6 +2560,7 @@ def train(
                     episodes=episodes_played,
                     total_episodes=num_episodes,
                     pool_size=int(n),
+                    sampled_regimes=sample,
                     avg_game_len=round(n / kept_eps, 2),
                     loss=float(avg_loss),
                     val_loss=None,
@@ -3510,6 +3517,9 @@ def main():
                  or args.warm_start_equity_trunk)
     if base_ckpt:
         train_params["base_ckpt"] = os.path.basename(base_ckpt)
+    if resume_state is not None:
+        previous = (resume_state.get("train_params") or {}).get("sampled_regimes", {})
+        train_params["sampled_regimes"] = dict(previous)
     if resume_state_src:
         train_params["resumed_from_state"] = os.path.basename(resume_state_src)
 

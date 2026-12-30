@@ -44,6 +44,7 @@ _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
+from tools import training_audit as audit
 from tools.metrics_log import (
     InterruptGuard, MetricsLogger, apply_torch_optimizer_state,
     build_network_from_meta, build_resume_payload, extract_torch_optimizer_state,
@@ -200,6 +201,7 @@ def load_rows_np(
     use_bank_targets: bool = False,
     use_weights: bool = False,
     no_weights: bool = False,
+    split=None,
 ):
     """Load bank(s) into NumPy float32 arrays.
 
@@ -232,6 +234,8 @@ def load_rows_np(
 
             mode = _check_bank_mode(ref_net, p, d)
             n_rows = len(e)
+            if split is not None:
+                split.add(d, e, mode)
 
             if use_bank_targets:
                 if "tgt" not in d.files:
@@ -244,6 +248,7 @@ def load_rows_np(
                         )
                     if not np.isfinite(t).all():
                         raise SystemExit(f"{p}: non-finite values in 'tgt'")
+                    audit.check_targets(t, ref_net.output_mode)
                     t = np.clip(t, 0.0, 1.0)
                 else:
                     if t.ndim == 2 and t.shape == (n_rows, 1):
@@ -254,6 +259,11 @@ def load_rows_np(
                         )
                     if not np.isfinite(t).all():
                         raise SystemExit(f"{p}: non-finite values in 'tgt'")
+                    audit.check_targets(t, ref_net.output_mode)
+                if split is not None and split.manifest:
+                    if (str(d.get("perspective", "")) != "on-roll"
+                            or str(d.get("unit", "")) != ref_net.output_mode):
+                        raise ValueError("Frozen targets require on-roll perspective and matching unit")
                 tgts.append(t)
 
             if not no_weights and "w" in d.files:
@@ -361,7 +371,7 @@ def main(argv=None, *, _interrupt_guard=None):
                          "else disabled; 0 disables)")
     ap.add_argument("--batch", type=int, default=2048)
     ap.add_argument("--val-frac", type=float, default=0.02,
-                    help="held-out fraction for the validation report; 0 = none")
+                    help="validation game fraction (legacy banks use rows). Any positive value uses the full frozen validation split. Zero disables validation")
     ap.add_argument("--device", default=None,
                     help="default: cuda if available, else cpu; pass 'mlx' for Apple Silicon MLX GPU")
     ap.add_argument("--amp-bf16", action="store_true",
@@ -381,6 +391,9 @@ def main(argv=None, *, _interrupt_guard=None):
     ap.add_argument("--metrics-log", default=None,
                     help="Path to write JSONL telemetry (or set BG_METRICS_LOG)")
     ap.add_argument("--out", required=True)
+    from tools.bank_split import BankSplit, read_split, split_arguments
+    split_arguments(ap)
+    ap.add_argument("--coverage-plan", help="JSON file of frozen model scope and minimum support")
     a = ap.parse_args(argv)
 
     if a.epochs < 1 or a.batch < 1:
@@ -472,22 +485,61 @@ def main(argv=None, *, _interrupt_guard=None):
             flush=True,
         )
 
+    split = BankSplit(read_split(a))
     X_np, Y_np, W_np, rows_md5 = load_rows_np(
+        # Grouping is global, including games duplicated across banks.
         a.rows,
         ref_net,
         use_bank_targets=a.use_bank_targets,
         use_weights=a.use_weights,
         no_weights=a.no_weights,
+        split=split,
     )
     use_w = W_np is not None
-    n = len(X_np)
+    vi_np, ti_np, split_report = split.indices(X_np, a.val_frac, a.seed)
+    plan = None
+    if a.coverage_plan:
+        with open(a.coverage_plan) as stream:
+            plan = json.load(stream)
+        if not isinstance(plan, dict):
+            raise ValueError("Missing coverage plan")
+    split_report["coverage"] = audit.preflight(split, X_np, ti_np, vi_np, W_np, plan)
+    split.check_lineage(split_report, a, resume_state, stu, teacher, vi_np)
+    diagnostic = split_report["status"] in ("unvalidated-legacy", "unverified-warm-start")
+    score_name = "unvalidated_loss" if diagnostic else "val_loss"
 
-    rng = np.random.default_rng(a.seed)
-    perm_np = rng.permutation(n)
-    nv = int(a.val_frac * n)
-    vi_np, ti_np = perm_np[:nv], perm_np[nv:]
-    if len(ti_np) == 0:
-        raise SystemExit("no training rows left after the validation split")
+    def score_metrics(loss, mae):
+        # The dashboard treats val_loss as independent validation.
+        if diagnostic:
+            return dict(diagnostic_loss=float(loss), diagnostic_mae=float(mae))
+        return dict(val_loss=float(loss), val_mae=float(mae))
+
+    teacher_md5 = _md5(a.teacher) if a.teacher else None
+    identity = hashlib.sha256()
+    for array in (X_np, Y_np, W_np, ti_np, vi_np):
+        if array is not None:
+            identity.update(str((array.shape, array.dtype)).encode())
+            identity.update(memoryview(np.ascontiguousarray(array)).cast("B"))
+    identity.update(json.dumps([split_report, rows_md5, a.seed,
+                                teacher_md5 if not a.use_bank_targets else None],
+                               sort_keys=True).encode())
+    split_report["bank_sha256"] = identity.hexdigest()
+    print("split   ", json.dumps(split_report, sort_keys=True), flush=True)
+    if resume_state is not None and (resume_state.get("tool") != "distill" or
+            resume_state.get("train_params", {}).get("bank_split") != split_report):
+        raise ValueError("Distillation bank, split or teacher changed since the checkpoint")
+    nv = len(vi_np)
+    n = nv + len(ti_np)
+    if n != len(X_np):
+        # Drop exclusions before either labelling path sees them.
+        selected = np.concatenate((vi_np, ti_np))
+        X_np = X_np[selected]
+        if Y_np is not None:
+            Y_np = Y_np[selected]
+        if W_np is not None:
+            W_np = W_np[selected]
+        vi_np, ti_np = np.arange(nv), np.arange(nv, n)
+    del split
 
     t0 = time.perf_counter()
     X_tr_mx = Y_tr_mx = W_tr_mx = None
@@ -506,6 +558,7 @@ def main(argv=None, *, _interrupt_guard=None):
             Y_all_mx = mlx_teacher_labels(
                 teacher, X_all_mx, chunk_size=LABEL_CHUNK, return_mx=True,
             )
+            audit.check_targets(np.asarray(Y_all_mx), ref_net.output_mode, bounded=False)
         ti_mx = mx.array(np.ascontiguousarray(ti_np, dtype=np.int32))
         vi_mx = mx.array(np.ascontiguousarray(vi_np, dtype=np.int32))
         X_tr_mx = X_all_mx[ti_mx]
@@ -528,6 +581,7 @@ def main(argv=None, *, _interrupt_guard=None):
         X_for_lbl = torch.from_numpy(X_np).to(xdev)
         Y_t = teacher_labels(teacher, X_for_lbl, dev)
         Y_np = Y_t.detach().cpu().numpy()
+        audit.check_targets(Y_np, ref_net.output_mode, bounded=False)
         del X_for_lbl, Y_t
 
     lbl_src = "bank targets" if a.use_bank_targets else "teacher 0-ply"
@@ -552,6 +606,7 @@ def main(argv=None, *, _interrupt_guard=None):
         input_size=stu.input_size,
         encoder=stu.encoder_name,
         device=raw_dev,
+        bank_split=split_report,
         total_epochs=a.epochs,
         train_rows=int(len(ti_np)),
         val_rows=int(nv),
@@ -570,7 +625,6 @@ def main(argv=None, *, _interrupt_guard=None):
     )
 
     # Compute static input checkpoint MD5s once rather than on every autosave.
-    teacher_md5 = _md5(a.teacher) if a.teacher else None
     ref_ckpt_md5s = {
         k: _md5(getattr(a, k))
         for k in ("init_from", "resume")
@@ -582,6 +636,7 @@ def main(argv=None, *, _interrupt_guard=None):
             "argv": " ".join(["tools/distill.py", *args_list]),
             "rows": [os.path.basename(p) for p in a.rows],
             "rows_md5": rows_md5,
+            "bank_split": split_report,
             "n_rows": n,
             "n_train": int(len(ti_np)),
             "n_val": int(nv),
@@ -653,7 +708,7 @@ def main(argv=None, *, _interrupt_guard=None):
                 )
                 val0, mae0 = mlx_tr.evaluate(X_val_mx, Y_val_mx, W_val_mx, chunk_size=LABEL_CHUNK)
                 val, mae = val0, mae0
-                print(f"epoch {start_epoch:3d}/{a.epochs}  val_loss={val0:.5f}  mae={mae0:.1f} {unit}", flush=True)
+                print(f"epoch {start_epoch:3d}/{a.epochs}  {score_name}={val0:.5f}  mae={mae0:.1f} {unit}", flush=True)
                 t0_train = time.perf_counter()
                 last_autosave_t = t0_train
 
@@ -716,7 +771,7 @@ def main(argv=None, *, _interrupt_guard=None):
                     eta = el / ep * (a.epochs - ep)
                     print(
                         f"epoch {ep:3d}/{a.epochs}  lr={cur_lr:.2e}  train={train_loss:.5f}  "
-                        f"val_loss={val:.5f}  mae={mae:.1f} {unit}  {el:.1f}s "
+                        f"{score_name}={val:.5f}  mae={mae:.1f} {unit}  {el:.1f}s "
                         f"(eta {eta:.0f}s)",
                         flush=True,
                     )
@@ -724,8 +779,7 @@ def main(argv=None, *, _interrupt_guard=None):
                         epoch=ep,
                         total_epochs=a.epochs,
                         loss=float(train_loss),
-                        val_loss=float(val),
-                        val_mae=float(mae),
+                        **score_metrics(val, mae),
                         val_mae_unit=unit,
                         lr=float(cur_lr),
                         elapsed_s=round(el, 3),
@@ -822,7 +876,7 @@ def main(argv=None, *, _interrupt_guard=None):
                 lr = _lr_at_step(a.lr, a.end_lr, step, total, a.lr_schedule)
                 val0, mae0 = evaluate()
                 val, mae = val0, mae0
-                print(f"epoch {start_epoch:3d}/{a.epochs}  val_loss={val0:.5f}  mae={mae0:.1f} {unit}", flush=True)
+                print(f"epoch {start_epoch:3d}/{a.epochs}  {score_name}={val0:.5f}  mae={mae0:.1f} {unit}", flush=True)
                 t0_train = time.perf_counter()
                 last_autosave_t = t0_train
 
@@ -895,7 +949,7 @@ def main(argv=None, *, _interrupt_guard=None):
                     eta = el / ep * (a.epochs - ep)
                     print(
                         f"epoch {ep:3d}/{a.epochs}  lr={lr:.2e}  train={train_loss:.5f}  "
-                        f"val_loss={val:.5f}  mae={mae:.1f} {unit}  {el:.1f}s "
+                        f"{score_name}={val:.5f}  mae={mae:.1f} {unit}  {el:.1f}s "
                         f"(eta {eta:.0f}s)",
                         flush=True,
                     )
@@ -903,8 +957,7 @@ def main(argv=None, *, _interrupt_guard=None):
                         epoch=ep,
                         total_epochs=a.epochs,
                         loss=float(train_loss),
-                        val_loss=float(val),
-                        val_mae=float(mae),
+                        **score_metrics(val, mae),
                         val_mae_unit=unit,
                         lr=float(lr),
                         elapsed_s=round(el, 3),
@@ -957,6 +1010,7 @@ def main(argv=None, *, _interrupt_guard=None):
             )
             return {
                 "interrupted": True,
+                "bank_split": split_report,
                 "epoch_done": last_ep_done,
                 "val_loss0": val0,
                 "val_mae0": mae0,
@@ -975,14 +1029,13 @@ def main(argv=None, *, _interrupt_guard=None):
             remove_resume_state(resume_state_src)
         if final_out != a.out:
             print(f"NOTE: {a.out} appeared during training -- saved to {final_out} instead (never overwrite).")
-        print(f"saved    {final_out}  val_loss={val:.5f}  mae={mae:.1f} {unit}")
+        print(f"saved    {final_out}  {score_name}={val:.5f}  mae={mae:.1f} {unit}")
         mlog.checkpoint(path=final_out, epoch=a.epochs, kind="final")
         mlog.run_end(
             status="ok",
             elapsed_s=round(time.perf_counter() - t0_train, 3),
             epochs=a.epochs,
-            val_loss=val,
-            val_mae=mae,
+            **score_metrics(val, mae),
             final_checkpoint=final_out,
         )
         return {
@@ -991,6 +1044,7 @@ def main(argv=None, *, _interrupt_guard=None):
             "val_loss": val,
             "val_mae": mae,
             "saved_path": final_out,
+            "bank_split": split_report,
         }
     except BaseException as e:
         mlog.run_end(
