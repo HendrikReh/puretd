@@ -87,6 +87,14 @@ cargo fmt --manifest-path rust/puretd-py/Cargo.toml -- --check
 
 - Optional localized PyO3 harness (`puretd_rs` for `play_models.py --rust-api` and `variance.py --backend rust`): `(cd rust/puretd-py && maturin develop --release)`.
 
+### Local verification
+
+Start with `.venv/bin/python tools/verify_local.py` for quick synthetic checks.
+Use `standard` for the wider routine selection including Markdown rendering.
+Follow the [verification guide](docs/testing-guide.md#1-quick-verification-matrix)
+for `integration`, `performance` and `release`. They require a matching suite
+reservation. Preview a profile with `--dry-run` before reserving the Mac.
+
 ### Python Tests
 
 ```bash

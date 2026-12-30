@@ -18,7 +18,62 @@ This guide is for **testers, QA engineers, and benchmark engineers** verifying P
 
 ## 1. Quick Verification Matrix
 
-Run the tier matching the scope of your change:
+Run `.venv/bin/python tools/verify_local.py` from the checkout root to start with **quick**. The runner uses that interpreter, runs commands from its own checkout and keeps Cargo output in `rust/target`. It never installs dependencies. See [Getting Started](getting-started.md) for the native Apple Silicon setup. Install `markdown-it-py` in the same environment for standard and higher test profiles.
+
+| Profile | Checks | Preparation |
+| --- | --- | --- |
+| `quick` (default) | Runner, game modes, checkpoint protection, synthetic game partitions, bank membership and interrupted distillation | Python, NumPy, PyTorch, pytest and Xcode Command Line Tools |
+| `standard` | Quick plus model and trainer tests, split and queue fixtures, Python collector preflight and Markdown rendering | Add `markdown-it-py` |
+| `integration` | Rebuild both C engines plus NEON, Accelerate and reference backends. Run the expanded Python selection with slow tests, native collectors, MLX parity, Control Room and checkpoint recovery | Reserve the Mac. Install MLX and populate the local Cargo cache first |
+| `performance` | Run Rust 2-ply latency tests serially and the `bench_2ply` fixed-pool benchmark | Separate idle M4 Pro reservation, exported networks and bearoff table |
+| `release` | Integration plus workspace and PyO3 formatting, frozen Rust workspace tests and a strict handbook build | Reserve the Mac. Prepare the exports, bearoff table, rustfmt and docs environment first |
+
+Quick and standard use synthetic fixtures and require no live reservation, protected games or downloads. Importing the move generator can build a missing or stale local C library. Standard tests the reservation CLI against a disposable home directory. Integration exercises interruption, resume, stale banks, native evaluation and dashboard failure handling in separate tests. These checks do not qualify a model for promotion.
+
+```sh
+.venv/bin/python tools/verify_local.py
+.venv/bin/python tools/verify_local.py standard
+.venv/bin/python tools/verify_local.py release --dry-run
+```
+
+Use `--dry-run` with any profile to inspect commands without executing them, checking a reservation or writing a report. A real run stops at the first failed step. An empty pytest run or skipped required tests fail the profile. The quick and standard selections omit long tests. Existing direct pytest commands retain their own selection and skip behavior.
+
+### Reserved runs
+
+Follow the [shared Mac reservation procedure](https://github.com/HendrikReh/puretd/blob/main/experiments/suite/README.md#reserve-the-mac). Prepare a nonempty plan with the inputs, budget and stopping rule. Use a fresh run ID and report path per attempt. The example uses an existing plan and a shell variable for each identifier.
+
+```sh
+export SUITE_PURETD="$PWD"
+mkdir -p logs/verify
+python3 tools/suite_queue.py status
+python3 tools/suite_queue.py reserve "$RUN_ID" --owner "$OWNER" --plan "$PLAN"
+```
+
+After a successful reservation, run one profile. The runner checks the active run ID, owner and plan digest before starting each step. A shared lock prevents concurrent reserved verification runs across worktrees. It leaves the reservation with the operator for review and cleanup.
+
+```sh
+.venv/bin/python tools/verify_local.py integration --run-id "$RUN_ID" --owner "$OWNER" \
+  --report "logs/verify/$RUN_ID.json"
+```
+
+For **performance**, prepare all networks and the bearoff table in the benchmark checkout using the build commands below before the idle reservation. Use `performance` in place of `integration`. Keep the console output for timings. A successful exit confirms that the benchmark ran. Compare measurements separately under matching conditions.
+
+For **release**, use a clean checkout at the candidate commit. Follow the build commands below to prepare all exports and the bearoff table in that checkout. Install `requirements-docs.txt` into `.venv-docs` or set `PURETD_DOCS_PYTHON` to an existing docs interpreter with `zensical` alongside it. Use `release` in place of `integration`. The profile excludes idle-only latency tests and includes production cube parity. It checks local files and does not publish, install bindings, run latency measurements or change production assets.
+
+### Evidence and recovery
+
+`--report` is optional for every profile. Its parent directory must exist. The runner creates a new JSON file and refuses to replace an existing one. Keep the report, console log, source revision, plan and any interrupted checkpoint or sidecar together outside Git. A missing, empty or interrupted report leaves verification incomplete. Inspect the first failed step, fix its cause and repeat the profile with a fresh report. See [training recovery](training-guide.md#6-pausing-and-resuming-training) for resume instructions.
+
+Once all workers stop, review the outcome and finish the reservation. Use `stop` for failures or interruptions and `continue` for successful verification. If the process could not write a report, provide a nonempty failure report describing the last completed step.
+
+```sh
+python3 tools/suite_queue.py finish "$RUN_ID" --owner "$OWNER" --decision "$DECISION" \
+  --report "logs/verify/$RUN_ID.json"
+```
+
+### Direct checks
+
+Use the underlying commands to investigate individual failures.
 
 | Scope | Command | Typical Runtime (M4 Pro) |
 |---|---|---:|

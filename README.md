@@ -56,6 +56,10 @@ uv pip install --python .venv/bin/python numpy pytest torch mlx
 bash c_api/build.sh neon cblas ref
 ```
 
+Run `.venv/bin/python tools/verify_local.py` for a quick synthetic check.
+The [verification guide](docs/testing-guide.md#1-quick-verification-matrix) covers
+standard, integration, performance and release checks.
+
 [Play 500 paired-dice games](docs/getting-started.md#3-smoke-test-play--your-first-2-minute-training-run)
 to check the setup, or follow the same guide to train a small network at
 double match point, where winning the game wins the match.
