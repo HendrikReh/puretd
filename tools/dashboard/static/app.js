@@ -259,8 +259,17 @@
   // API
   // ==========================================================================
 
+  function lockDashboard() {
+    state.sse?.close();
+    const message = document.createElement("p");
+    message.className = "notice notice-bad";
+    message.textContent = "Session unavailable. Open the private link from the current Control Room terminal or restart with --open.";
+    document.body.replaceChildren(message);
+  }
+
   async function get(url) {
     const res = await fetch(url, { headers: { Accept: "application/json" } });
+    if (res.status === 401) location.reload();
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));
       throw new Error(body.error || `The server answered ${res.status} for ${url}`);
@@ -270,6 +279,7 @@
 
   async function post(url, body = {}) {
     const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    if (res.status === 401) location.reload();
     const data = await res.json().catch(() => ({ ok: false, error: `The server answered ${res.status}` }));
     if (!res.ok && data.ok !== false) return { ...data, ok: false, error: data.error || `The server answered ${res.status}` };
     return data;
@@ -1890,9 +1900,12 @@
       state.retryMs = 1500;
       live();
     };
-    es.onerror = () => {
+    es.onerror = async () => {
       setConnection("bad", "Disconnected, retrying");
       es.close();
+      // EventSource hides HTTP status codes. Check for a restart before retrying.
+      const session = await fetch("/api/session").catch(() => null);
+      if (session?.status === 401) return location.reload();
       setTimeout(connect, state.retryMs);
       state.retryMs = Math.min(10000, state.retryMs * 1.5);
     };
@@ -2173,11 +2186,34 @@
     });
   }
 
-  wire();
-  route();
-  refresh();
-  connect();
-  const recheckReservation = () => !document.hidden && ["overview", "new"].includes(state.view) && loadReservation();
-  document.addEventListener("visibilitychange", recheckReservation);
-  setInterval(recheckReservation, 30000);
+  async function start() {
+    const key = location.hash.match(/^#session=([A-Za-z0-9_-]+)$/);
+    if (key) history.replaceState(null, "", location.pathname);
+    try {
+      const res = await fetch("/api/session", key ? {
+        method: "POST",
+        headers: { Authorization: `Bearer ${key[1]}`, "Content-Type": "application/json" },
+        body: "{}",
+      } : {});
+      if (!res.ok) return lockDashboard();
+    } catch {
+      return lockDashboard();
+    }
+    wire();
+    route();
+    refresh();
+    connect();
+    const recheckReservation = () => !document.hidden && ["overview", "new"].includes(state.view) && loadReservation();
+    document.addEventListener("visibilitychange", recheckReservation);
+    setInterval(recheckReservation, 30000);
+  }
+
+  // Opening a fresh link in this tab may change only the fragment.
+  window.addEventListener("hashchange", (event) => {
+    if (location.hash.startsWith("#session=")) {
+      event.stopImmediatePropagation();
+      location.reload();
+    }
+  }, true);
+  start();
 })();

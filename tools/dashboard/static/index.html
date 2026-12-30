@@ -7,13 +7,7 @@
   <title>PureTD Control Room</title>
   <link rel="icon" type="image/svg+xml" href="/static/logo.svg" />
   <link rel="stylesheet" href="/static/styles.css" />
-  <script>
-    // Apply a saved theme before first paint. Without one, the page follows macOS.
-    try {
-      const saved = localStorage.getItem("puretd-theme");
-      if (saved === "light" || saved === "dark") document.documentElement.dataset.theme = saved;
-    } catch {}
-  </script>
+  <script src="/static/theme.js"></script>
 </head>
 <body>
   <a class="skip-link" href="#main" data-action="skip">Skip to content</a>

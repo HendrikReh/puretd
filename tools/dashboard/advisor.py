@@ -11,9 +11,11 @@ import math
 import os
 from pathlib import Path
 import re
+import shlex
 import statistics
 from typing import Any
 
+from .paths import confined
 from .registry import compute_l2_footprint, recommended_collect_workers
 
 
@@ -173,14 +175,14 @@ def calculate_power(payload: dict[str, Any]) -> dict[str, Any]:
     neon_workers = _default_neon_workers()
     cmd_neon = (
         f".venv/bin/python experiments/head_to_head/variance.py --backend neon --single-pass "
-        f"--game-mode {game_mode} --side1 {side1} --side2 {side2} "
-        f"--reference {reference} --pairs {pairs} --workers {neon_workers}"
+        f"--game-mode {game_mode} --side1 {shlex.quote(side1)} --side2 {shlex.quote(side2)} "
+        f"--reference {shlex.quote(reference)} --pairs {pairs} --workers {neon_workers}"
     ) if neon_pps > 0 else None
 
     cmd_rust = (
         f"rust/puretd-py/.venv/bin/python experiments/head_to_head/variance.py --backend rust --single-pass "
-        f"--game-mode {game_mode} --side1 {side1} --side2 {side2}{ply_flags} "
-        f"--reference {reference} --pairs {pairs} --workers 10 --rust-threads 1 --rust-cache-mb 16"
+        f"--game-mode {game_mode} --side1 {shlex.quote(side1)} --side2 {shlex.quote(side2)}{ply_flags} "
+        f"--reference {shlex.quote(reference)} --pairs {pairs} --workers 10 --rust-threads 1 --rust-cache-mb 16"
     )
 
     composer_neon = (
@@ -247,11 +249,13 @@ GUARDRAILS: list[str] = [
 def _detect_swa_groups(repo_root: Path) -> list[dict[str, Any]]:
     """Find periodic checkpoint clusters (`*_ep<N>.pt`) in `working_models/` eligible for tail-5 SWA."""
     wm = repo_root / "working_models"
-    if not wm.is_dir():
+    if not confined(repo_root, wm) or not wm.is_dir():
         return []
     groups: dict[str, list[tuple[int, str]]] = {}
     pat = re.compile(r"^(.+)_ep(\d+)\.pt$")
     for p in sorted(wm.glob("*_ep*.pt")):
+        if not confined(repo_root, p) or not p.is_file():
+            continue
         m = pat.match(p.name)
         if not m:
             continue
@@ -262,7 +266,7 @@ def _detect_swa_groups(repo_root: Path) -> list[dict[str, Any]]:
         if len(entries) < 2:
             continue
         swa_out = wm / f"{stem}_swa.pt"
-        if swa_out.exists():
+        if not confined(repo_root, swa_out) or swa_out.exists():
             continue
         entries.sort(key=lambda x: x[0])
         tail = [path for _, path in entries[-5:]]

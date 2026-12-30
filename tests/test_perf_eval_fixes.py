@@ -439,7 +439,7 @@ def test_dashboard_allowed_env_keys_and_veclib_injection():
     }
     assert expected_new <= ALLOWED_ENV_KEYS
 
-    est = estimate_job(ROOT, {
+    payload = {
         "tool": "train_batch",
         "game_mode": "cubeful-money",
         "hidden": [512, 512, 256, 256],
@@ -452,7 +452,11 @@ def test_dashboard_allowed_env_keys_and_veclib_injection():
             "RAYON_NUM_THREADS": "10",
             "DISALLOWED_KEY": "evil",
         },
-    })
+    }
+    rejected = estimate_job(ROOT, payload)
+    assert not rejected["ok"] and not rejected["argv"] and not rejected["env"]
+    del payload["env_overrides"]["DISALLOWED_KEY"]
+    est = estimate_job(ROOT, payload)
     assert est["ok"] is True
     assert est["env"]["VECLIB_MAXIMUM_THREADS"] == "1"
     assert est["env"]["BG_ROUND_TIMING"] == "1"
