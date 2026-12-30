@@ -292,12 +292,12 @@ def eval_vs_random(agent, n_games: int = 200, seed: int = 99) -> float:
     return wins / n_games
 
 
-def add_common_args(parser: argparse.ArgumentParser) -> None:
+def add_common_args(parser: argparse.ArgumentParser, *, require_schedule=True) -> None:
     """Flags shared by train_online.py and train_batch.py."""
     g_arch = parser.add_argument_group("network / game")
     g_arch.add_argument("--game-mode",
                         choices=["dmp", "cubeless-money", "cubeful-money"],
-                        required=True,
+                        required=require_schedule,
                         help="Game type: dmp (single game DMP), "
                              "cubeless-money (money play, no cube), or "
                              "cubeful-money (money play with doubling cube).")
@@ -316,7 +316,7 @@ def add_common_args(parser: argparse.ArgumentParser) -> None:
     g_arch.add_argument("--encoder", default="perspective196")
 
     g_train = parser.add_argument_group("training")
-    g_train.add_argument("--num-episodes", type=int, required=True,
+    g_train.add_argument("--num-episodes", type=int, required=require_schedule,
                          help="Number of self-play episodes to train for.")
     g_train.add_argument("--seed", type=int, default=None,
                          help="Seed for the game RNG (dice rolls, opening, shuffling).")

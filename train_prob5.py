@@ -30,7 +30,6 @@ Usage mirrors ``train_batch.py``::
 
 import argparse
 import atexit
-import math
 import multiprocessing as mp
 import os
 import random
@@ -75,11 +74,10 @@ set_macos_qos_user_interactive()
 from puretd.training.train_cli import parse_hidden_sizes, resolve_save_path
 from puretd.training.pool_guard import (PoolWatch, WorkerDied, announce_restart,
                         max_pool_restarts, shutdown_pool, GuardedPool)
+from puretd.training.resume import load_td_checkpoint, parse_td_args, td_progress
 from tools.metrics_log import (
-    InterruptGuard, MetricsLogger, apply_torch_optimizer_state,
-    build_network_from_meta, build_resume_payload, extract_torch_optimizer_state,
-    load_resume_state, remove_resume_state, resume_sidecar_path,
-    save_resume_state, validate_resume_model_meta,
+    InterruptGuard, MetricsLogger, build_network_from_meta, remove_resume_state,
+    apply_torch_optimizer_state, extract_torch_optimizer_state,
 )
 
 try:
@@ -1168,6 +1166,9 @@ def train(
     BG_ROUND_PHASES=1 one dict of phase seconds per round
     ("round_phases").
     """
+    episodes_played, start_round_idx, num_rounds = td_progress(
+        resume_state, num_episodes, episodes_per_round,
+    )
     if epochs_per_round < 1:
         raise ValueError(f"epochs_per_round must be >= 1 (got {epochs_per_round!r})")
     if replay_rounds < 1:
@@ -1604,14 +1605,9 @@ def train(
     restart_limit = max_pool_restarts()
 
     rng = random.Random(seed)
-    num_rounds = math.ceil(num_episodes / episodes_per_round)
-    start_round_idx = 0
-    episodes_played = 0
     prior_elapsed_s = 0.0
     if resume_state is not None:
         _rsched = resume_state.get("schedule") or {}
-        start_round_idx = int(_rsched.get("round_idx", 0))
-        episodes_played = int(_rsched.get("episodes_done", 0))
         prior_elapsed_s = float(_rsched.get("elapsed_s", 0.0))
     t0_all = time.time()
 
@@ -2735,6 +2731,8 @@ def train(
             )
         return
 
+    if episodes_played != num_episodes:
+        raise RuntimeError(f"Incomplete training: {episodes_played}/{num_episodes} episodes")
     final_path = None
     if save_path:
         # Same never-overwrite rule as the periodic checkpoints.
@@ -2753,7 +2751,8 @@ def train(
                 kind="final",
             )
 
-    gps = num_episodes / elapsed if elapsed > 0 else 0.0
+    resumed = resume_state["schedule"]["episodes_done"] if resume_state else 0
+    gps = (episodes_played - resumed) / elapsed if elapsed > 0 else 0.0
     print(f"Done in {elapsed:.1f}s ({gps:.1f} ep/s)")
     if metrics_logger is not None:
         metrics_logger.run_end(
@@ -3253,7 +3252,7 @@ def main():
                       help="Time-based autosave interval in minutes when --save "
                            "is set (writes checkpoint + .resume.pt sidecar; 0 disables).")
     g_io.add_argument("--resume-state", default=None, metavar="PATH",
-                      help="Resume weights, Adam optimizer state, and exact LR/episode "
+                      help="Restore weights, optimizer state and the learning-rate and episode "
                            "schedule from a .resume.pt sidecar.")
     g_io.add_argument("--auto-resume", action="store_true",
                       help="Automatically resume from <save>.resume.pt if it exists.")
@@ -3262,7 +3261,7 @@ def main():
                            "(or set BG_METRICS_LOG).")
 
     g_train = p.add_argument_group("training")
-    g_train.add_argument("--num-episodes", type=int, required=True)
+    g_train.add_argument("--num-episodes", type=int)
     g_train.add_argument("--lr", type=float, default=1e-3)
     g_train.add_argument("--end-lr", type=float, default=None,
                          help="Linear LR anneal from --lr down to --end-lr "
@@ -3414,7 +3413,8 @@ def main():
                               "one small CUDA context). Default: one per 16 "
                               "workers.")
 
-    args = p.parse_args()
+    args, explicit, resume_state, resume_state_src = parse_td_args(p, "train_prob5")
+
     configure_master_torch_threads(
         args.device, pipeline_collect=args.pipeline_collect, workers=args.workers,
     )
@@ -3431,14 +3431,23 @@ def main():
     if args.torch_seed is not None:
         torch.manual_seed(args.torch_seed)
 
-    if args.resume_state and not any((
+    if resume_state is not None and not any((
         args.resume, args.expand, args.expand_depth,
         args.warm_start_equity_trunk, args.hidden,
     )):
-        _pre_rs = load_resume_state(args.resume_state)
-        net = build_network_from_meta(_pre_rs["model_meta"])
+        net = build_network_from_meta(resume_state["model_meta"])
     else:
         net = _build_network(args)
+
+    save_path = None
+    if args.save:
+        save_path = resolve_save_path(
+            args.save, "cubeless-money", net.hidden_sizes,
+        )
+
+    save_path, sidecar_path, resume_state, resume_state_src = load_td_checkpoint(
+        args, explicit, "train_prob5", net, save_path, resume_state, resume_state_src,
+    )
 
     # The collector, once the network is built: whether the default C
     # collector applies depends on its encoder (a run it rules out gets
@@ -3475,44 +3484,15 @@ def main():
             or args.pipeline_collect or args.c_collect):
         reject_cuda_oneply(args)
 
-    save_path = None
-    if args.save:
-        save_path = resolve_save_path(
-            args.save, "cubeless-money", net.hidden_sizes,
-        )
-
-    sidecar_path = resume_sidecar_path(save_path) if save_path else None
-    resume_state = None
-    resume_state_src = None
-    if args.resume_state:
-        resume_state_src = args.resume_state
-    elif args.auto_resume and sidecar_path and os.path.isfile(sidecar_path):
-        resume_state_src = sidecar_path
-
-    if resume_state_src:
-        resume_state = load_resume_state(resume_state_src)
-        validate_resume_model_meta(net, resume_state, resume_state_src)
-        net.load_state_dict(resume_state["model_state_dict"])
-        if save_path is None:
-            saved_p = (resume_state.get("paths") or {}).get("save_path")
-            if saved_p:
-                save_path = saved_p
-                sidecar_path = resume_sidecar_path(save_path)
-            else:
-                sidecar_path = resume_state_src
-        _rs = resume_state.get("schedule") or {}
-        print(
-            f"Resumed from sidecar {resume_state_src}: "
-            f"episodes={_rs.get('episodes_done', 0)}/{args.num_episodes}, "
-            f"round={_rs.get('round_idx', 0)}, "
-            f"opt_step={(resume_state.get('optimizer_state') or {}).get('step', 0)}",
-            flush=True,
-        )
-
     train_params = {
         "game_mode": "cubeless-prob5",
         "encoder": net.encoder_name,
         "num_episodes": args.num_episodes,
+        "epochs_per_round": args.epochs_per_round,
+        "max_episode_plies": args.max_episode_plies,
+        "amp_bf16": args.amp_bf16,
+        "online_swa_tail": args.online_swa_tail,
+        "replay_rounds": args.replay_rounds,
         "lr": args.lr,
         "end_lr": args.end_lr,
         "grad_clip": args.grad_clip if args.grad_clip > 0 else None,

@@ -11,7 +11,7 @@ This guide explains how PureTD trains backgammon neural networks through self-pl
 3. [0-Ply vs. 1-Ply Bellman Backups](#3-0-ply-vs-1-ply-bellman-backups)
 4. [Recommended Local Run Templates (M4 Pro)](#4-recommended-local-run-templates-m4-pro)
 5. [CLI Flags & Safe Learning-Rate Reference](#5-cli-flags--safe-learning-rate-reference)
-6. [Bulletproof Interruptions & Exact One-Click Resume](#6-bulletproof-interruptions--exact-one-click-resume)
+6. [Pausing and resuming training](#6-pausing-and-resuming-training)
 7. [SWA Checkpoint Averaging (`average_checkpoints.py`)](#7-swa-checkpoint-averaging-average_checkpointspy)
 8. [Fast Position Collection & MLX Distillation](#8-fast-position-collection--mlx-distillation)
 9. [Advanced Environment Overrides & Glossary](#9-advanced-environment-overrides--glossary)
@@ -149,17 +149,27 @@ caffeinate -i env BG_ROUND_TIMING=1 BG_COLLECT_CHUNK_EPS=4 .venv/bin/python trai
 
 ---
 
-## 6. Bulletproof Interruptions & Exact One-Click Resume
+## 6. Pausing and resuming training
 
-Multi-day runs will be interrupted by macOS sleep, reboots, `Ctrl+C`, or clicking **Save and pause** in the dashboard. PureTD handles interruptions cleanly without losing Adam momentum or resetting your LR schedule:
+For self-play training, use `--save working_models/run.pt`. Press **Ctrl+C** or choose **Save and pause** in the [Control Room](dashboard.md) to finish the current round and save progress. Wait for the interruption message before closing the terminal.
 
-- **Pure `.pt` checkpoints + atomic `.resume.pt` sidecars:** Regular `.pt` files remain small and 100% compatible with `export_bgnv_stdlib.py` and upstream `load()`. Alongside `--save foo.pt`, PureTD atomically maintains `foo.pt.resume.pt` (via temp file + `os.replace`) storing:
-  - latest model weights,
-  - **exact Adam `m` / `v` / `step`** in a portable format (you can even resume a `--device mlx` run on `--device cpu` or vice versa),
-  - exact schedule progress (`episodes_done`, `total_episodes`, `lr`, `end_lr`, `warmup_cycles`, `elapsed_s`), and epoch shuffle state (in `distill.py`).
-- **Graceful `SIGINT` / `SIGTERM` flush:** Pressing `Ctrl+C` (or clicking **Save and pause** in the dashboard) finishes the current round/step, writes `<root>_interrupt_ep<N>.pt` and `<save>.resume.pt`, logs `status="interrupted"`, and exits cleanly with code `0`.
-- **Time-based safety net:** `--save-every-minutes 15` (enabled by default whenever `--save` is set; pass `0` to disable) ensures even a sudden power cut loses at most 15 minutes of work.
-- **Zero-friction resume:** Simply re-run the exact same command with `--auto-resume`, pass `--resume-state working_models/cf_5l_1ply.pt.resume.pt`, or click **Resume run** in the [Control Room Web App](dashboard.md). On normal completion, PureTD cleans up `.resume.pt` automatically and never overwrites an existing final `.pt` file.
+The trainer writes a regular weights checkpoint and a separate `.resume.pt` file with the model, optimizer and schedule. It replaces the recovery file atomically. With `--save`, the trainer checks the 15-minute autosave interval at round boundaries. A long round can extend that interval. Set `--save-every-minutes 0` to disable timed saves.
+
+### Continue a run
+
+Use the original trainer and the saved sidecar. For example, to continue a batch run on the CPU, run
+
+```sh
+.venv/bin/python train_batch.py --resume-state working_models/run.pt.resume.pt --device cpu --workers 1
+```
+
+For Prob5 use `train_prob5.py`. Alternatively, repeat the original command with `--auto-resume` and the same save destination. A directory destination needs enough architecture and mode information to locate its sidecar. If no sidecar exists, `--auto-resume` starts a new run.
+
+The saved episode total, round size, objective, optimizer and learning-rate schedule govern continuation. Conflicting explicit options fail before collection. For a different recipe use `--resume` with a regular weights checkpoint and a new output path. If an old sidecar lacks a round size, the trainers can infer it from completed full rounds before the final round. Ambiguous progress is rejected. Repeat any nondefault options absent from a legacy record.
+
+A successful restart processes only the remaining episodes, including a partial last round. The final speed covers episodes processed in this session. The trainer removes the sidecar after saving the completed model and chooses a new filename if the destination already exists.
+
+**Reproducibility limit.** Version 1 sidecars omit self-play random streams, replay history and online weight averaging state. Final weights can differ from an uninterrupted run.
 
 ---
 

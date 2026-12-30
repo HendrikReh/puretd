@@ -37,9 +37,9 @@ from puretd.training.train_cli import (
 from trainer import (DEFAULT_MAX_EPISODE_PLIES, CCollectUnavailable, Trainer,
                      _unique_ckpt_path, c_collect_fallbacks, c_collect_library,
                      configure_master_torch_threads, set_macos_qos_user_interactive)
+from puretd.training.resume import load_td_checkpoint, parse_td_args
 from tools.metrics_log import (
-    InterruptGuard, MetricsLogger, build_network_from_meta, load_resume_state,
-    remove_resume_state, resume_sidecar_path, validate_resume_model_meta,
+    InterruptGuard, MetricsLogger, build_network_from_meta, remove_resume_state,
 )
 set_macos_qos_user_interactive()
 
@@ -243,7 +243,7 @@ def main():
         description="Batch TD(0) self-play training for backgammon.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    add_common_args(parser)
+    add_common_args(parser, require_schedule=False)
     parser.set_defaults(hidden=None)
 
     g_opt = parser.add_argument_group("optimizer")
@@ -441,7 +441,7 @@ def main():
                          help="Time-based autosave interval in minutes when --save "
                               "is set (writes checkpoint + .resume.pt sidecar; 0 disables).")
     g_batch.add_argument("--resume-state", default=None, metavar="PATH",
-                         help="Resume weights, Adam optimizer state, and exact LR/episode "
+                         help="Restore weights, optimizer state and the learning-rate and episode "
                               "schedule from a .resume.pt sidecar.")
     g_batch.add_argument("--auto-resume", action="store_true",
                          help="Automatically resume from <save>.resume.pt if it exists.")
@@ -451,20 +451,12 @@ def main():
     parser.add_argument("--metrics-log", default=None,
                         help="Path to write JSONL training telemetry "
                              "(or set BG_METRICS_LOG).")
-    args = parser.parse_args()
-
-    # --oneply-acting implies --oneply. Normalize BEFORE the collector
-    # routing so both spellings route identically.
-    if args.oneply_acting:
-        args.oneply = True
+    args, explicit, resume_state, resume_state_src = parse_td_args(parser, "train_batch")
 
     if args.vectorized_shared_context and args.vectorized_per_worker_context:
         raise SystemExit(
             "ERROR: --vectorized-shared-context and "
             "--vectorized-per-worker-context are mutually exclusive")
-    if args.cube_plies and (not args.oneply or args.game_mode != "cubeful-money"):
-        raise SystemExit(
-            "ERROR: --cube-plies 1 requires --oneply and --game-mode cubeful-money")
     shared_ctx = (True if args.vectorized_shared_context
                   else False if args.vectorized_per_worker_context
                   else None)   # None -> gpu_context.VEC_SHARED_CONTEXT_DEFAULT
@@ -477,16 +469,28 @@ def main():
     if args.torch_seed is not None:
         torch.manual_seed(args.torch_seed)
 
-    if args.resume_state and args.hidden is None and not any((
+    if resume_state is not None and args.hidden is None and not any((
         args.resume, args.expand, args.expand_depth,
         args.warm_start_equity, args.warm_start_cubeful,
     )):
-        _pre_rs = load_resume_state(args.resume_state)
-        net = build_network_from_meta(_pre_rs["model_meta"])
+        net = build_network_from_meta(resume_state["model_meta"])
     else:
         if args.hidden is None:
             args.hidden = DEFAULT_HIDDEN
         net = build_network(args)
+
+    # Resolved once so checkpoints and the final save agree.
+    resolved_save = (
+        resolve_save_path(args.save, args.game_mode, net.hidden_sizes)
+        if args.save else None
+    )
+    resolved_save, sidecar_path, resume_state, resume_state_src = load_td_checkpoint(
+        args, explicit, "train_batch", net, resolved_save, resume_state, resume_state_src,
+    )
+
+    if args.cube_plies and (not args.oneply or args.game_mode != "cubeful-money"):
+        raise SystemExit(
+            "ERROR: --cube-plies 1 requires --oneply and --game-mode cubeful-money")
     agent_device = "cpu" if args.device == "mlx" else args.device
     agent = TDAgent(net, device=agent_device, oneply=args.oneply_acting,
                     boltzmann_temp=args.boltzmann_temp)
@@ -555,39 +559,6 @@ def main():
         f"(batch={args.batch_size}, ep/round={args.episodes_per_round}, "
         f"epochs/round={args.epochs_per_round})..."
     )
-    # Resolved once so checkpoints and the final save agree.
-    resolved_save = (
-        resolve_save_path(args.save, args.game_mode, net.hidden_sizes)
-        if args.save else None
-    )
-    sidecar_path = resume_sidecar_path(resolved_save) if resolved_save else None
-    resume_state = None
-    resume_state_src = None
-    if args.resume_state:
-        resume_state_src = args.resume_state
-    elif args.auto_resume and sidecar_path and os.path.isfile(sidecar_path):
-        resume_state_src = sidecar_path
-
-    if resume_state_src:
-        resume_state = load_resume_state(resume_state_src)
-        validate_resume_model_meta(net, resume_state, resume_state_src)
-        net.load_state_dict(resume_state["model_state_dict"])
-        if resolved_save is None:
-            saved_p = (resume_state.get("paths") or {}).get("save_path")
-            if saved_p:
-                resolved_save = saved_p
-                sidecar_path = resume_sidecar_path(resolved_save)
-            else:
-                sidecar_path = resume_state_src
-        _rs = resume_state.get("schedule") or {}
-        print(
-            f"Resumed from sidecar {resume_state_src}: "
-            f"episodes={_rs.get('episodes_done', 0)}/{args.num_episodes}, "
-            f"round={_rs.get('round_idx', 0)}, "
-            f"opt_step={(resume_state.get('optimizer_state') or {}).get('step', 0)}",
-            flush=True,
-        )
-
     if args.save_every > 0 and not resolved_save:
         raise ValueError("--save-every requires --save")
 
@@ -598,6 +569,13 @@ def main():
         "game_mode": args.game_mode,
         "encoder": net.encoder_name,
         "num_episodes": args.num_episodes,
+        "epochs_per_round": args.epochs_per_round,
+        "max_episode_plies": args.max_episode_plies,
+        "amp_bf16": args.amp_bf16,
+        "optimizer": args.optimizer,
+        "momentum": args.momentum,
+        "boltzmann_temp": args.boltzmann_temp,
+        "oneply_acting": args.oneply_acting,
         "lr": args.lr,
         "end_lr": args.end_lr,
         "grad_clip": args.grad_clip,
@@ -716,16 +694,24 @@ def main():
         mlog.close()
         return
 
-    eps_per_s = args.num_episodes / elapsed if elapsed > 0 else 0.0
+    completed = train_status["episodes_done"]
+    if completed != args.num_episodes:
+        error = f"Incomplete training: {completed}/{args.num_episodes} episodes"
+        mlog.run_end(status="error", episodes=completed, error=error)
+        mlog.close()
+        raise RuntimeError(error)
+    resumed = resume_state["schedule"]["episodes_done"] if resume_state else 0
+    eps_per_s = (completed - resumed) / elapsed if elapsed > 0 else 0.0
     total_batches = int(train_status.get("total_batches", len(losses)))
-    print(
-        f"Done in {elapsed:.1f}s ({eps_per_s:.1f} ep/s, "
-        f"{total_batches} batches)"
-    )
 
     if resolved_save:
         final_path = _unique_ckpt_path(resolved_save)
-        net.save(final_path, train_params=train_params)
+        try:
+            net.save(final_path, train_params=train_params)
+        except BaseException as exc:
+            mlog.run_end(status="error", episodes=completed, error=str(exc))
+            mlog.close()
+            raise
         if final_path != resolved_save:
             print(f"NOTE: {resolved_save} already exists -- final network "
                   f"saved to {final_path} instead (never overwrite).")
@@ -736,14 +722,19 @@ def main():
             remove_resume_state(resume_state_src)
         mlog.checkpoint(
             path=final_path,
-            episodes=args.num_episodes,
+            episodes=completed,
             kind="final",
         )
+
+    print(
+        f"Done in {elapsed:.1f}s ({eps_per_s:.1f} ep/s, "
+        f"{total_batches} batches)"
+    )
 
     mlog.run_end(
         status="ok",
         elapsed_s=round(elapsed, 3),
-        episodes=args.num_episodes,
+        episodes=completed,
         ep_per_sec=round(eps_per_s, 2),
         final_checkpoint=final_path,
     )

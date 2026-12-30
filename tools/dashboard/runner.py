@@ -421,9 +421,9 @@ def estimate_job(
         script = f"{tool}.py"
         argv = [py, str(repo_root / script)]
 
-        if tool == "train_batch":
+        if tool == "train_batch" and (not resume_state_path or payload.get("game_mode")):
             argv.extend(["--game-mode", game_mode])
-            if game_mode == "cubeful-money":
+            if game_mode == "cubeful-money" and not resume_state_path:
                 argv.append("--jacoby")
 
         if resume_state_path:
@@ -471,28 +471,31 @@ def estimate_job(
                 "fix": "Leave `boltzmann_temp = 0` for prob5 runs.",
             })
 
-        argv.extend([
-            "--num-episodes", str(episodes),
-            "--episodes-per-round", str(episodes_per_round),
-            "--batch-size", str(batch_size),
-            "--lr", f"{lr:g}",
-        ])
-        epochs_per_round = int(payload.get("epochs_per_round") or 1)
-        if tool == "train_batch" and epochs_per_round > 1:
-            argv.extend(["--epochs-per-round", str(epochs_per_round)])
-        if end_lr_f is not None:
-            argv.extend(["--end-lr", f"{end_lr_f:g}"])
-        if grad_clip > 0:
-            argv.extend(["--grad-clip", f"{grad_clip:g}"])
-        else:
-            warnings.append({
-                "code": "no_grad_clip",
-                "severity": "warning",
-                "message": "`--grad-clip` is disabled (`0`). Wide/1-ply runs risk occasional TD gradient spikes.",
-                "fix": "Set `--grad-clip 1.0` for stable convergence.",
-            })
-        if warmup_cycles > 0:
-            argv.extend(["--warmup-cycles", str(warmup_cycles)])
+        # Recovery uses the checkpoint recipe. UI estimates can
+        # contain defaults and clamped values from a different run.
+        if not resume_state_path:
+            argv.extend([
+                "--num-episodes", str(episodes),
+                "--episodes-per-round", str(episodes_per_round),
+                "--batch-size", str(batch_size),
+                "--lr", f"{lr:g}",
+            ])
+            epochs_per_round = int(payload.get("epochs_per_round") or 1)
+            if tool == "train_batch" and epochs_per_round > 1:
+                argv.extend(["--epochs-per-round", str(epochs_per_round)])
+            if end_lr_f is not None:
+                argv.extend(["--end-lr", f"{end_lr_f:g}"])
+            if grad_clip > 0:
+                argv.extend(["--grad-clip", f"{grad_clip:g}"])
+            else:
+                warnings.append({
+                    "code": "no_grad_clip",
+                    "severity": "warning",
+                    "message": "`--grad-clip` is disabled (`0`). Wide/1-ply runs risk occasional TD gradient spikes.",
+                    "fix": "Set `--grad-clip 1.0` for stable convergence.",
+                })
+            if warmup_cycles > 0:
+                argv.extend(["--warmup-cycles", str(warmup_cycles)])
         if save_every > 0:
             argv.extend(["--save-every", str(save_every)])
         argv.extend(["--workers", str(workers), "--device", device])
@@ -1861,6 +1864,9 @@ class JobManager:
         if resume_kind == "exact_state" and resume_state:
             payload["resume_state_path"] = resume_state
             payload.pop("expand", None)
+            if tool == "train_batch" and not orig_payload.get("game_mode"):
+                # An imported run need not have the default cubeful recipe.
+                payload.pop("game_mode", None)
         elif resume_kind == "partial_bank":
             for key in label_bank.RECIPE_KEYS:
                 payload.pop(key, None)

@@ -970,3 +970,192 @@ def test_distill_interrupt_and_exact_resume_matches_uninterrupted(tmp_path):
     )
     assert max_diff < 1e-6, f"resumed distill weights drifted from uninterrupted run by {max_diff}"
 
+
+def _resume_fixture(tmp_path, tool, done=20, total=60):
+    from tools.metrics_log import build_resume_payload, extract_torch_optimizer_state, save_resume_state
+
+    net = (ProbNetwork(hidden_sizes=[8]) if tool == "train_prob5" else
+           TDNetwork(hidden_sizes=[8], input_size=200, output_mode="equity",
+                     encoder_name="cubeful_perspective196"))
+    out = tmp_path / "model.pt"
+    side = Path(f"{out}.resume.pt")
+    log = tmp_path / "log.jsonl"
+    payload = build_resume_payload(
+        tool=tool, net=net,
+        optimizer_state=extract_torch_optimizer_state(torch.optim.Adam(net.parameters()), net),
+        schedule=dict(episodes_done=done, total_episodes=total, round_idx=(done + 1) // 2,
+                      episodes_per_round=2, lr=0.0007, seed=23, oneply=False, batch_size=32),
+        train_params=dict(game_mode="cubeless-prob5" if tool == "train_prob5" else "cubeful-money"),
+        paths=dict(save_path=str(out)),
+    )
+    save_resume_state(side, payload)
+    cmd = [sys.executable, f"{tool}.py", "--num-episodes", str(total), "--no-c-collect",
+           "--device", "cpu", "--metrics-log", str(log)]
+    if tool == "train_batch":
+        cmd.extend(["--game-mode", "cubeful-money"])
+    return cmd, out, side, log
+
+
+@pytest.mark.parametrize("tool", ["train_batch", "train_prob5"])
+@pytest.mark.parametrize("auto,total", [(False, 60), (True, 25)])
+def test_resume_restores_round_size_and_requires_completion(tmp_path, tool, auto, total):
+    cmd, out, side, log = _resume_fixture(tmp_path, tool, total=total)
+    if auto:
+        cmd.extend(["--save", str(out), "--auto-resume", "--hidden", "8"])
+        if tool == "train_batch":
+            cmd.extend(["--encoder", "perspective196", "--output-mode", "probability"])
+    else:
+        cmd.extend(["--resume-state", str(side)])
+    proc = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    records = _read_jsonl(log)
+    rounds = [r for r in records if r["event"] == "round"]
+    assert [r["episodes"] for r in rounds] == [*range(22, total, 2), total]
+    assert rounds[0]["lr"] == pytest.approx(0.0007)
+    assert records[-1]["status"] == "ok" and records[-1]["episodes"] == total
+    end = records[-1]
+    # The final rate uses process time. Bound both telemetry rounding errors.
+    assert end["ep_per_sec"] * end["elapsed_s"] == pytest.approx(
+        total - 20, abs=0.001 * end["ep_per_sec"] + 0.01 * end["elapsed_s"],
+    )
+    assert out.exists() and not side.exists()
+
+
+@pytest.mark.parametrize("tool", ["train_batch", "train_prob5"])
+def test_resume_conflicting_round_size_preserves_files(tmp_path, tool):
+    cmd, out, side, log = _resume_fixture(tmp_path, tool)
+    before = side.read_bytes()
+    out.write_bytes(b"existing model")
+    proc = subprocess.run([*cmd, "--resume-state", str(side), "--episodes-per-round=1000"],
+                          cwd=REPO, capture_output=True, text=True, timeout=30)
+    assert proc.returncode != 0 and "--episodes-per-round" in proc.stderr
+    assert side.read_bytes() == before and out.read_bytes() == b"existing model"
+    assert not log.exists()
+
+
+@pytest.mark.parametrize("done,start", [(-1, 0), (61, 31), (20, 9), (19, 10), (0, 1)])
+def test_resume_rejects_bad_progress(done, start):
+    from puretd.training.resume import td_progress
+    state = {"schedule": dict(episodes_done=done, round_idx=start, total_episodes=60,
+                              episodes_per_round=2)}
+    with pytest.raises(ValueError, match="progress"):
+        td_progress(state, 60, 2)
+
+
+def test_resume_progress_boundaries():
+    from puretd.training.resume import td_progress
+    for done, start in [(0, 0), (20, 10), (25, 13)]:
+        state = {"schedule": dict(episodes_done=done, round_idx=start, total_episodes=25,
+                                  episodes_per_round=2)}
+        assert td_progress(state, 25, 2) == (done, start, 13)
+
+
+@pytest.mark.parametrize("tool,flags,expected", [
+    ("train_batch", ["--optimizer", "sgd"], "--optimizer"),
+    ("train_batch", ["--game-mode", "dmp"], "--game-mode"),
+    ("train_batch", ["--lr", "0.001"], "--lr"),
+    ("train_prob5", ["--oneply"], "--oneply"),
+    ("train_prob5", ["--raw-logits"], "--raw-logits"),
+    ("train_batch", ["--resume", "other.pt"], "Conflicting initialization"),
+    ("train_prob5", ["--num-episodes", "70"], "--num-episodes"),
+])
+def test_resume_rejects_incompatible_recipe(tmp_path, monkeypatch, tool, flags, expected):
+    import train_batch
+    cmd, _, side, log = _resume_fixture(tmp_path, tool)
+    monkeypatch.setattr(sys, "argv", [*cmd[1:], "--resume-state", str(side), *flags])
+    with pytest.raises(ValueError, match=expected):
+        (train_batch if tool == "train_batch" else TP).main()
+    assert side.exists() and not log.exists()
+
+
+@pytest.mark.parametrize("tool", ["train_batch", "train_prob5"])
+def test_resume_save_failure_keeps_recovery_file(tmp_path, monkeypatch, tool, capsys):
+    import train_batch
+    cmd, out, side, log = _resume_fixture(tmp_path, tool, done=20, total=21)
+    before = side.read_bytes()
+    out.write_bytes(b"existing model")
+
+    def fail_save(*args, **kwargs):
+        raise OSError("simulated disk full")
+
+    monkeypatch.setattr(TDNetwork if tool == "train_batch" else ProbNetwork, "save", fail_save)
+    # Resume with only a sidecar, as in the dashboard's recovery command.
+    monkeypatch.setattr(sys, "argv", [cmd[1], "--resume-state", str(side), "--no-c-collect",
+                                     "--metrics-log", str(log)])
+    with pytest.raises(OSError, match="simulated disk full"):
+        (train_batch if tool == "train_batch" else TP).main()
+    assert out.read_bytes() == b"existing model" and side.read_bytes() == before
+    assert _read_jsonl(log)[-1]["status"] == "error"
+    assert "Done in " not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("tool", ["train_batch", "train_prob5"])
+@pytest.mark.parametrize("field,value", [("num_episodes", 60), ("episodes_per_round", 10)])
+def test_resume_rejects_contradictory_metadata(tmp_path, monkeypatch, tool, field, value):
+    import train_batch
+    from tools.metrics_log import load_resume_state, save_resume_state
+
+    cmd, out, side, log = _resume_fixture(tmp_path, tool, done=20, total=20)
+    state = load_resume_state(side)
+    state["train_params"][field] = value
+    save_resume_state(side, state)
+    monkeypatch.setattr(sys, "argv", [*cmd[1:], "--resume-state", str(side)])
+    with pytest.raises(ValueError, match=field):
+        (train_batch if tool == "train_batch" else TP).main()
+    assert side.is_file() and not out.exists() and not log.exists()
+
+
+def test_resume_rejects_ambiguous_legacy_schedule_and_wrong_trainer(tmp_path):
+    from argparse import Namespace
+    from puretd.training.resume import restore_td_args
+    from tools.metrics_log import load_resume_state, save_resume_state
+    _, _, side, _ = _resume_fixture(tmp_path, "train_batch", done=0)
+    state = load_resume_state(side)
+    del state["schedule"]["episodes_per_round"]
+    save_resume_state(side, state)
+    with pytest.raises(ValueError, match="legacy"):
+        restore_td_args(Namespace(), set(), "train_batch", side)
+    with pytest.raises(ValueError, match="belongs to"):
+        restore_td_args(Namespace(), set(), "train_prob5", side)
+
+
+@pytest.mark.parametrize("tool", ["train_batch", "train_prob5"])
+@pytest.mark.parametrize("corruption", ["missing_moment", "wrong_shape", "missing_lr", "bad_step"])
+def test_resume_invalid_optimizer_or_lr_fails_before_logging(tmp_path, monkeypatch, tool, corruption):
+    import train_batch
+    from tools.metrics_log import load_resume_state, save_resume_state
+
+    cmd, out, side, log = _resume_fixture(tmp_path, tool)
+    state = load_resume_state(side)
+    opt = state["optimizer_state"]
+    if corruption == "missing_lr":
+        state["schedule"]["lr"] = None
+    elif corruption == "bad_step":
+        opt["params"][0]["step"] = 1
+    elif corruption == "wrong_shape":
+        opt["params"][0]["m"] = torch.zeros(1)
+    else:
+        opt["step"] = 1
+        for param in opt["params"]:
+            param["step"] = 1
+    save_resume_state(side, state)
+    before = side.read_bytes()
+    monkeypatch.setattr(sys, "argv", [*cmd[1:], "--resume-state", str(side)])
+    with pytest.raises(ValueError, match="optimizer tensor|Adam step|learning rate"):
+        (train_batch if tool == "train_batch" else TP).main()
+    assert side.read_bytes() == before and not out.exists() and not log.exists()
+
+
+@pytest.mark.parametrize("tool", ["train_batch", "train_prob5"])
+def test_resume_existing_destination_sidecar_is_preserved(tmp_path, monkeypatch, tool):
+    import train_batch
+
+    cmd, _, side, log = _resume_fixture(tmp_path, tool)
+    destination = tmp_path / "other.pt"
+    other_side = Path(f"{destination}.resume.pt")
+    other_side.write_bytes(b"other run")
+    monkeypatch.setattr(sys, "argv", [*cmd[1:], "--resume-state", str(side), "--save", str(destination)])
+    with pytest.raises(ValueError, match="different recovery file"):
+        (train_batch if tool == "train_batch" else TP).main()
+    assert other_side.read_bytes() == b"other run"
+    assert side.exists() and not destination.exists() and not log.exists()
