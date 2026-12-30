@@ -57,7 +57,7 @@ def read_reservation() -> dict[str, Any]:
     try:
         active = suite_queue.status()["active"]
         if active is not None:
-            active = {key: active[key] for key in ("run_id", "owner", "started_utc")}
+            active = {key: active[key] for key in (*suite_queue.RESERVATION_KEYS, "started_utc")}
     except (OSError, sqlite3.Error, LookupError) as exc:
         return {"ok": False, "active": None, "error": str(exc)}
     return {"ok": True, "active": active}
@@ -396,10 +396,10 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/jobs/chain":
             steps = body.get("steps") if "steps" in body else body.get("chain")
-            if set(body) not in ({"steps"}, {"chain"}) or not isinstance(steps, list):
+            if (set(body) - {"reservation"}) not in ({"steps"}, {"chain"}) or not isinstance(steps, list):
                 self._send_json(400, {"ok": False, "error": "Expected 'steps' (or 'chain') list of job payloads"})
                 return
-            status, res = self.server.job_manager.start_chain(steps)
+            status, res = self.server.job_manager.start_chain(steps, reservation=body.get("reservation"))
             self._send_json(status, res)
             return
 
@@ -418,7 +418,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
 
         if path.startswith("/api/jobs/") and path.endswith("/resume"):
             run_id = path[len("/api/jobs/"):-len("/resume")].strip("/")
-            if set(body) - {"caffeinate", "save_every_minutes", "workers", "device", "allow_concurrent"}:
+            if set(body) - {"caffeinate", "save_every_minutes", "workers", "device", "allow_concurrent", "reservation"}:
                 raise RequestError(400, "Unknown resume option")
             status, res = self.server.job_manager.resume_job(run_id, overrides=body)
             self._send_json(status, res)

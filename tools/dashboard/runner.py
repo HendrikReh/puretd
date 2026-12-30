@@ -6,6 +6,7 @@ explicit allowlisted tool registry with validated arguments.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import datetime, timezone
 import json
 import math
@@ -22,6 +23,7 @@ import threading
 import time
 from typing import Any
 
+from .. import suite_queue
 from . import label_bank
 from .paths import OUTPUTS, confined, job_path, safe_run, valid_id
 from .advisor import POWER_PROFILES
@@ -165,7 +167,7 @@ _NUMBERS = frozenset("""
 _FIELDS = _SWITCHES.union(_NUMBERS, _CHOICES, label_bank.RECIPE_KEYS, """
     tool auto_eval_backend auto_eval_kinds auto_eval_ref auto_eval_side2
     bank_path ckpts depends_on env_overrides hidden post_checkpoint_eval reference
-    resumed_from resume_state_path run_id side1 side2 stage_id teacher_ckpt
+    reservation resumed_from resume_state_path run_id side1 side2 stage_id teacher_ckpt
 """.split())
 
 
@@ -286,7 +288,7 @@ def estimate_job(
     elif option_error:
         errors.append({"code": "invalid_option", "message": option_error})
     else:
-        _, eval_error = _parse_post_checkpoint_eval(payload, repo_root, tool)
+        eval_config, eval_error = _parse_post_checkpoint_eval(payload, repo_root, tool)
         if eval_error:
             errors.append({"code": "invalid_option", "message": eval_error})
     if errors:
@@ -888,6 +890,7 @@ def estimate_job(
         "warnings": warnings,
         "errors": errors,
         "resources": sorted(_job_resource_classes(tool, argv)),
+        "requires_reservation": tool in HEAVY_TOOLS or eval_config is not None,
         "auto_resume": auto_resume,
         "save_every_minutes": save_every_minutes,
     }
@@ -1031,6 +1034,23 @@ def _parse_post_checkpoint_eval(
     }, None
 
 
+def _reservation_failure(exc):
+    return (503 if exc.unavailable else 409), {
+        "ok": False,
+        "error": str(exc),
+        "code": "reservation_unavailable" if exc.unavailable else "reservation_required",
+    }
+
+
+def _preflight_reservation(reservation):
+    """Reject invalid submissions before enqueueing or starting any step of a chain."""
+    try:
+        with suite_queue.launch_guard(reservation):
+            return None
+    except suite_queue.ReservationError as exc:
+        return _reservation_failure(exc)
+
+
 class JobManager:
     """Manages allowlisted background jobs with resource-aware concurrency, DAG chaining, and SSE streaming."""
 
@@ -1143,6 +1163,10 @@ class JobManager:
         if not safe_run(self.repo_root, dep_id):
             return "missing", None
         dep = self._jobs.get(dep_id)
+        # A provisional immediate start may still fail its launch check. It has
+        # no durable job record to notify dependants until the worker exists.
+        if dep and dep.get("status") == "starting" and not dep.get("queued_at"):
+            return "missing", None
         if dep_id in self._resuming:
             return "pending", dep
         if dep is None:
@@ -1245,6 +1269,10 @@ class JobManager:
 
         # If parent jobs are still pending, enqueue cleanly (strict_inputs deferred until parent succeeds)
         if has_pending_deps:
+            if est_soft["requires_reservation"]:
+                failure = _preflight_reservation(payload.get("reservation"))
+                if failure:
+                    return failure
             queued_iso = datetime.now(timezone.utc).isoformat()
             meta = {
                 "run_id": safe_rid,
@@ -1279,6 +1307,8 @@ class JobManager:
                 "original_payload": dict(payload),
             }
             with self._lock:
+                if safe_rid in self._jobs:
+                    return 409, {"ok": False, "error": "Job ID already claimed. Retry the request."}
                 # A resume can replace a parent while command estimation is in progress.
                 dep_ids = list(dict.fromkeys(self._replacement_run_id_locked(dep) for dep in dep_ids))
                 meta["depends_on"] = dep_ids
@@ -1354,6 +1384,8 @@ class JobManager:
 
         # Re-check under lock and reserve resource slot before spawning
         with self._lock:
+            if safe_rid in self._jobs:
+                return 409, {"ok": False, "error": "Job ID already claimed. Retry the request."}
             if not allow_concurrent:
                 conflict = self._find_resource_conflict_locked(req_resources)
                 if conflict is not None:
@@ -1406,10 +1438,6 @@ class JobManager:
         queued_at: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
         run_dir = self.repo_root / "runs" / safe_rid
-        if not safe_run(self.repo_root, safe_rid):
-            return 400, {"ok": False, "error": "Invalid run directory"}
-        run_dir.mkdir(parents=True, exist_ok=True)
-        (self.repo_root / "working_models").mkdir(parents=True, exist_ok=True)
         metrics_abs = self.repo_root / metrics_rel
         log_abs = run_dir / "stdout.log"
 
@@ -1438,20 +1466,34 @@ class JobManager:
         proc_env["BG_RUN_ID"] = safe_rid
         proc_env["PYTHONUNBUFFERED"] = "1"
 
+        # Immediate, dequeued, resumed and automatic jobs all pass this final gate.
+        # The local resource override never bypasses the shared suite reservation.
+        guard = (suite_queue.launch_guard(payload.get("reservation"))
+                 if est["requires_reservation"] else nullcontext())
         try:
-            proc = subprocess.Popen(
-                est["argv"],
-                cwd=str(self.repo_root),
-                env=proc_env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1,
-                start_new_session=True,
-            )
-        except OSError as exc:
-            with self._lock:
-                self._jobs.pop(safe_rid, None)
+            with guard:
+                if not safe_run(self.repo_root, safe_rid):
+                    raise OSError("Invalid run directory")
+                run_dir.mkdir(parents=True, exist_ok=True)
+                (self.repo_root / "working_models").mkdir(parents=True, exist_ok=True)
+                proc = subprocess.Popen(
+                    est["argv"],
+                    cwd=str(self.repo_root),
+                    env=proc_env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    bufsize=1,
+                    start_new_session=True,
+                )
+        except (suite_queue.ReservationError, OSError) as exc:
+            # Queued failures are persisted and cascaded by _launch_queued_job.
+            if queued_at is None:
+                with self._lock:
+                    self._jobs.pop(safe_rid, None)
+                self._process_queue()
+            if isinstance(exc, suite_queue.ReservationError):
+                return _reservation_failure(exc)
             return 500, {"ok": False, "error": f"Failed to launch process: {exc}"}
 
         started_iso = datetime.now(timezone.utc).isoformat()
@@ -1532,7 +1574,7 @@ class JobManager:
             "resources": sorted(req_resources),
         }
 
-    def start_chain(self, steps: list[dict[str, Any]]) -> tuple[int, dict[str, Any]]:
+    def start_chain(self, steps: list[dict[str, Any]], *, reservation=None) -> tuple[int, dict[str, Any]]:
         """Launch a multi-step DAG / sequential pipeline cleanly.
 
         Unless a step specifies its own `depends_on`, step `i > 0` automatically depends on
@@ -1542,9 +1584,12 @@ class JobManager:
             return 400, {"ok": False, "error": "Chain requires 1 to 64 jobs."}
 
         # Pre-validate all steps before starting step 0
+        needs_reservation = False
         for idx, step in enumerate(steps):
             if not isinstance(step, dict):
                 return 400, {"ok": False, "error": f"Chain step {idx} must be a JSON object."}
+            if "reservation" in step:
+                return 400, {"ok": False, "error": "Supply one reservation for the whole chain.", "step_index": idx}
             tool = str(step.get("tool") or "").strip()
             if tool not in ALLOWED_TOOLS:
                 return 400, {
@@ -1567,10 +1612,19 @@ class JobManager:
                     "step_index": idx,
                 }
 
+            needs_reservation |= est["requires_reservation"]
+
+        if needs_reservation:
+            failure = _preflight_reservation(reservation)
+            if failure:
+                return failure
+
         launched_ids: list[str] = []
         results: list[dict[str, Any]] = []
         for idx, step in enumerate(steps):
             step_payload = dict(step)
+            if needs_reservation:
+                step_payload["reservation"] = reservation
             raw_deps = step_payload.get("depends_on")
             if raw_deps is None:
                 if idx > 0:
@@ -1927,6 +1981,8 @@ class JobManager:
             "auto_resume": True,
             "save_every_minutes": orig_payload.get("save_every_minutes", 15.0),
             "resumed_from": old_run_id,
+            # A resume is a new operator action. Never reuse a saved reservation.
+            "reservation": (overrides or {}).get("reservation"),
         }
         payload.pop("depends_on", None)
         payload.pop("run_id", None)
@@ -2100,6 +2156,7 @@ class JobManager:
             track = str(info.get("track") or "cubeful-money")
             stage_id = info.get("stage_id")
             prev_eval_ids = list(info.get("auto_eval_jobs") or [])
+            reservation = (info.get("original_payload") or {}).get("reservation")
 
         kind = ev.get("kind")
         allowed_kinds = cfg.get("kinds") or ["periodic", "final"]
@@ -2139,6 +2196,7 @@ class JobManager:
         eval_seq = len(prev_eval_ids) + 1
         eval_payload: dict[str, Any] = {
             "tool": "variance",
+            "reservation": reservation,
             "game_mode": "cubeless-money" if track == "cubeless_prob5" else "cubeful-money",
             "side1": ckpt_rel,
             "side2": cfg["side2"],
@@ -2170,6 +2228,16 @@ class JobManager:
                 "status": res.get("status"),
                 "pairs": cfg["pairs"],
                 "ts": datetime.now(timezone.utc).isoformat(),
+            })
+        else:
+            error = res.get("error", "Could not start checkpoint evaluation")
+            with self._lock:
+                cur = self._jobs.get(run_id)
+                if cur is not None:
+                    cur["auto_eval_error"] = error
+                    self._write_job_meta(run_id, cur)
+            self.broadcaster.publish("auto_eval", {
+                "parent_run_id": run_id, "checkpoint": ckpt_rel, "status": "failed", "error": error,
             })
 
     def _tail_metrics(self, run_id: str, metrics_abs: Path) -> None:

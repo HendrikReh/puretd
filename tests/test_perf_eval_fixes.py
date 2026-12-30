@@ -519,7 +519,7 @@ def test_dashboard_wide_net_and_cblas_worker_defaults(monkeypatch):
     assert l2_item["composer_action"]["payload"]["workers"] == 9
 
 
-def test_dashboard_auto_eval_qos_worker_cap_and_mlx_cache_limit(tmp_path):
+def test_dashboard_auto_eval_qos_worker_cap_and_mlx_cache_limit(tmp_path, dashboard_reservation):
     """When training triggers auto_eval while active:
     1. auto_eval receives BG_EVAL_QOS=utility and VECLIB_MAXIMUM_THREADS=1.
     2. auto_eval workers are capped at <= AUTO_EVAL_CONCURRENT_MAX_WORKERS (4) even if 12 requested.
@@ -564,6 +564,7 @@ pathlib.Path("working_models/eval_probe.json").write_text(json.dumps({
     jm = JobManager(tmp_path, EventBroadcaster())
     try:
         st, res = jm.start_job({
+            "reservation": dashboard_reservation,
             "tool": "train_batch",
             "game_mode": "cubeful-money",
             "hidden": [512, 512, 256, 256],

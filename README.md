@@ -241,7 +241,8 @@ scoring and play.
 
 On the shared Mac, check `python3 tools/suite_queue.py status` and
 [reserve a slot](experiments/suite/README.md#reserve-the-mac) before starting
-a heavy job, including jobs launched from the dashboard. Record the decision
+a heavy job. The [dashboard](docs/dashboard.md#reserve-the-shared-mac) checks
+the owner, suite run ID and plan before each heavy launch. Record the decision
 and report. Follow the [evaluation criteria](docs/evaluation-and-gates.md)
 before promoting a candidate.
 
