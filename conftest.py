@@ -43,3 +43,16 @@ def pytest_collection_modifyitems(config, items):
     if cuda and not (sys.modules.get("torch") and torch.cuda.is_available()):
         for it in cuda:
             it.add_marker(pytest.mark.skip(reason="needs CUDA"))
+
+
+@pytest.fixture
+def dashboard_reservation(tmp_path, monkeypatch):
+    """Use a real isolated suite queue for dashboard tests that launch stub workers."""
+    from argparse import Namespace
+    from tools import suite_queue
+
+    monkeypatch.setattr(suite_queue, "DATABASE", tmp_path / "suite" / "training.sqlite3")
+    plan = tmp_path / "plan.txt"
+    plan.write_text("Exercise dashboard workers against disposable fixtures.")
+    active = suite_queue.update(Namespace(command="reserve", run_id="suite-test", owner="tester", plan=plan))
+    return {key: active[key] for key in suite_queue.RESERVATION_KEYS}

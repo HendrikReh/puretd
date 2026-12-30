@@ -15,7 +15,7 @@
     view: "overview",
     track: load("puretd-track") === "cubeless_prob5" ? "cubeless_prob5" : "cubeful-money",
     system: null,
-    reservation: null, // { ok, active: { run_id, owner, started_utc } | null }
+    reservation: null, // Active suite reservation, separate from the dashboard job ID
     models: [],
     pipeline: null,
     runs: [],
@@ -228,20 +228,27 @@
     if (tone !== "bad") setTimeout(() => el.remove(), 5000);
   }
 
-  function confirmAction({ title, message, notice, command, action, danger = false }) {
+  function confirmAction({ title, message, reservation, command, action, danger = false }) {
     const dlg = $("confirm");
     if (dlg.open) return Promise.resolve(false); // a second click must not confirm twice
     $("confirm-title").textContent = title;
     $("confirm-message").textContent = message;
-    $("confirm-notice").textContent = notice || "";
-    $("confirm-notice").hidden = !notice;
+    $("confirm-notice").textContent = reservation ? reservationText() : "";
+    $("confirm-notice").hidden = !reservation;
+    const owner = $("confirm-owner");
+    $("confirm-owner-field").hidden = !reservation;
+    owner.value = "";
+    owner.oninput = () => {
+      $("confirm-ok").disabled = Boolean(reservation && owner.value.trim() !== reservation.owner);
+    };
+    owner.oninput();
     $("confirm-command").textContent = command || "";
     $("confirm-command").hidden = !command;
     $("confirm-ok").textContent = action;
     $("confirm-ok").className = `btn ${danger ? "btn-danger" : "btn-primary"}`;
     dlg.returnValue = "cancel";
     dlg.showModal();
-    (danger ? $("confirm-cancel") : $("confirm-ok")).focus();
+    (reservation ? owner : danger ? $("confirm-cancel") : $("confirm-ok")).focus();
     return new Promise((resolve) => dlg.addEventListener("close", () => resolve(dlg.returnValue === "ok"), { once: true }));
   }
 
@@ -332,7 +339,13 @@
   async function loadReservation() {
     const before = reservationText();
     try {
-      state.reservation = await get("/api/reservation");
+      const result = await get("/api/reservation");
+      const active = result.active;
+      if (active && (typeof active.owner !== "string" || typeof active.run_id !== "string" ||
+          typeof active.plan_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(active.plan_sha256))) {
+        throw new Error("Incomplete reservation");
+      }
+      state.reservation = result;
     } catch {
       state.reservation = { ok: false, active: null };
     }
@@ -344,10 +357,17 @@
   function reservationText() {
     const r = state.reservation;
     if (!r) return "";
-    if (!r.ok) return "The shared-Mac reservation could not be read. Check that no other repository is using this Mac.";
-    if (!r.active) return "";
+    if (!r.ok) return "Cannot read the shared Mac queue. Heavy jobs are blocked until the queue is available.";
+    if (!r.active) return "Reserve the Mac with tools/suite_queue.py before starting a heavy job.";
     const since = r.active.started_utc ? ` since ${fmtWhen(r.active.started_utc).replace(/^(Today|Yesterday)/, (d) => d.toLowerCase())}` : "";
-    return `This Mac is reserved by ${r.active.owner} for ${r.active.run_id}${since}. Start a heavy job only if it belongs to that reservation.`;
+    return `Reserved by ${r.active.owner} for ${r.active.run_id}${since}. Plan SHA-256 ${r.active.plan_sha256.slice(0, 12)}…`;
+  }
+
+  function currentReservation() {
+    const active = state.reservation?.ok && state.reservation.active;
+    if (!active) return null;
+    const { run_id, owner, plan_sha256 } = active;
+    return { run_id, owner, plan_sha256 };
   }
 
   const reservationHtml = () => {
@@ -433,16 +453,18 @@
 
   async function resumeRun(id) {
     await loadReservation();
+    const reservation = currentReservation();
+    if (!reservation) return toast(reservationText(), "bad");
     const run = state.runs.find((r) => r.run_id === id) || {};
     const ok = await confirmAction({
       title: "Resume this run?",
       message: `${id}: ${RESUME_NOTES[run.resume_kind] || "Continues from its saved state."}`,
-      notice: reservationText(),
+      reservation,
       command: run.resume_command,
       action: "Resume run",
     });
     if (!ok) return;
-    const res = await post(`/api/jobs/${encodeURIComponent(id)}/resume`).catch((err) => ({ ok: false, error: err.message }));
+    const res = await post(`/api/jobs/${encodeURIComponent(id)}/resume`, { reservation }).catch((err) => ({ ok: false, error: err.message }));
     if (!res.ok) {
       toast(res.error || "The run could not be resumed.", "bad");
       return;
@@ -882,7 +904,9 @@
     const notices = [];
     if (status === "stopping") notices.push(`<p class="notice">Saving a checkpoint before stopping. Use Force stop only if this does not finish.</p>`);
     if (!run.active && run.resumable) notices.push(`<div class="notice"><p>${esc(RESUME_NOTES[run.resume_kind] || "This run can continue.")} ${esc(run.resume_note || "")}</p>${run.resume_command ? `<button type="button" class="btn btn-small" data-action="copy-resume">Copy resume command</button>` : ""}</div>`);
-    if (run.status === "failed") notices.push(`<p class="notice notice-bad">This run failed. The last lines of the log usually say why.</p>`);
+    if (run.status === "failed" && !run.error) notices.push(`<p class="notice notice-bad">This run failed. The last lines of the log usually say why.</p>`);
+    if (run.error) notices.push(`<p class="notice notice-bad">${esc(run.error)}</p>`);
+    if (run.auto_eval_error) notices.push(`<p class="notice notice-bad">Checkpoint evaluation blocked. ${esc(run.auto_eval_error)}</p>`);
     if (run.cancel_reason) notices.push(`<p class="notice">${esc(run.cancel_reason)}</p>`);
     if (run.active && run.collector_backend === "python") notices.push(`<p class="notice notice-bad">Games are being collected with the slow Python path instead of NEON.</p>`);
     $("run-notice").innerHTML = notices.join("");
@@ -1745,7 +1769,8 @@
       ...(est.errors || []).map((e) => `<li><span class="status status-bad">Blocks the start</span><p>${rich(e.message)}</p></li>`),
       ...(est.warnings || []).map((w) => `<li><span class="status status-${w.severity === "critical" ? "bad" : "warn"}">${w.severity === "critical" ? "Serious" : "Check"}</span><p>${rich(w.message)}${w.fix ? ` ${rich(w.fix)}` : ""}</p></li>`),
     ];
-    const blocked = (est.errors || []).length > 0;
+    const heavy = est.requires_reservation ?? (est.resources?.length > 0);
+    const blocked = (est.errors || []).length > 0 || (heavy && !currentReservation());
     const live = activeRuns();
     el.innerHTML = `
       <h2>Summary</h2>
@@ -1760,24 +1785,30 @@
       }
       ${lint.length ? `<ul class="lint">${lint.join("")}</ul>` : `<p class="status status-good">No problems found in these settings</p>`}
       ${live.length ? `<p class="notice">${esc(live[0].run_id)} is running. Two heavy jobs slow each other down, and the server may refuse the second.</p>` : ""}
-      ${reservationHtml()}
+      ${heavy ? reservationHtml() : ""}
       <button type="button" class="btn btn-primary btn-block" data-action="start" ${blocked ? "disabled" : ""}>Start run</button>
       <div><div class="cache-label"><span>Command</span><button type="button" class="btn btn-small" data-action="copy-command">Copy</button></div><pre class="command">${esc(est.command || "")}</pre></div>`;
   }
 
   async function startFromForm() {
-    await loadReservation();
+    const estimate = state.estimate;
+    if (!estimate) return;
+    const heavy = estimate.requires_reservation ?? (estimate.resources?.length > 0);
+    if (heavy) await loadReservation();
+    if (estimate !== state.estimate) return;
     const { payload, problems } = buildPayload();
     if (problems.length || !state.estimate) return;
+    // Keep the reservation the operator confirms even if polling updates the overview.
+    const reservation = heavy ? currentReservation() : null;
+    if (heavy && !reservation) return toast(reservationText(), "bad");
     const ok = await confirmAction({
       title: `${JOBS[state.tool].name}?`,
       message: `This starts now${state.tool === "variance" || !payload.save_path ? "" : ` and saves to ${payload.save_path}`}. Estimated time: ${($("run-summary").querySelector(".big-number") || {}).textContent || "unknown"}.`,
-      // Only heavy jobs claim the CPU or GPU, and only those need the reservation.
-      notice: (state.estimate.resources || []).length ? reservationText() : "",
+      reservation,
       command: state.estimate.command,
       action: "Start run",
     });
-    if (ok) startJob(payload);
+    if (ok) startJob(reservation ? { ...payload, reservation } : payload);
   }
 
   // ==========================================================================
@@ -1920,12 +1951,15 @@
         fn(msg);
       });
 
+    on("auto_eval", (msg) => {
+      if (msg.error) toast(`Checkpoint evaluation blocked. ${msg.error}`, "bad");
+    });
     on("job_status", (msg) => {
       if (!msg.run_id) return;
       if (msg.status === "stopping") state.stopping.add(msg.run_id);
       else state.stopping.delete(msg.run_id);
       if (msg.status === "interrupted") toast(`${msg.run_id} is saved and can resume`, "good");
-      if (msg.status === "failed") toast(`${msg.run_id} failed. Open it to read the log.`, "bad");
+      if (msg.status === "failed") toast(msg.error || `${msg.run_id} failed. Open it to read the log.`, "bad");
       if (msg.status === "completed") toast(`${msg.run_id} is done`, "good");
       refresh();
     });

@@ -1590,6 +1590,8 @@ def parse_metrics_jsonl(
         "resources": (active_info or {}).get("resources"),
         "depends_on": list((active_info or {}).get("depends_on") or []),
         "cancel_reason": (active_info or {}).get("cancel_reason"),
+        "error": (active_info or {}).get("error"),
+        "auto_eval_error": (active_info or {}).get("auto_eval_error"),
         "latest_eval": evals[-1] if evals else None,
         **resume_info,
     }

@@ -507,22 +507,18 @@ def test_sse_events_hello_and_broadcast(live_server):
     base, srv = live_server
     received: list[str] = []
 
-    def _reader():
-        req = urllib.request.Request(f"{base}/api/events", headers={"Authorization": _AUTH[base]})
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            for _ in range(10):
-                line = resp.readline().decode("utf-8")
-                if not line:
-                    break
-                received.append(line.strip())
-                if "test_ping" in line:
-                    break
-
-    t = threading.Thread(target=_reader, daemon=True)
-    t.start()
-    time.sleep(0.25)
-    srv.broadcaster.publish("metric", {"run_id": "test_ping", "data": {"event": "round", "round": 1}})
-    t.join(timeout=3)
+    req = urllib.request.Request(f"{base}/api/events", headers={"Authorization": _AUTH[base]})
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        for _ in range(10):
+            line = resp.readline().decode("utf-8")
+            if not line:
+                break
+            received.append(line.strip())
+            # The hello event proves the subscriber is attached before publishing.
+            if line.startswith("event: hello"):
+                srv.broadcaster.publish("metric", {"run_id": "test_ping", "data": {"event": "round", "round": 1}})
+            if "test_ping" in line:
+                break
 
     joined = "\n".join(received)
     assert "event: hello" in joined
@@ -702,8 +698,11 @@ def test_advisor_anomaly_and_strategy_rules(tmp_path: Path):
     assert any(i["id"] == "ecore_chunk_straggler" for i in adv2["items"])
 
 
-def test_real_safe_job_execution_in_isolated_repo(tmp_path: Path):
+def test_real_safe_job_execution_in_isolated_repo(tmp_path: Path, monkeypatch):
     """Run an actual allowlisted `export_bgnv` job via HTTP POST in an isolated temp repo."""
+    # Lightweight jobs remain available even if reservation status is unreadable.
+    monkeypatch.setattr(suite_queue, "DATABASE", tmp_path / "broken.sqlite3")
+    suite_queue.DATABASE.write_bytes(b"not a database" * 100)
     # Copy minimal needed files: tools/export_bgnv_stdlib.py + one small .pt checkpoint
     (tmp_path / "tools").mkdir()
     shutil.copy2(REPO_ROOT / "tools" / "export_bgnv_stdlib.py", tmp_path / "tools" / "export_bgnv_stdlib.py")
@@ -890,7 +889,7 @@ def test_label_bank_builder_preserves_explicit_options(tmp_path: Path):
 
 
 @pytest.mark.parametrize("suffix", [".partial.npz", ".partial.shards"])
-def test_resume_external_label_bank_keeps_mining_recipe(tmp_path: Path, suffix):
+def test_resume_external_label_bank_keeps_mining_recipe(tmp_path: Path, suffix, dashboard_reservation):
     import shlex
 
     # CLI run with only JSONL, including the pre-upgrade argv-only sibling options.
@@ -934,7 +933,7 @@ def test_resume_external_label_bank_keeps_mining_recipe(tmp_path: Path, suffix):
     binary.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > resumed-args.txt\n')
     binary.chmod(0o755)
     manager = JobManager(tmp_path, EventBroadcaster())
-    code, response = manager.resume_job("manual", {"caffeinate": False, "workers": 2})
+    code, response = manager.resume_job("manual", {"caffeinate": False, "workers": 2, "reservation": dashboard_reservation})
     assert code == 201, response
     deadline = time.monotonic() + 10
     while manager.active_jobs() and time.monotonic() < deadline:
@@ -1102,7 +1101,7 @@ def test_resume_detection_all_three_kinds_and_advisor_card(tmp_path: Path):
     assert adv["items"][0]["resume_action"]["resume_kind"] == "exact_state"
 
 
-def test_graceful_pause_and_one_click_resume_live(tmp_path: Path):
+def test_graceful_pause_and_one_click_resume_live(tmp_path: Path, dashboard_reservation):
     """End-to-end test of POST /api/jobs/<id>/stop (SIGTERM graceful save) and POST /api/jobs/<id>/resume."""
     # Create a tiny stand-in train_batch.py that traps SIGTERM, writes .resume.pt + interrupted run_end,
     # and on --resume-state completes cleanly!
@@ -1163,6 +1162,7 @@ for _ in range(200):
             f"{base}/api/jobs/start",
             method="POST",
             body={
+                "reservation": dashboard_reservation,
                 "tool": "train_batch",
                 "hidden": [512, 512, 256, 256],
                 "episodes": 1000,
@@ -1205,7 +1205,11 @@ for _ in range(200):
         assert run1_detail["run"]["episodes_remaining"] == 600
 
         # 3. One-click seamless Resume via POST /api/jobs/<id>/resume
-        code_res, res_out = _http_json(f"{base}/api/jobs/{run1_id}/resume", method="POST", body={"caffeinate": False})
+        resume_url = f"{base}/api/jobs/{run1_id}/resume"
+        assert _http_json(resume_url, "POST", {"caffeinate": False})[0] == 409
+        code_res, res_out = _http_json(resume_url, "POST", {
+            "caffeinate": False, "reservation": dashboard_reservation,
+        })
         assert code_res == 201 and res_out["ok"] is True
         assert res_out["resumed_from"] == run1_id
         assert res_out["resume_kind"] == "exact_state"
@@ -1267,7 +1271,7 @@ def test_resource_class_classification_and_backward_compat():
     assert _job_resource_classes("average_checkpoints", ["python", "tools/average_checkpoints.py"]) == frozenset()
 
 
-def test_resource_aware_concurrent_gpu_and_cpu_jobs(tmp_path: Path):
+def test_resource_aware_concurrent_gpu_and_cpu_jobs(tmp_path: Path, dashboard_reservation):
     """GPU-only `distill --device mlx` runs concurrently with CPU-bound `variance`/`label_bank`,
     while CPU+CPU and GPU+GPU still return HTTP 409 conflict."""
     (tmp_path / "tools").mkdir()
@@ -1287,6 +1291,7 @@ def test_resource_aware_concurrent_gpu_and_cpu_jobs(tmp_path: Path):
     try:
         # 1. Start CPU-bound variance job
         st1, r1 = jm.start_job({
+            "reservation": dashboard_reservation,
             "tool": "variance",
             "side1": "best_models/m.pt",
             "side2": "best_models/m.pt",
@@ -1301,6 +1306,7 @@ def test_resource_aware_concurrent_gpu_and_cpu_jobs(tmp_path: Path):
 
         # 2. Second CPU-bound job (`collect_positions`) must return 409 conflict on `cpu`
         st_cpu2, r_cpu2 = jm.start_job({
+            "reservation": dashboard_reservation,
             "tool": "collect_positions",
             "base_ckpt": "best_models/m.pt",
             "games": 100,
@@ -1313,6 +1319,7 @@ def test_resource_aware_concurrent_gpu_and_cpu_jobs(tmp_path: Path):
 
         # 3. `distill --device cpu` also conflicts on `cpu`
         st_dcpu, r_dcpu = jm.start_job({
+            "reservation": dashboard_reservation,
             "tool": "distill",
             "teacher_ckpt": "best_models/m.pt",
             "bank_path": "working_models/bank.npz",
@@ -1324,6 +1331,7 @@ def test_resource_aware_concurrent_gpu_and_cpu_jobs(tmp_path: Path):
 
         # 4. `distill --device mlx` claims `gpu` only -> ALLOWED concurrently with CPU `variance`!
         st_gpu, r_gpu = jm.start_job({
+            "reservation": dashboard_reservation,
             "tool": "distill",
             "teacher_ckpt": "best_models/m.pt",
             "bank_path": "working_models/bank.npz",
@@ -1337,6 +1345,7 @@ def test_resource_aware_concurrent_gpu_and_cpu_jobs(tmp_path: Path):
 
         # 5. A second `distill --device mlx` conflicts on `gpu`!
         st_gpu2, r_gpu2 = jm.start_job({
+            "reservation": dashboard_reservation,
             "tool": "distill",
             "teacher_ckpt": "best_models/m.pt",
             "bank_path": "working_models/bank.npz",
@@ -1351,7 +1360,7 @@ def test_resource_aware_concurrent_gpu_and_cpu_jobs(tmp_path: Path):
         jm.shutdown()
 
 
-def test_job_chaining_auto_launch_on_success_and_cancel_on_failure(tmp_path: Path):
+def test_job_chaining_auto_launch_on_success_and_cancel_on_failure(tmp_path: Path, dashboard_reservation):
     """Queued child jobs auto-launch when parent exits 0 and auto-cancel (cascading) on parent failure."""
     (tmp_path / "tools").mkdir()
     (tmp_path / "working_models").mkdir()
@@ -1432,7 +1441,7 @@ print("EXPORT DONE", flush=True)
                 "caffeinate": False,
                 "run_id": "ok_step3",
             },
-        ])
+        ], reservation=dashboard_reservation)
         assert st == 201 and chain_res["ok"] is True
         assert chain_res["run_ids"] == ["ok_step1", "ok_step2", "ok_step3"]
         assert chain_res["jobs"][1]["depends_on"] == ["ok_step1"]
@@ -1478,7 +1487,7 @@ print("EXPORT DONE", flush=True)
                 "caffeinate": False,
                 "run_id": "fail_step3",
             },
-        ])
+        ], reservation=dashboard_reservation)
         assert st_f == 201 and fail_res["ok"] is True
 
         deadline = time.time() + 10.0
@@ -1499,7 +1508,7 @@ print("EXPORT DONE", flush=True)
         jm.shutdown()
 
 
-def test_post_checkpoint_eval_hook_triggers_single_pass_neon_vr(tmp_path: Path):
+def test_post_checkpoint_eval_hook_triggers_single_pass_neon_vr(tmp_path: Path, dashboard_reservation):
     """Opt-in `auto_eval_ref` / `auto_eval_pairs` launches a non-blocking Tier-1 NEON VR eval
     when a `checkpoint` event appears in `metrics.jsonl`."""
     (tmp_path / "working_models").mkdir()
@@ -1536,6 +1545,7 @@ print("EVAL OK", flush=True)
     jm = JobManager(tmp_path, EventBroadcaster())
     try:
         st, res = jm.start_job({
+            "reservation": dashboard_reservation,
             "tool": "train_batch",
             "game_mode": "cubeful-money",
             "hidden": [512, 512, 256, 256],
@@ -1770,7 +1780,7 @@ def test_generated_neon_vr_commands_include_single_pass_and_workers():
             assert "--workers" in cmd
 
 
-def test_http_jobs_chain_and_jobs_listing(tmp_path: Path):
+def test_http_jobs_chain_and_jobs_listing(tmp_path: Path, dashboard_reservation):
     """End-to-end HTTP test for POST /api/jobs/chain and GET /api/jobs queued/active fields."""
     (tmp_path / "tools").mkdir()
     (tmp_path / "working_models").mkdir()
@@ -1799,6 +1809,7 @@ def test_http_jobs_chain_and_jobs_listing(tmp_path: Path):
             f"{base}/api/jobs/chain",
             method="POST",
             body={
+                "reservation": dashboard_reservation,
                 "steps": [
                     {
                         "tool": "collect_positions",
@@ -1868,7 +1879,8 @@ def test_reservation_appears_while_active_and_clears_when_finished(reservation_s
     _queue("reserve", tmp_path / "note.md")
     code, res = _http_json(f"{base}/api/reservation")
     assert code == 200 and res["ok"] is True
-    assert set(res["active"]) == {"run_id", "owner", "started_utc"}
+    assert set(res["active"]) == {"run_id", "owner", "started_utc", "plan_sha256"}
+    assert res["active"]["plan_sha256"] == suite_queue.reference(tmp_path / "note.md")[1]
     assert (res["active"]["run_id"], res["active"]["owner"]) == ("neondojo-07", "codex/contact")
 
     # Read on every request, so a finished reservation disappears at once.
@@ -1892,7 +1904,7 @@ def test_reservation_unreadable_queue_is_reported(reservation_server):
     assert _http_json(f"{base}/api/system")[0] == 200
 
 
-def test_reservation_does_not_block_a_heavy_start_or_change_the_queue(reservation_server, tmp_path: Path):
+def test_matching_reservation_permits_a_heavy_start_without_changing_queue(reservation_server, tmp_path: Path):
     base, root = reservation_server
     _queue("reserve", tmp_path / "note.md")
     before = suite_queue.status()
@@ -1903,11 +1915,214 @@ def test_reservation_does_not_block_a_heavy_start_or_change_the_queue(reservatio
         "tool": "collect_positions", "base_ckpt": "best_models/seed.pt",
         "save_path": "working_models/bank.npz", "games": 100, "caffeinate": False,
     }
-    # The start confirmation mentions the reservation for jobs that claim a resource.
+    # Estimates are available before the operator confirms the reservation.
+    assert _http_json(f"{base}/api/jobs/start", "POST", body)[0] == 409
+    active = _http_json(f"{base}/api/reservation")[1]["active"]
+    body["reservation"] = {key: active[key] for key in suite_queue.RESERVATION_KEYS}
     assert _http_json(f"{base}/api/estimate", method="POST", body=body)[1]["resources"] == ["cpu"]
     code, res = _http_json(f"{base}/api/jobs/start", method="POST", body=body)
     assert code == 201 and res["ok"] is True
     assert suite_queue.status() == before
+
+
+def test_heavy_http_launch_rejects_stale_unavailable_and_changed_reservations(reservation_server, tmp_path):
+    base, root = reservation_server
+    (root / "train_batch.py").write_text("raise AssertionError('unexpected launch')")
+    plan = tmp_path / "note.md"
+    _queue("reserve", plan)
+    active = suite_queue.status()["active"]
+    reservation = {key: active[key] for key in suite_queue.RESERVATION_KEYS}
+    payload = {"tool": "train_batch", "allow_concurrent": True, "reservation": reservation}
+    endpoint = f"{base}/api/jobs/start"
+
+    for key in reservation:
+        wrong = {**reservation, key: "wrong"}
+        code, result = _http_json(endpoint, "POST", {**payload, "reservation": wrong})
+        assert code == 409 and result["code"] == "reservation_required"
+    plan.write_text("changed")
+    assert _http_json(endpoint, "POST", payload)[0] == 409
+    plan.unlink()
+    assert _http_json(endpoint, "POST", payload)[0] == 503
+    plan.write_text("Plan and report")
+    _queue("finish", plan)
+    assert _http_json(endpoint, "POST", payload)[0] == 409
+    suite_queue.DATABASE.write_bytes(b"not a database" * 100)
+    code, result = _http_json(endpoint, "POST", payload)
+    assert code == 503 and result["code"] == "reservation_unavailable"
+    assert not _http_json(f"{base}/api/jobs")[1]["jobs"]
+    assert not (root / "runs").exists()
+    assert _http_json(f"{base}/api/estimate", "POST", {"tool": "train_batch"})[1]["ok"]
+
+
+def test_all_heavy_tools_require_a_reservation_even_with_concurrency_override(tmp_path, monkeypatch):
+    monkeypatch.setattr(suite_queue, "DATABASE", tmp_path / "empty.sqlite3")
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("unexpected launch"))
+    manager = JobManager(tmp_path, EventBroadcaster())
+    model = "best_models/ref.pt"
+    teacher = "local-exports/teacher.bin"
+    bank = "working_models/rows.npz"
+    for path in (model, teacher, bank):
+        (tmp_path / path).parent.mkdir()
+        (tmp_path / path).touch()
+    cases = {
+        "train_batch": {}, "train_prob5": {}, "collect_positions": {"base_ckpt": model},
+        "label_bank": {"base_ckpt": teacher}, "distill": {"teacher_ckpt": model, "bank_path": bank},
+        "variance": {"side1": model, "side2": model, "reference": model},
+    }
+    assert set(cases) == ALLOWED_TOOLS - {"average_checkpoints", "export_bgnv"}
+    for tool, options in cases.items():
+        code, result = manager.start_job({"tool": tool, "allow_concurrent": True, **options})
+        assert code == 409 and result["code"] == "reservation_required", (tool, result)
+    assert not manager.snapshot() and not (tmp_path / "runs").exists()
+
+
+def test_chain_checks_reservation_before_light_first_step(tmp_path, monkeypatch):
+    monkeypatch.setattr(suite_queue, "DATABASE", tmp_path / "missing.sqlite3")
+    manager = JobManager(tmp_path, EventBroadcaster())
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("unexpected launch"))
+    first = {"tool": "export_bgnv", "base_ckpt": "best_models/m.pt"}
+    model = tmp_path / first["base_ckpt"]
+    model.parent.mkdir()
+    model.touch()
+    code, _ = manager.start_chain([first, {"tool": "train_prob5"}])
+    assert code == 409
+    claim = {"owner": "operator", "run_id": "suite-run", "plan_sha256": "0" * 64}
+    assert manager.start_job({"tool": "train_batch", "reservation": claim})[0] == 409
+    assert not suite_queue.DATABASE.exists()
+    assert not manager.snapshot()
+
+
+def test_queue_handoff_blocks_waiting_jobs_and_checkpoint_evaluations(tmp_path, dashboard_reservation, monkeypatch):
+    manager = JobManager(tmp_path, EventBroadcaster())
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("unexpected launch"))
+    ref = "best_models/ref.pt"
+    (tmp_path / "best_models").mkdir()
+    (tmp_path / ref).touch()
+    parent = {
+        "run_id": "parent", "status": "running", "active": True, "tool": "train_batch",
+        "original_payload": {"reservation": dashboard_reservation},
+        "post_checkpoint_eval": {"pairs": 10, "workers": 1, "side2": ref, "reference": ref, "backend": "neon"},
+    }
+    manager._jobs["parent"] = parent
+    payload = {"tool": "train_prob5", "run_id": "child", "depends_on": ["parent"]}
+    assert manager.start_job(payload)[0] == 409
+    assert manager.start_job({**payload, "reservation": dashboard_reservation})[0] == 202
+    assert manager.start_job({
+        "tool": "export_bgnv", "run_id": "last", "depends_on": ["child"], "base_ckpt": ref,
+    })[0] == 202
+
+    # Even the same owner with identical plan bytes must use a new run ID.
+    plan = tmp_path / "plan.txt"
+    suite_queue.update(argparse.Namespace(command="finish", run_id="suite-test", owner="tester",
+                                          decision="stop", report=plan))
+    suite_queue.update(argparse.Namespace(command="reserve", run_id="next", owner="tester", plan=plan))
+    parent.update(active=False, status="completed", exit_code=0)
+    manager._process_queue()
+    jobs = manager.snapshot()
+    assert jobs["child"]["status"] == "failed" and not jobs["child"]["active"]
+    assert "reservation" in jobs["child"]["error"].lower()
+    assert jobs["last"]["status"] == "cancelled"
+    assert not (tmp_path / "runs/child/stdout.log").exists()
+
+    manager._maybe_trigger_post_checkpoint_eval("parent", {"kind": "final", "path": ref}, set())
+    assert "reservation" in parent["auto_eval_error"].lower()
+    assert not manager.active_jobs()
+    assert set(manager.snapshot()) == {"parent", "child", "last"}
+    assert suite_queue.status()["active"]["run_id"] == "next"
+
+
+def test_failed_provisional_launch_releases_slot_without_stranding_children(tmp_path, dashboard_reservation, monkeypatch):
+    from contextlib import contextmanager
+
+    manager = JobManager(tmp_path, EventBroadcaster())
+    parent = {"run_id": "parent", "active": True, "status": "running"}
+    manager._jobs["parent"] = parent
+    code, _ = manager.start_job({
+        "tool": "train_batch", "run_id": "waiting", "depends_on": ["parent"],
+        "reservation": dashboard_reservation, "caffeinate": False,
+    })
+    assert code == 202
+    real_guard = suite_queue.launch_guard
+    (tmp_path / "train_batch.py").write_text("print('done')")
+
+    @contextmanager
+    def interleave(expected):
+        if not expected:
+            # Simulate another request while the first one waits on the queue lock.
+            status, _ = manager.start_job({
+                "tool": "export_bgnv", "run_id": "orphan", "depends_on": ["unverified"],
+            })
+            assert status == 400
+            parent.update(active=False, status="completed", exit_code=0)
+            manager._process_queue()
+            assert manager.snapshot()["waiting"]["status"] == "queued"
+        with real_guard(expected):
+            yield
+
+    monkeypatch.setattr(suite_queue, "launch_guard", interleave)
+    try:
+        assert manager.start_job({"tool": "train_batch", "run_id": "unverified"})[0] == 409
+        jobs = manager.snapshot()
+        assert set(jobs) == {"parent", "waiting"}
+        assert jobs["waiting"]["status"] in ("running", "completed")
+    finally:
+        manager.shutdown()
+
+
+def test_averaging_chain_passes_reservation_to_automatic_evaluation(reservation_server, tmp_path):
+    base, root = reservation_server
+    _queue("reserve", tmp_path / "note.md")
+    active = suite_queue.status()["active"]
+    claim = {key: active[key] for key in suite_queue.RESERVATION_KEYS}
+    models = ["best_models/a.pt", "best_models/b.pt"]
+    (root / "best_models").mkdir()
+    for model in models:
+        (root / model).touch()
+    (root / "tools/average_checkpoints.py").write_text(
+        "import json, os, pathlib\n"
+        "path = 'working_models/average.pt'\n"
+        "pathlib.Path(path).touch()\n"
+        "event = dict(event='checkpoint', kind='final', path=path)\n"
+        "pathlib.Path(os.environ['BG_METRICS_LOG']).write_text(json.dumps(event) + '\\n')\n"
+    )
+    evaluation = root / "experiments/head_to_head/variance.py"
+    evaluation.parent.mkdir(parents=True)
+    evaluation.write_text("from pathlib import Path\nPath('evaluated').touch()")
+    step = {
+        "tool": "average_checkpoints", "ckpts": models, "save_path": "working_models/average.pt",
+        "auto_eval_ref": models[0], "caffeinate": False,
+    }
+    estimate = _http_json(f"{base}/api/estimate", "POST", step)[1]
+    assert estimate["resources"] == [] and estimate["requires_reservation"]
+    url = f"{base}/api/jobs/chain"
+    assert _http_json(url, "POST", {"steps": [step]})[0] == 409
+    assert _http_json(url, "POST", {"steps": [step], "reservation": claim})[0] == 201
+    deadline = time.monotonic() + 10
+    while not (root / "evaluated").exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert (root / "evaluated").exists()
+    jobs = _http_json(f"{base}/api/jobs")[1]["jobs"]
+    assert {job["tool"] for job in jobs} == {"average_checkpoints", "variance"}
+    assert all(job["original_payload"]["reservation"] == claim for job in jobs)
+
+
+def test_launch_holds_queue_lock_until_spawn_and_releases_on_error(tmp_path, dashboard_reservation, monkeypatch):
+    from contextlib import closing
+    import sqlite3
+
+    def failing_worker(*args, **kwargs):
+        with closing(sqlite3.connect(suite_queue.DATABASE, timeout=0)) as competitor:
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                competitor.execute("BEGIN IMMEDIATE")
+        raise OSError("worker unavailable")
+
+    monkeypatch.setattr(subprocess, "Popen", failing_worker)
+    manager = JobManager(tmp_path, EventBroadcaster())
+    code, result = manager.start_job({"tool": "train_batch", "reservation": dashboard_reservation})
+    assert code == 500 and "worker unavailable" in result["error"]
+    assert not manager.snapshot()
+    with closing(sqlite3.connect(suite_queue.DATABASE, timeout=0)) as competitor:
+        competitor.execute("BEGIN IMMEDIATE")
 
 
 def test_variance_command_includes_out_pair_start_and_seed(tmp_path: Path):
@@ -1961,7 +2176,7 @@ def test_variance_command_includes_out_pair_start_and_seed(tmp_path: Path):
 
 
 @pytest.mark.parametrize("scenario", ["paused", "no-checkpoint", "late-child", "concurrent-child"])
-def test_pause_resume_dag_dependencies(tmp_path: Path, monkeypatch, scenario):
+def test_pause_resume_dag_dependencies(tmp_path: Path, monkeypatch, scenario, dashboard_reservation):
     """Only resumable parents hold children, and children follow a replacement run."""
     from concurrent.futures import ThreadPoolExecutor
 
@@ -2028,6 +2243,7 @@ print("CHILD EXPORT DONE", flush=True)
     jm = JobManager(tmp_path, EventBroadcaster())
     try:
         st1, r1 = jm.start_job({
+            "reservation": dashboard_reservation,
             "run_id": "p_oneply",
             "tool": "train_batch",
             "game_mode": "cubeful-money",
@@ -2105,12 +2321,12 @@ print("CHILD EXPORT DONE", flush=True)
                 pending_child = pool.submit(jm.start_job, late_child)
                 try:
                     assert estimating.wait(timeout=5.0)
-                    st_res, res_out = jm.resume_job("p_oneply", overrides={"caffeinate": False})
+                    st_res, res_out = jm.resume_job("p_oneply", overrides={"caffeinate": False, "reservation": dashboard_reservation})
                 finally:
                     register.set()
                 st_late, r_late = pending_child.result(timeout=5.0)
         else:
-            st_res, res_out = jm.resume_job("p_oneply", overrides={"caffeinate": False})
+            st_res, res_out = jm.resume_job("p_oneply", overrides={"caffeinate": False, "reservation": dashboard_reservation})
             if scenario == "late-child":
                 st_late, r_late = jm.start_job(late_child)
 

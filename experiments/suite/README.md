@@ -183,7 +183,7 @@ python3 "$queue" finish contact-01 --owner puretd-contact --decision stop --repo
 python3 "$queue" status
 ```
 
-[The reservation tool](../../tools/suite_queue.py) records UTC times, absolute paths and SHA-256 digests in `~/Library/Application Support/NeonGammonSuite/training.sqlite3`. All worktrees under the same Mac account share one slot. The tool coordinates participating sessions. It does not start, monitor or stop jobs. Dashboard and manual jobs use the same reservation procedure. A reservation persists across interruptions. Check the recorded owner and verify the workers have stopped before closing an abandoned run with an interruption report. Reuse a run ID only to finish its own reservation. Preserve plans and reports when retiring a worktree and record their archive location.
+[The reservation tool](../../tools/suite_queue.py) records UTC times, absolute paths and SHA-256 digests in `~/Library/Application Support/NeonGammonSuite/training.sqlite3`. All worktrees under the same Mac account share one slot. The tool coordinates participating sessions. It does not start, monitor or stop jobs. Dashboard and manual jobs use the same reservation procedure. The [Control Room](../../docs/dashboard.md#reserve-the-shared-mac) checks the active owner, suite run ID and plan digest before launching each heavy job, including queued steps, resumed jobs and automatic evaluations. A reservation persists across interruptions. Check the recorded owner and verify the workers have stopped before closing an abandoned run with an interruption report. Reuse a run ID only to finish its own reservation. Preserve plans and reports when retiring a worktree and record their archive location.
 
 ## Run record
 

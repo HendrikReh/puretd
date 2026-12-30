@@ -115,7 +115,22 @@ Choose one of eight jobs. The form shows the settings that job uses, with the le
 - Missing input files and unsafe settings appear before you start. **Start run** stays disabled until every blocking problem is fixed, and asks for confirmation.
 - **Compare two models** asks how precise the result should be. Choose a tier, a number of mirrored pairs or a margin of error, and the form works out the others.
 
-> **Shared Mac:** While a job from any of the three repositories holds the [Mac reservation](https://github.com/HendrikReh/puretd/blob/main/experiments/suite/README.md#reserve-the-mac), **Overview** and the **Summary** show its owner and run ID. The confirmation repeats them when you start a heavy job or resume a run. The dashboard only reads the queue. It does not block the start, and it does not reserve or release the Mac, so use `python3 tools/suite_queue.py reserve` before a heavy job and `finish` after it.
+### Reserve the shared Mac
+
+Training, distillation, collecting positions, bank labelling and model comparisons require a [Mac reservation](https://github.com/HendrikReh/puretd/blob/main/experiments/suite/README.md#reserve-the-mac). This includes resumed runs and any job that requests an automatic checkpoint evaluation. You can still estimate settings, average checkpoints, export BGNV files, pause or stop a worker when the queue is unavailable.
+
+1. Prepare the run plan and check `python3 tools/suite_queue.py status`. Choose a unique suite run ID and an owner identifying your session or branch. Use `reserve` as described in the register.
+2. Check the owner, suite run ID and first 12 characters of the plan digest in **Overview** or **Summary**. Refresh after reserving the Mac. Start or resume only work covered by your plan. Type the owner into the confirmation dialog.
+3. Keep the reservation and its original plan file in place through all steps and evaluations. Use `finish` with a report after all workers have stopped. The dashboard leaves both reservation operations to you.
+
+The dashboard checks the active reservation and hashes the recorded plan file immediately before each launch. A stale confirmation, a changed plan or an unreadable queue blocks the launch. Existing workers continue. A queued job keeps its original reservation even when its parent resumes under a new one. If validation fails at launch, the job fails and dependent steps are cancelled. Submit those steps again under the correct reservation.
+
+#### API requests
+
+Send a top-level `reservation` object with exactly `run_id`, `owner` and `plan_sha256` for heavy starts and resumes. Use the values from the original `reserve` result, including the full digest. The suite run ID identifies the reserved workflow. The job's own `run_id` identifies an individual dashboard process. Send one reservation alongside `steps` for a chain containing any heavy step. The server checks it before starting the first step. Automatic evaluations inherit the parent's reservation. Local concurrency options cannot bypass the check.
+
+A missing or mismatched reservation returns HTTP 409. An unreadable queue or plan returns HTTP 503. Check the reservation and original plan before resubmitting. The owner is a coordination label. The dashboard session controls access to the API.
+
 
 ---
 
