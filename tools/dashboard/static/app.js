@@ -87,6 +87,9 @@
     starting: { label: "Starting", tone: "live" },
     stopping: { label: "Saving", tone: "warn" },
     queued: { label: "Queued", tone: "idle" },
+    held: { label: "On hold", tone: "warn" },
+    detached: { label: "Running elsewhere", tone: "warn" },
+    unknown: { label: "Ownership unknown", tone: "warn" },
     completed: { label: "Done", tone: "good" },
     interrupted: { label: "Paused", tone: "warn" },
     stopped: { label: "Stopped", tone: "warn" },
@@ -585,6 +588,7 @@
     const id = esc(run.run_id);
     const out = [];
     if (open) out.push(`<a class="btn btn-primary" href="#runs/${encodeURIComponent(run.run_id)}">Open run</a>`);
+    if (run.recovered && run.active) return out.join("");
     if (run.active && statusOf(run) === "stopping") {
       out.push(`<button type="button" class="btn" disabled>Saving…</button><button type="button" class="btn btn-danger" data-action="force" data-id="${id}">Force stop</button>`);
     } else if (run.active) {
@@ -622,6 +626,7 @@
         <div><p class="live-kind">${statusHtml(statusOf(run))} ${esc(kindOf(run.tool))}</p><h2>${esc(run.run_id)}</h2></div>
         <div class="page-actions">${runButtons(run, { open: true })}</div>
       </div>
+      ${run.recovery_note ? `<p class="notice">${esc(run.recovery_note)}</p>` : ""}
       <div class="live-progress"><strong>${pct.toFixed(pct < 10 ? 1 : 0)}%</strong>${pointsBar(pct)}</div>
       <p class="live-facts">${facts.map((f) => `<span>${esc(f)}</span>`).join("")}</p>
     </section>`;
@@ -905,6 +910,8 @@
     if (status === "stopping") notices.push(`<p class="notice">Saving a checkpoint before stopping. Use Force stop only if this does not finish.</p>`);
     if (!run.active && run.resumable) notices.push(`<div class="notice"><p>${esc(RESUME_NOTES[run.resume_kind] || "This run can continue.")} ${esc(run.resume_note || "")}</p>${run.resume_command ? `<button type="button" class="btn btn-small" data-action="copy-resume">Copy resume command</button>` : ""}</div>`);
     if (run.status === "failed" && !run.error) notices.push(`<p class="notice notice-bad">This run failed. The last lines of the log usually say why.</p>`);
+    if (run.recovery_note) notices.push(`<p class="notice">${esc(run.recovery_note)}</p>`);
+    if (run.persistence_error) notices.push(`<p class="notice notice-bad">${esc(run.persistence_error)}</p>`);
     if (run.error) notices.push(`<p class="notice notice-bad">${esc(run.error)}</p>`);
     if (run.auto_eval_error) notices.push(`<p class="notice notice-bad">Checkpoint evaluation blocked. ${esc(run.auto_eval_error)}</p>`);
     if (run.cancel_reason) notices.push(`<p class="notice">${esc(run.cancel_reason)}</p>`);
@@ -2240,6 +2247,10 @@
     const recheckReservation = () => !document.hidden && ["overview", "new"].includes(state.view) && loadReservation();
     document.addEventListener("visibilitychange", recheckReservation);
     setInterval(recheckReservation, 30000);
+    setInterval(() => {
+      if (!document.hidden && ["overview", "runs", "run"].includes(state.view)
+          && state.runs.some((run) => run.recovered && (run.active || run.status === "held"))) refresh();
+    }, 10000);
   }
 
   // Opening a fresh link in this tab may change only the fragment.

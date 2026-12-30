@@ -29,7 +29,7 @@ from typing import Any
 import zipfile
 
 from third_party_opponents.gnubg.binary import resolve_gnubg_command
-from . import label_bank
+from . import label_bank, lifecycle
 from .paths import confined, job_path, safe_run
 
 # ---------------------------------------------------------------------------
@@ -1185,7 +1185,7 @@ def _resolve_resume_info(
         "resume_command": None,
         "resume_note": None,
     }
-    if active or status == "completed" or tool not in ("train_batch", "train_prob5", "distill", "label_bank"):
+    if active or status in ("held", "queued", "completed") or tool not in ("train_batch", "train_prob5", "distill", "label_bank"):
         return empty
 
     def _prog_str() -> str:
@@ -1406,6 +1406,56 @@ def _parse_metrics_file_cached(metrics_path: Path) -> tuple[dict[str, Any], os.s
     return parsed_file, st
 
 
+def _matches_execution(event: dict, run_id: str, info: dict) -> bool:
+    return event.get("run_id", run_id) == run_id and (
+        "execution_id" not in event or event["execution_id"] == info.get("execution_id")
+    )
+
+
+def worker_reported_pause(path: Path, run_id: str, info: dict) -> bool:
+    """Check only the final records while the job manager holds its lock."""
+    lines, _ = _read_tail_lines(path, max_lines=10)
+    for line in reversed(lines):
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("event") == "run_end":
+            return _matches_execution(event, run_id, info) and event.get("status") == "interrupted"
+        if event.get("event") == "run_start":
+            break
+    return False
+
+
+def _matching_metrics(path: Path, run_id: str, info: dict | None):
+    parsed, stat = _parse_metrics_file_cached(path)
+    if info and any(not _matches_execution(parsed[key], run_id, info) for key in ("run_start", "run_end")):
+        # An unrelated execution must not supply a result or resume files.
+        return {"run_start": {}, "run_end": {}, "series": [], "checkpoints": [],
+                "evals": [], "last_point": {}}, stat
+    return parsed, stat
+
+
+def reconcile_job(repo_root: Path, run_id: str, record: dict, table: dict | None) -> dict:
+    def last_event():
+        try:
+            path = repo_root / "runs" / run_id / "metrics.jsonl"
+            return _matching_metrics(path, run_id, record)[0]["run_end"]
+        except (OSError, ValueError, TypeError, RecursionError):
+            return {}
+
+    return lifecycle.reconcile(record, table, last_event)
+
+
+def _disk_job(repo_root: Path, run_id: str) -> dict:
+    record = lifecycle.read_record(repo_root, run_id)
+    if lifecycle.pending(record):
+        return reconcile_job(repo_root, run_id, record, lifecycle.processes())
+    return record
+
+
 def parse_metrics_jsonl(
     metrics_path: Path,
     run_id: str,
@@ -1414,7 +1464,7 @@ def parse_metrics_jsonl(
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
     """Parse a `runs/<run_id>/metrics.jsonl` into structured run summary + chart series."""
-    parsed_file, metrics_st = _parse_metrics_file_cached(metrics_path)
+    parsed_file, metrics_st = _matching_metrics(metrics_path, run_id, active_info)
     series = list(parsed_file["series"])
     checkpoints = list(parsed_file["checkpoints"])
     evals = list(parsed_file["evals"])
@@ -1424,8 +1474,13 @@ def parse_metrics_jsonl(
 
     # Determine status
     active = bool(active_info and active_info.get("active"))
-    if active:
-        status = "stopping" if (active_info or {}).get("status") == "stopping" else "running"
+    if active_info and active_info.get("recovered"):
+        status = active_info["status"]
+    elif active:
+        state = active_info.get("status")
+        status = state if state in ("starting", "stopping", "unknown") else "running"
+    elif active_info and active_info.get("status") == "killed":
+        status = "killed"
     elif run_end and str(run_end.get("status") or "").lower() == "interrupted":
         status = "interrupted"
     elif active_info and active_info.get("status"):
@@ -1584,6 +1639,10 @@ def parse_metrics_jsonl(
         "metrics_path": str(metrics_path) if metrics_st is not None else None,
         "log_path": str(log_path) if (log_path and log_path.is_file()) else None,
         "pid": (active_info or {}).get("pid"),
+        "execution_id": (active_info or {}).get("execution_id"),
+        "recovered": bool((active_info or {}).get("recovered")),
+        "recovery_note": (active_info or {}).get("recovery_note"),
+        "persistence_error": (active_info or {}).get("persistence_error"),
         "active": active,
         "resumed_from": (active_info or {}).get("resumed_from") or run_start.get("resumed_from"),
         "graceful_stop_timeout_s": (active_info or {}).get("graceful_stop_timeout_s") if status == "stopping" else None,
@@ -1639,13 +1698,7 @@ def scan_runs(
                 if not log_path.is_file():
                     # pick first .log/.txt inside subdir if any
                     log_path = _fallback_log(repo_root, entry, log_path)
-                meta_path = entry / "job_meta.json"
-                meta_info = dict(managed.get(run_id) or {})
-                if not meta_info and meta_path.is_file():
-                    try:
-                        meta_info = json.loads(meta_path.read_text(encoding="utf-8"))
-                    except Exception:
-                        meta_info = {}
+                meta_info = managed.get(run_id) or _disk_job(repo_root, run_id)
                 parsed = parse_metrics_jsonl(metrics_path, run_id, log_path=log_path, active_info=meta_info, repo_root=repo_root)
                 runs_list.append(parsed["run"])
                 all_evals.extend(parsed["evals"])
@@ -1801,13 +1854,7 @@ def read_run_detail(
         log_path = run_dir / "stdout.log"
         if not log_path.is_file() and run_dir.is_dir():
             log_path = _fallback_log(repo_root, run_dir, log_path)
-        meta_info = dict(managed or {})
-        meta_path = run_dir / "job_meta.json"
-        if not meta_info and meta_path.is_file():
-            try:
-                meta_info = json.loads(meta_path.read_text(encoding="utf-8"))
-            except Exception:
-                meta_info = {}
+        meta_info = managed or _disk_job(repo_root, run_id)
         parsed = parse_metrics_jsonl(metrics_path, run_id, log_path=log_path, active_info=meta_info, repo_root=repo_root)
         lines, _total = _read_tail_lines(log_path, max_lines=log_tail)
         return {**parsed, "log_tail": lines}
