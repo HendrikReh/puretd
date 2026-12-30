@@ -23,6 +23,27 @@ finally:
     sys.path.pop(0)
 
 
+@pytest.mark.parametrize("reply, busy", [({"busy": False}, False), ({"busy": True}, True), ({}, True)])
+def test_dashboard_health_probe(monkeypatch, reply, busy):
+    import io
+
+    class Dashboard:
+        def request(self, method, path):
+            assert (method, path) == ("GET", "/api/health")
+
+        def getresponse(self):
+            response = io.StringIO(json.dumps(reply))
+            response.status = 200
+            return response
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(driver.http.client, "HTTPConnection", lambda *a, **k: Dashboard())
+    monkeypatch.setattr(driver.subprocess, "check_output", lambda *a, **k: "")
+    assert driver.other_work() is busy
+
+
 def test_paired_schedule_and_frozen_permutations():
     b, t = study.FIT["arms"]
     a, c, d = sorted(map(int, study.FIT["shuffle_sha256"]))

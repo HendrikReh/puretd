@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import queue
@@ -22,6 +23,7 @@ import time
 from typing import Any
 
 from . import label_bank
+from .paths import OUTPUTS, confined, job_path, safe_run, valid_id
 from .advisor import POWER_PROFILES
 from .registry import (
     compute_l2_footprint,
@@ -38,16 +40,7 @@ AUTO_EVAL_CONCURRENT_MAX_WORKERS = 4
 DEFAULT_CORUN_MLX_CACHE_LIMIT_MB = 4096
 
 
-ALLOWED_TOOLS: frozenset[str] = frozenset({
-    "train_batch",
-    "train_prob5",
-    "distill",
-    "collect_positions",
-    "average_checkpoints",
-    "variance",
-    "label_bank",
-    "export_bgnv",
-})
+ALLOWED_TOOLS = frozenset(OUTPUTS)
 
 CPU_HEAVY_TOOLS: frozenset[str] = frozenset({
     "train_batch",
@@ -144,7 +137,6 @@ ALLOWED_ENV_KEYS: frozenset[str] = frozenset({
     "BG_MLX_SUPERSTEP_K",
     "BG_ROUND_PHASES",
     "BG_ROUND_TIMING",
-    "GNUBG_CMD",
     "OMP_NUM_THREADS",
     "OPENBLAS_NUM_THREADS",
     "RAYON_NUM_THREADS",
@@ -152,26 +144,67 @@ ALLOWED_ENV_KEYS: frozenset[str] = frozenset({
 })
 
 
-def _safe_rel_path(raw: Any, repo_root: Path) -> tuple[str | None, str | None]:
-    """Validate a path stays cleanly within repo_root (no traversal or control chars)."""
-    if raw is None:
-        return None, None
-    s = str(raw).strip()
-    if not s:
-        return None, None
-    if "\x00" in s or "\n" in s or "\r" in s:
-        return None, f"Invalid control characters in path: {s!r}"
-    # Special symbolic opponents like gnubg-ext / gnubg-ext-full
-    if s in ("gnubg-ext", "gnubg-ext-full", "gnubg-nn"):
-        return s, None
-    p = Path(s)
-    resolved = p.resolve() if p.is_absolute() else (repo_root / p).resolve()
-    root_res = repo_root.resolve()
-    try:
-        rel = resolved.relative_to(root_res)
-    except ValueError:
-        return None, f"Path escapes repository root: {s!r}"
-    return str(rel).replace("\\", "/"), None
+_CHOICES = {
+    "device": ("cpu", "mlx"),
+    "backend": ("auto", "neon", "rust", "ref", "cblas", "torch"),
+    "c_collect_backend": ("neon", "cblas", "ref", "simd", "torch"),
+    "game_mode": ("dmp", "cubeful-money", *label_bank.PROB5_MODES),
+    "mode": ("cubeful", *label_bank.PROB5_MODES),
+    "lr_schedule": ("linear", "cosine"),
+}
+
+_SWITCHES = frozenset("""
+    allow_concurrent auto_resume caffeinate check_inputs expand include_siblings oneply
+    oneply_acting pipeline_collect use_bank_targets warm_start_cubeful
+""".split())
+_NUMBERS = frozenset("""
+    auto_eval_pairs auto_eval_workers batch_size boltzmann_temp cube_plies end_lr episodes
+    episodes_per_round epochs epochs_per_round expand_noise_std games grad_clip lr pair_start
+    pairs plies1 plies2 save_every save_every_minutes seed warmup_cycles workers
+""".split())
+_FIELDS = _SWITCHES.union(_NUMBERS, _CHOICES, label_bank.RECIPE_KEYS, """
+    tool auto_eval_backend auto_eval_kinds auto_eval_ref auto_eval_side2
+    bank_path ckpts depends_on env_overrides hidden post_checkpoint_eval reference
+    resumed_from resume_state_path run_id side1 side2 stage_id teacher_ckpt
+""".split())
+
+
+def _invalid_option(payload):
+    if payload.keys() - _FIELDS:
+        return "Unknown job option"
+    for key in ("run_id", "resumed_from"):
+        if payload.get(key) not in (None, "") and not valid_id(payload[key]):
+            return f"Invalid {key}"
+    for key in payload.keys() & _SWITCHES:
+        if type(payload[key]) is not bool:
+            return f"Expected a boolean for {key}"
+    for key, choices in _CHOICES.items():
+        if payload.get(key) not in (None, "", *choices):
+            return f"Unsupported {key}"
+    for key in payload.keys() & _NUMBERS:
+        value = payload[key]
+        if value in (None, ""):
+            continue
+        try:
+            if key == "cube_plies" and isinstance(value, bool):
+                continue
+            number = float(value)
+            if isinstance(value, bool) or not math.isfinite(number) or abs(number) > 2**64:
+                return f"Invalid {key}"
+        except (ValueError, TypeError, OverflowError):
+            return f"Invalid {key}"
+    if not isinstance(payload.get("ckpts", []), (list, str)):
+        return "Expected a list of checkpoints"
+    env = payload.get("env_overrides", {})
+    if not isinstance(env, dict) or env.keys() - ALLOWED_ENV_KEYS:
+        return "Unsupported environment override"
+    for key, value in env.items():
+        if key == "BG_EVAL_QOS":
+            if value not in ("utility", "default", "background"):
+                return "Invalid evaluation QoS"
+        elif not re.fullmatch(r"[0-9]{1,9}", str(value)):
+            return f"Invalid {key}"
+    return None
 
 
 def _parse_hidden(raw: Any, fallback: list[int] | None = None) -> tuple[list[int], str | None]:
@@ -244,11 +277,19 @@ def estimate_job(
     warnings: list[dict[str, str]] = []
 
     tool = str(payload.get("tool") or "").strip()
+    option_error = _invalid_option(payload)
     if tool not in ALLOWED_TOOLS:
         errors.append({
             "code": "disallowed_tool",
             "message": f"Tool {tool!r} is not in allowlist: {sorted(ALLOWED_TOOLS)}",
         })
+    elif option_error:
+        errors.append({"code": "invalid_option", "message": option_error})
+    else:
+        _, eval_error = _parse_post_checkpoint_eval(payload, repo_root, tool)
+        if eval_error:
+            errors.append({"code": "invalid_option", "message": eval_error})
+    if errors:
         return {
             "ok": False,
             "tool": tool,
@@ -273,7 +314,7 @@ def estimate_job(
             "errors": errors,
             "resources": [],
             "auto_resume": bool(payload.get("auto_resume", True)),
-            "save_every_minutes": float(payload.get("save_every_minutes") if payload.get("save_every_minutes") not in (None, "") else 15.0),
+            "save_every_minutes": 15.0,
         }
 
     game_mode = str(payload.get("game_mode") or ("cubeless-money" if tool == "train_prob5" else "cubeful-money")).strip()
@@ -284,21 +325,27 @@ def estimate_job(
         is_prob5 = (payload.get("mode") or game_mode) in label_bank.PROB5_MODES
     is_cubeful = game_mode == "cubeful-money" and not is_prob5
 
-    base_ckpt, err = _safe_rel_path(payload.get("base_ckpt"), repo_root)
-    if err:
-        errors.append({"code": "invalid_path", "message": err})
-    teacher_ckpt, err = _safe_rel_path(payload.get("teacher_ckpt"), repo_root)
-    if err:
-        errors.append({"code": "invalid_path", "message": err})
-    bank_path, err = _safe_rel_path(payload.get("bank_path"), repo_root)
-    if err:
-        errors.append({"code": "invalid_path", "message": err})
-    save_path, err = _safe_rel_path(payload.get("save_path"), repo_root)
-    if err:
-        errors.append({"code": "invalid_path", "message": err})
-    resume_state_path, err = _safe_rel_path(payload.get("resume_state_path"), repo_root)
-    if err:
-        errors.append({"code": "invalid_path", "message": err})
+    def checked_path(raw, role="model"):
+        path, err = job_path(raw, repo_root, role)
+        if err:
+            errors.append({"code": "invalid_path", "message": err})
+        return path
+
+    base_ckpt = checked_path(payload.get("base_ckpt"), "binary" if tool == "label_bank" else "model")
+    teacher_ckpt = checked_path(payload.get("teacher_ckpt"))
+    bank_path = checked_path(payload.get("bank_path"), "bank")
+    save_path = checked_path(payload.get("save_path"), OUTPUTS[tool])
+    resume_state_path = checked_path(payload.get("resume_state_path"), "resume")
+    if metrics_log_path:
+        metrics = Path(metrics_log_path)
+        if (len(metrics.parts) != 3 or metrics.parts[0] != "runs" or metrics.name != "metrics.jsonl"
+                or not safe_run(repo_root, metrics.parent.name)):
+            errors.append({"code": "invalid_path", "message": "Invalid run directory"})
+
+    def output(default):
+        return save_path or checked_path(default, OUTPUTS[tool]) or ""
+
+    default_model = "best_models/experimental/cubeful_money_768_768_256_256_256.pt"
 
     # Inspect base checkpoint metadata if present on disk
     base_meta: dict[str, Any] | None = None
@@ -506,7 +553,7 @@ def estimate_job(
         if workers > 1:
             env.setdefault("VECLIB_MAXIMUM_THREADS", "1")
 
-        out_pt = save_path or f"working_models/{tool}_{'_'.join(str(h) for h in hidden_sizes)}.pt"
+        out_pt = output(f"working_models/{tool}_{'_'.join(str(h) for h in hidden_sizes)}.pt")
         argv.extend(["--save", out_pt])
         if auto_resume and not resume_state_path:
             argv.append("--auto-resume")
@@ -557,7 +604,7 @@ def estimate_job(
         py = _python_bin(repo_root)
         argv = [py, str(repo_root / "tools" / "distill.py")]
         use_bank_targets = bool(payload.get("use_bank_targets", False))
-        t_ckpt = teacher_ckpt or base_ckpt or "best_models/experimental/cubeful_money_768_768_256_256_256.pt"
+        t_ckpt = teacher_ckpt or base_ckpt or checked_path(default_model) or ""
         if not use_bank_targets:
             argv.extend(["--teacher", t_ckpt])
         if resume_state_path:
@@ -569,7 +616,7 @@ def estimate_job(
         else:
             argv.extend(["--hidden", ",".join(str(h) for h in hidden_sizes)])
 
-        rows_npz = bank_path or "working_models/gm_cf_p0_bank.npz"
+        rows_npz = bank_path or checked_path("working_models/gm_cf_p0_bank.npz", "bank") or ""
         argv.extend(["--rows", rows_npz])
         if strict_inputs and not resume_state_path:
             if not use_bank_targets and not (repo_root / t_ckpt).is_file():
@@ -584,8 +631,6 @@ def estimate_job(
         distill_lr = float(payload.get("lr") if payload.get("lr") not in (None, "") else 3e-4)
         distill_end_lr = float(payload.get("end_lr") if payload.get("end_lr") not in (None, "") else 3e-6)
         lr_schedule = str(payload.get("lr_schedule") or "cosine")
-        if lr_schedule not in ("linear", "cosine"):
-            lr_schedule = "cosine"
         argv.extend([
             "--epochs", str(epochs),
             "--batch", str(distill_bs),
@@ -594,7 +639,7 @@ def estimate_job(
             "--lr-schedule", lr_schedule,
             "--grad-clip", f"{max(0.0, grad_clip):g}",
             "--device", device,
-            "--out", save_path or "working_models/distilled.pt",
+            "--out", output("working_models/distilled.pt"),
         ])
         if auto_resume and not resume_state_path:
             argv.append("--auto-resume")
@@ -616,9 +661,9 @@ def estimate_job(
 
     elif tool == "collect_positions":
         py = _python_bin(repo_root)
-        model_pt = base_ckpt or teacher_ckpt or "best_models/experimental/cubeful_money_768_768_256_256_256.pt"
+        model_pt = base_ckpt or teacher_ckpt or checked_path(default_model) or ""
         games = max(100, int(float(payload.get("episodes") or payload.get("games") or 40_000)))
-        out_npz = save_path or bank_path or "working_models/positions.npz"
+        out_npz = output(bank_path or "working_models/positions.npz")
         seed = int(float(payload.get("seed") or 20261206))
         argv = [
             py, str(repo_root / "tools" / "collect_positions.py"),
@@ -651,16 +696,17 @@ def estimate_job(
         broad = options["broad_positions"]
         hard = options["hard_positions"]
         trials = options["rollout_trials"]
-        bearoff, err = _safe_rel_path(payload.get("bearoff"), repo_root)
-        if err:
-            errors.append({"code": "invalid_path", "message": err})
+        bearoff = checked_path(payload.get("bearoff"), "bearoff")
+        if not bearoff:
+            # Rust tolerates a missing default table only when --bearoff is omitted.
+            checked_path("local-exports/bg_bearoff_c.bin", "bearoff")
         mode_arg = "prob5" if is_prob5 else "cubeful"
-        model_bin = base_ckpt or (
+        model_bin = base_ckpt or checked_path(
             "local-exports/cubeless_prob5_512_512_256_256.bin"
             if is_prob5
-            else "local-exports/cubeful_money_512_512_256_256.bin"
-        )
-        out_npz = save_path or f"working_models/exit_{mode_arg}_bank.npz"
+            else "local-exports/cubeful_money_512_512_256_256.bin", "binary",
+        ) or ""
+        out_npz = output(f"working_models/exit_{mode_arg}_bank.npz")
         # Use precompiled binary if available, else cargo run --release
         compiled_bin = repo_root / "rust" / "target" / "release" / "examples" / "label_bank"
         if compiled_bin.is_file():
@@ -708,7 +754,7 @@ def estimate_job(
             raw_ckpts = [c.strip() for c in raw_ckpts.split(",") if c.strip()]
         valid_ckpts: list[str] = []
         for c in raw_ckpts:
-            cp, cerr = _safe_rel_path(c, repo_root)
+            cp, cerr = job_path(c, repo_root)
             if cerr:
                 errors.append({"code": "invalid_path", "message": cerr})
             elif cp:
@@ -717,14 +763,14 @@ def estimate_job(
                     errors.append({"code": "missing_input", "message": f"Checkpoint not found: {cp}"})
         if len(valid_ckpts) < 2 and strict_inputs:
             errors.append({"code": "too_few_ckpts", "message": "SWA requires at least 2 checkpoints."})
-        out_pt = save_path or "working_models/swa_avg.pt"
+        out_pt = output("working_models/swa_avg.pt")
         argv = [py, str(repo_root / "tools" / "average_checkpoints.py"), *valid_ckpts, "--save", out_pt]
         wall_clock_hours = 0.003
         bottleneck = "CPU float64 Weight Averaging"
 
     elif tool == "variance":
         backend = str(payload.get("backend") or "neon").strip().lower()
-        if backend not in ("neon", "rust", "ref", "cblas", "torch"):
+        if backend == "auto":
             backend = "neon"
         plies1 = int(float(payload.get("plies1") or 0))
         plies2 = int(float(payload.get("plies2") or 0))
@@ -736,9 +782,9 @@ def estimate_job(
                 "message": "Switched `--backend` to `rust` because multi-ply H2H requires `puretd_rs`.",
                 "fix": "Use `rust` with `workers=10, rust_threads=1, cache_mb=16` on M4 Pro.",
             })
-        side1, err1 = _safe_rel_path(payload.get("side1") or base_ckpt or "best_models/experimental/cubeful_money_768_768_256_256_256.pt", repo_root)
-        side2, err2 = _safe_rel_path(payload.get("side2") or "best_models/cubeful_money_512_512_256_256.pt", repo_root)
-        ref_p, err3 = _safe_rel_path(
+        side1, err1 = job_path(payload.get("side1") or base_ckpt or "best_models/experimental/cubeful_money_768_768_256_256_256.pt", repo_root, "opponent")
+        side2, err2 = job_path(payload.get("side2") or "best_models/cubeful_money_512_512_256_256.pt", repo_root, "opponent")
+        ref_p, err3 = job_path(
             payload.get("reference")
             or ("best_models/cubeless_prob5_512_512_256_256.pt" if is_prob5 else "best_models/cubeful_money_512_512_256_256.pt"),
             repo_root,
@@ -756,7 +802,7 @@ def estimate_job(
             if metrics_log_path:
                 out_npz = str(Path(metrics_log_path).with_name("variance_results.npz"))
             else:
-                out_npz = "logs/vr_eval.npz"
+                out_npz = output("logs/vr_eval.npz")
         argv = [
             py, str(repo_root / "experiments" / "head_to_head" / "variance.py"),
             "--backend", backend,
@@ -807,8 +853,8 @@ def estimate_job(
 
     elif tool == "export_bgnv":
         py = _python_bin(repo_root)
-        in_pt = base_ckpt or "best_models/experimental/cubeful_money_768_768_256_256_256.pt"
-        out_bin = save_path or f"local-exports/{Path(in_pt).stem}.bin"
+        in_pt = base_ckpt or checked_path(default_model) or ""
+        out_bin = output(f"local-exports/{Path(in_pt).stem}.bin")
         argv = [py, str(repo_root / "tools" / "export_bgnv_stdlib.py"), in_pt, out_bin]
         if strict_inputs and not (repo_root / in_pt).is_file():
             errors.append({"code": "missing_input", "message": f"Checkpoint not found: {in_pt}"})
@@ -908,12 +954,12 @@ def _normalize_depends_on(raw: Any) -> tuple[list[str], str | None]:
         return [], None
     if isinstance(raw, str):
         s = raw.strip()
-        return ([s] if s else []), None
+        return ([s], None) if valid_id(s) else ([], "Invalid dependency")
     if isinstance(raw, (list, tuple)):
         out: list[str] = []
         seen: set[str] = set()
         for item in raw:
-            if not isinstance(item, str) or not item.strip():
+            if not valid_id(item):
                 return [], f"Invalid depends_on entry: {item!r}"
             s = item.strip()
             if s not in seen:
@@ -931,6 +977,10 @@ def _parse_post_checkpoint_eval(
     """Parse opt-in post-checkpoint Tier-1 NEON VR eval configuration."""
     raw_cfg = payload.get("post_checkpoint_eval")
     auto_ref = payload.get("auto_eval_ref")
+    if raw_cfg and not isinstance(raw_cfg, (dict, bool)):
+        return None, "Invalid evaluation options"
+    if isinstance(raw_cfg, dict) and raw_cfg.keys() - {"reference", "ref", "side2", "pairs", "workers", "backend", "kinds"}:
+        return None, "Unknown evaluation option"
     if not raw_cfg and not auto_ref:
         return None, None
 
@@ -946,10 +996,10 @@ def _parse_post_checkpoint_eval(
     ref_raw = cfg_in.get("reference") or cfg_in.get("ref") or auto_ref or default_ref
     side2_raw = cfg_in.get("side2") or payload.get("auto_eval_side2") or ref_raw
 
-    ref_rel, err1 = _safe_rel_path(ref_raw, repo_root)
+    ref_rel, err1 = job_path(ref_raw, repo_root)
     if err1 or not ref_rel:
         return None, err1 or f"Invalid auto_eval_ref: {ref_raw!r}"
-    side2_rel, err2 = _safe_rel_path(side2_raw, repo_root)
+    side2_rel, err2 = job_path(side2_raw, repo_root, "opponent")
     if err2 or not side2_rel:
         return None, err2 or f"Invalid auto_eval_side2: {side2_raw!r}"
 
@@ -957,7 +1007,7 @@ def _parse_post_checkpoint_eval(
     workers_raw = cfg_in.get("workers", payload.get("auto_eval_workers", 4))
     backend = str(cfg_in.get("backend") or payload.get("auto_eval_backend") or "neon").strip().lower()
     if backend not in ("neon", "rust", "ref", "cblas", "torch"):
-        backend = "neon"
+        return None, "Unsupported evaluation backend"
     raw_kinds = cfg_in.get("kinds") or payload.get("auto_eval_kinds") or ["periodic", "final"]
     if isinstance(raw_kinds, str):
         kinds = [k.strip() for k in raw_kinds.split(",") if k.strip()]
@@ -966,11 +1016,16 @@ def _parse_post_checkpoint_eval(
     else:
         kinds = ["periodic", "final"]
 
+    try:
+        pairs = int(float(pairs_raw or 5000))
+        workers = int(float(workers_raw or 4))
+    except (TypeError, ValueError, OverflowError):
+        return None, "Invalid evaluation pairs or workers"
     return {
         "reference": ref_rel,
         "side2": side2_rel,
-        "pairs": max(10, min(1_000_000, int(float(pairs_raw or 5000)))),
-        "workers": max(1, min(64, int(float(workers_raw or 4)))),
+        "pairs": max(10, min(1_000_000, pairs)),
+        "workers": max(1, min(64, workers)),
         "backend": backend,
         "kinds": kinds,
     }, None
@@ -1051,6 +1106,8 @@ class JobManager:
         return cand
 
     def _write_job_meta(self, run_id: str, info: dict[str, Any]) -> None:
+        if not safe_run(self.repo_root, run_id):
+            return
         meta_path = self.repo_root / "runs" / run_id / "job_meta.json"
         try:
             meta_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1059,7 +1116,7 @@ class JobManager:
             pass
 
     def _read_job_meta(self, run_id: str) -> dict[str, Any]:
-        if not run_id or "/" in run_id or "\\" in run_id or ".." in run_id:
+        if not safe_run(self.repo_root, run_id):
             return {}
         try:
             meta = json.loads((self.repo_root / "runs" / run_id / "job_meta.json").read_text(encoding="utf-8"))
@@ -1083,6 +1140,8 @@ class JobManager:
 
     def _inspect_dep_status_locked(self, dep_id: str) -> tuple[str, dict[str, Any] | None]:
         """Classify a dependency run as completed, pending, failed, or missing."""
+        if not safe_run(self.repo_root, dep_id):
+            return "missing", None
         dep = self._jobs.get(dep_id)
         if dep_id in self._resuming:
             return "pending", dep
@@ -1114,6 +1173,11 @@ class JobManager:
                 "errors": [{"code": "disallowed_tool", "message": f"Tool {tool!r} is not in allowlist."}],
             }
 
+        option_error = _invalid_option(payload)
+        if option_error:
+            return 400, {"ok": False, "error": option_error}
+        if not confined(self.repo_root, self.repo_root / "runs"):
+            return 400, {"ok": False, "error": "Invalid runs directory"}
         dep_ids, dep_err = _normalize_depends_on(payload.get("depends_on"))
         if dep_err is not None:
             return 400, {"ok": False, "error": dep_err}
@@ -1342,6 +1406,8 @@ class JobManager:
         queued_at: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
         run_dir = self.repo_root / "runs" / safe_rid
+        if not safe_run(self.repo_root, safe_rid):
+            return 400, {"ok": False, "error": "Invalid run directory"}
         run_dir.mkdir(parents=True, exist_ok=True)
         (self.repo_root / "working_models").mkdir(parents=True, exist_ok=True)
         metrics_abs = self.repo_root / metrics_rel
@@ -1472,8 +1538,8 @@ class JobManager:
         Unless a step specifies its own `depends_on`, step `i > 0` automatically depends on
         step `i - 1`. Integer indices in `depends_on` resolve to earlier steps in the chain.
         """
-        if not isinstance(steps, list) or not steps:
-            return 400, {"ok": False, "error": "Chain requires a non-empty list of job payloads."}
+        if not isinstance(steps, list) or not 1 <= len(steps) <= 64:
+            return 400, {"ok": False, "error": "Chain requires 1 to 64 jobs."}
 
         # Pre-validate all steps before starting step 0
         for idx, step in enumerate(steps):
@@ -1486,9 +1552,12 @@ class JobManager:
                     "error": f"Chain step {idx} has disallowed tool: {tool!r}",
                     "step_index": idx,
                 }
-            _, pce_err = _parse_post_checkpoint_eval(step, self.repo_root, tool)
-            if pce_err is not None:
-                return 400, {"ok": False, "error": f"Chain step {idx}: {pce_err}", "step_index": idx}
+            deps = step.get("depends_on")
+            if isinstance(deps, list):
+                if any(not valid_id(d) and not (type(d) is int and 0 <= d < idx) for d in deps):
+                    return 400, {"ok": False, "error": "Invalid chain dependency", "step_index": idx}
+            elif _normalize_depends_on(deps)[1]:
+                return 400, {"ok": False, "error": "Invalid chain dependency", "step_index": idx}
             est = estimate_job(self.repo_root, step, strict_inputs=False)
             if not est["ok"]:
                 return 400, {
@@ -2040,7 +2109,7 @@ class JobManager:
         raw_path = ev.get("path") or ev.get("save_path")
         if not isinstance(raw_path, str) or not raw_path.strip().endswith(".pt"):
             return
-        ckpt_rel, err = _safe_rel_path(raw_path, self.repo_root)
+        ckpt_rel, err = job_path(raw_path, self.repo_root)
         if err or not ckpt_rel or ckpt_rel in seen_ckpts:
             return
         if not (self.repo_root / ckpt_rel).is_file():

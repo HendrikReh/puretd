@@ -7,16 +7,16 @@ frontend assets from `tools/dashboard/static/`.
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import mimetypes
 from pathlib import Path
 import queue
 import sqlite3
+import socket
 import threading
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, urlsplit
 
 from .. import suite_queue
 from . import __version__
@@ -31,6 +31,8 @@ from .registry import (
     scan_models,
     scan_runs,
 )
+from .paths import job_path
+from .session import RequestError, Session, loopback, read_body
 from .runner import EventBroadcaster, JobManager, estimate_job
 
 
@@ -74,13 +76,18 @@ class DashboardServer(ThreadingHTTPServer):
         static_dir: Path | None = None,
         quiet: bool = False,
     ) -> None:
+        host, port = server_address
+        host = loopback(host)
+        if host == "::1":
+            self.address_family = socket.AF_INET6
         self.repo_root = Path(repo_root).resolve()
         self.static_dir = Path(static_dir).resolve() if static_dir else STATIC_DIR
         self.quiet = quiet
         self.broadcaster = EventBroadcaster()
         self.job_manager = JobManager(self.repo_root, self.broadcaster)
         self.stop_event = threading.Event()
-        super().__init__(server_address, DashboardRequestHandler)
+        super().__init__((host, port), DashboardRequestHandler)
+        self.session = Session(*self.server_address[:2])
 
     def shutdown(self) -> None:
         self.stop_event.set()
@@ -89,13 +96,21 @@ class DashboardServer(ThreadingHTTPServer):
 
 
 class DashboardRequestHandler(BaseHTTPRequestHandler):
+    timeout = 15
     protocol_version = "HTTP/1.1"
     server: DashboardServer  # type: ignore[assignment]
+
+    def handle(self):
+        try:
+            super().handle()
+        except (BrokenPipeError, ConnectionResetError):
+            # Browsers may close an idle connection or event stream on navigation.
+            pass
 
     def log_message(self, fmt: str, *args: Any) -> None:
         if not self.server.quiet:
             try:
-                super().log_message(fmt, *args)
+                super().log_message("%s %s", self.command, getattr(self, "_status", "-"))
             except OSError:
                 pass
 
@@ -103,9 +118,22 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
     # Response helpers
     # ------------------------------------------------------------------
 
-    def _send_json(self, status: int, payload: Any) -> None:
+    def send_response(self, code, message=None):
+        self._status = code
+        super().send_response(code, message)
+        self.send_header("Referrer-Policy", "same-origin")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; "
+                         "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+
+    def _send_json(self, status: int, payload: Any, *, cookie=None) -> None:
         body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
         self.send_response(status)
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
@@ -120,22 +148,24 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def _read_json_body(self) -> tuple[dict[str, Any] | None, str | None]:
-        raw_len = self.headers.get("Content-Length")
+    def _dispatch(self):
         try:
-            length = int(raw_len) if raw_len else 0
-        except ValueError:
-            return None, "Invalid Content-Length header"
-        if length > 2 * 1024 * 1024:
-            return None, "Request body exceeds 2 MB limit"
-        raw = self.rfile.read(length) if length > 0 else b"{}"
-        try:
-            parsed = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            return None, f"Invalid JSON body: {exc}"
-        if not isinstance(parsed, dict):
-            return None, "Expected JSON object body"
-        return parsed, None
+            path = self.server.session.authorize(self.command, self.path, self.headers)
+            qs = parse_qs(urlsplit(self.path).query, max_num_fields=16)
+            if any(len(values) != 1 for values in qs.values()):
+                raise RequestError(400, "Duplicate query field")
+            if self.command == "POST":
+                self._post(path, qs, read_body(self.headers, self.rfile))
+            else:
+                self._get(path, qs)
+        except RequestError as exc:
+            self.close_connection = True
+            self._send_json(exc.status, {"ok": False, "error": str(exc)})
+        except (ValueError, TypeError, OverflowError, RecursionError):
+            self.close_connection = True
+            self._send_json(400, {"ok": False, "error": "Invalid request parameters"})
+
+    do_GET = do_POST = _dispatch
 
     # ------------------------------------------------------------------
     # Static file serving
@@ -222,17 +252,18 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
     # GET Router
     # ------------------------------------------------------------------
 
-    def do_GET(self) -> None:
-        parsed = urlparse(self.path)
-        path = unquote(parsed.path)
-        qs = parse_qs(parsed.query)
+    def _get(self, path, qs):
+        if path == "/api/session":
+            self._send_json(200, {"ok": True})
+            return
 
         if path == "/api/events":
             self._handle_sse()
             return
 
         if path == "/api/health":
-            self._send_json(200, {"ok": True, "version": __version__})
+            self._send_json(200, {"ok": True, "version": __version__,
+                                  "busy": bool(self.server.job_manager.active_jobs())})
             return
 
         if path == "/api/system":
@@ -338,12 +369,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
     # POST Router
     # ------------------------------------------------------------------
 
-    def do_POST(self) -> None:
-        parsed = urlparse(self.path)
-        path = unquote(parsed.path)
-        body, err = self._read_json_body()
-        if err is not None or body is None:
-            self._send_json(400, {"ok": False, "error": err or "Invalid request"})
+    def _post(self, path, qs, body):
+        if path == "/api/session":
+            self._send_json(200, {"ok": True}, cookie=self.server.session.cookie())
             return
 
         if path == "/api/estimate":
@@ -353,6 +381,11 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/power":
+            for key, role in (("side1", "opponent"), ("side2", "opponent"), ("reference", "model")):
+                if body.get(key) not in (None, ""):
+                    body[key], error = job_path(body[key], self.server.repo_root, role)
+                    if error:
+                        raise RequestError(400, error)
             self._send_json(200, calculate_power(body))
             return
 
@@ -363,7 +396,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/jobs/chain":
             steps = body.get("steps") if "steps" in body else body.get("chain")
-            if not isinstance(steps, list):
+            if set(body) not in ({"steps"}, {"chain"}) or not isinstance(steps, list):
                 self._send_json(400, {"ok": False, "error": "Expected 'steps' (or 'chain') list of job payloads"})
                 return
             status, res = self.server.job_manager.start_chain(steps)
@@ -371,16 +404,22 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path.startswith("/api/jobs/") and path.endswith("/stop"):
-            qs = parse_qs(parsed.query)
             run_id = path[len("/api/jobs/"):-len("/stop")].strip("/")
-            force_qs = (qs.get("force", ["0"])[0] in ("1", "true", "yes"))
-            force = bool(force_qs or body.get("force", False))
+            force_value = qs.get("force", ["0"])[0]
+            if set(qs) - {"force"} or force_value not in ("0", "1", "false", "true", "no", "yes"):
+                raise RequestError(400, "Invalid stop option")
+            force_qs = force_value in ("1", "true", "yes")
+            if set(body) - {"force"} or type(body.get("force", False)) is not bool:
+                raise RequestError(400, "Expected a boolean force option")
+            force = force_qs or body.get("force", False)
             status, res = self.server.job_manager.stop_job(run_id, force=force)
             self._send_json(status, res)
             return
 
         if path.startswith("/api/jobs/") and path.endswith("/resume"):
             run_id = path[len("/api/jobs/"):-len("/resume")].strip("/")
+            if set(body) - {"caffeinate", "save_every_minutes", "workers", "device", "allow_concurrent"}:
+                raise RequestError(400, "Unknown resume option")
             status, res = self.server.job_manager.resume_job(run_id, overrides=body)
             self._send_json(status, res)
             return

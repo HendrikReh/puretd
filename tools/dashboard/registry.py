@@ -19,6 +19,7 @@ from pathlib import Path
 import pickle
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -29,6 +30,7 @@ import zipfile
 
 from third_party_opponents.gnubg.binary import resolve_gnubg_command
 from . import label_bank
+from .paths import confined, job_path, safe_run
 
 # ---------------------------------------------------------------------------
 # Hardware & Architecture Math (Apple Silicon M4 Pro: 10P+4E, 16 MB shared L2)
@@ -827,8 +829,8 @@ def scan_models(repo_root: Path, run_evals: list[dict[str, Any]] | None = None) 
     pt_files: list[Path] = []
     for d in search_dirs:
         base = repo_root / d
-        if base.is_dir():
-            pt_files.extend(sorted(base.rglob("*.pt")))
+        if confined(repo_root, base) and base.is_dir():
+            pt_files.extend(sorted(p for p in base.rglob("*.pt") if confined(repo_root, p) and p.is_file()))
 
     benchmarks = load_benchmarks(repo_root, run_evals=run_evals)
     by_md5 = benchmarks["by_md5"]
@@ -859,7 +861,7 @@ def scan_models(repo_root: Path, run_evals: list[dict[str, Any]] | None = None) 
 
         # Check local-exports/<stem>.bin
         bgnv_candidate = exports_dir / f"{path.stem}.bin"
-        bgnv_exported = bgnv_candidate.is_file()
+        bgnv_exported = confined(repo_root, bgnv_candidate) and bgnv_candidate.is_file()
         bgnv_path = str(bgnv_candidate.relative_to(repo_root)) if bgnv_exported else None
 
         # Merge benchmark info by MD5 first, falling back to stem ONLY for non-duplicate top-level/working names
@@ -1035,8 +1037,8 @@ def diff_models(model_a: dict[str, Any], model_b: dict[str, Any]) -> dict[str, A
         return (
             f".venv/bin/python experiments/head_to_head/variance.py "
             f"--backend {p['backend']} --single-pass --game-mode {p['game_mode']} "
-            f"--side1 {p['side1']} --side2 {p['side2']} "
-            f"--reference {p['reference']} --pairs {p['pairs']} --workers {p['workers']}"
+            f"--side1 {shlex.quote(p['side1'])} --side2 {shlex.quote(p['side2'])} "
+            f"--reference {shlex.quote(p['reference'])} --pairs {p['pairs']} --workers {p['workers']}"
         )
 
     return {
@@ -1152,27 +1154,11 @@ def _format_compact(n: int | float | None) -> str:
     return str(int(round(val)))
 
 
-def _resolve_existing_rel(raw: str | None, repo_root: Path | None) -> str | None:
-    if not raw or not isinstance(raw, str):
+def _resolve_existing_rel(raw: str | None, repo_root: Path | None, role="resume") -> str | None:
+    if repo_root is None:
         return None
-    s = raw.strip()
-    if not s:
-        return None
-    p = Path(s)
-    if p.is_absolute():
-        if p.is_file():
-            if repo_root is not None:
-                try:
-                    return str(p.resolve().relative_to(repo_root.resolve())).replace("\\", "/")
-                except ValueError:
-                    return str(p)
-            return str(p)
-        return None
-    if repo_root is not None:
-        cand = repo_root / p
-        if cand.is_file():
-            return s.replace("\\", "/")
-    return None
+    rel, _ = job_path(raw, repo_root, role)
+    return rel if rel and (repo_root / rel).is_file() else None
 
 
 def _resolve_resume_info(
@@ -1236,7 +1222,7 @@ def _resolve_resume_info(
                     "resumable": True,
                     "resume_kind": "exact_state",
                     "resume_state_path": rel,
-                    "resume_command": f"caffeinate -i .venv/bin/python {script} --resume-state {rel}",
+                    "resume_command": f"caffeinate -i .venv/bin/python {script} --resume-state {shlex.quote(rel)}",
                     "resume_note": f"Saved at {_prog_str()} · Adam + LR preserved",
                 }
 
@@ -1273,7 +1259,7 @@ def _resolve_resume_info(
         if save_path and save_path.endswith(".pt"):
             ckpt_cands.append(save_path)
         for cand in ckpt_cands:
-            rel = _resolve_existing_rel(cand, repo_root)
+            rel = _resolve_existing_rel(cand, repo_root, "model")
             if rel:
                 script = script_map[tool]
                 rem_flag = ""
@@ -1283,7 +1269,7 @@ def _resolve_resume_info(
                     "resumable": True,
                     "resume_kind": "checkpoint_only",
                     "resume_state_path": rel,
-                    "resume_command": f"caffeinate -i .venv/bin/python {script} --resume {rel}{rem_flag}",
+                    "resume_command": f"caffeinate -i .venv/bin/python {script} --resume {shlex.quote(rel)}{rem_flag}",
                     "resume_note": f"Saved checkpoint at {_prog_str()} · weights only (fresh Adam)",
                 }
 
@@ -1615,6 +1601,19 @@ def parse_metrics_jsonl(
     }
 
 
+def _recent_entries(root, directory):
+    entries = (p for p in directory.iterdir() if confined(root, p) and p.exists())
+    return sorted(entries, key=lambda p: p.stat().st_mtime, reverse=True)
+
+
+def _fallback_log(root, directory, default):
+    for pattern in ("*.log", "*.txt"):
+        for path in directory.glob(pattern):
+            if confined(root, path) and path.is_file():
+                return path
+    return default
+
+
 def scan_runs(
     repo_root: Path,
     managed_jobs: dict[str, dict[str, Any]] | None = None,
@@ -1626,17 +1625,18 @@ def scan_runs(
     seen_ids: set[str] = set()
 
     runs_dir = repo_root / "runs"
-    if runs_dir.is_dir():
-        for entry in sorted(runs_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+    if confined(repo_root, runs_dir) and runs_dir.is_dir():
+        for entry in _recent_entries(repo_root, runs_dir):
             if entry.is_dir():
                 run_id = entry.name
+                if not safe_run(repo_root, run_id):
+                    continue
                 seen_ids.add(run_id)
                 metrics_path = entry / "metrics.jsonl"
                 log_path = entry / "stdout.log"
                 if not log_path.is_file():
                     # pick first .log/.txt inside subdir if any
-                    logs = list(entry.glob("*.log")) + list(entry.glob("*.txt"))
-                    log_path = logs[0] if logs else log_path
+                    log_path = _fallback_log(repo_root, entry, log_path)
                 meta_path = entry / "job_meta.json"
                 meta_info = dict(managed.get(run_id) or {})
                 if not meta_info and meta_path.is_file():
@@ -1703,8 +1703,8 @@ def scan_runs(
 
     # Include any plain text logs in logs/
     logs_dir = repo_root / "logs"
-    if logs_dir.is_dir():
-        for entry in sorted(logs_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+    if confined(repo_root, logs_dir) and logs_dir.is_dir():
+        for entry in _recent_entries(repo_root, logs_dir):
             if entry.is_file() and entry.suffix in (".log", ".txt"):
                 run_id = f"logs_{entry.stem}"
                 if run_id in seen_ids:
@@ -1761,10 +1761,10 @@ def scan_runs(
 
     # Include managed jobs whose run dir might not yet exist on disk
     for run_id, info in managed.items():
-        if run_id in seen_ids:
+        if run_id in seen_ids or not safe_run(repo_root, run_id):
             continue
-        metrics_path = Path(info["metrics_path"]) if info.get("metrics_path") else (repo_root / "runs" / run_id / "metrics.jsonl")
-        log_path = Path(info["log_path"]) if info.get("log_path") else (repo_root / "runs" / run_id / "stdout.log")
+        metrics_path = repo_root / "runs" / run_id / "metrics.jsonl"
+        log_path = repo_root / "runs" / run_id / "stdout.log"
         parsed = parse_metrics_jsonl(metrics_path, run_id, log_path=log_path, active_info=info, repo_root=repo_root)
         runs_list.append(parsed["run"])
 
@@ -1790,7 +1790,7 @@ def read_run_detail(
 ) -> dict[str, Any] | None:
     """Return detailed run object (summary + time series + checkpoints + evals + log tail)."""
     # Guard against path traversal
-    if "/" in run_id or "\\" in run_id or ".." in run_id:
+    if not safe_run(repo_root, run_id):
         return None
     managed = (managed_jobs or {}).get(run_id)
     run_dir = repo_root / "runs" / run_id
@@ -1798,9 +1798,7 @@ def read_run_detail(
         metrics_path = run_dir / "metrics.jsonl"
         log_path = run_dir / "stdout.log"
         if not log_path.is_file() and run_dir.is_dir():
-            cands = list(run_dir.glob("*.log")) + list(run_dir.glob("*.txt"))
-            if cands:
-                log_path = cands[0]
+            log_path = _fallback_log(repo_root, run_dir, log_path)
         meta_info = dict(managed or {})
         meta_path = run_dir / "job_meta.json"
         if not meta_info and meta_path.is_file():
@@ -1808,7 +1806,7 @@ def read_run_detail(
                 meta_info = json.loads(meta_path.read_text(encoding="utf-8"))
             except Exception:
                 meta_info = {}
-        parsed = parse_metrics_jsonl(metrics_path, run_id, log_path=log_path, active_info=meta_info)
+        parsed = parse_metrics_jsonl(metrics_path, run_id, log_path=log_path, active_info=meta_info, repo_root=repo_root)
         lines, _total = _read_tail_lines(log_path, max_lines=log_tail)
         return {**parsed, "log_tail": lines}
 
@@ -1817,7 +1815,7 @@ def read_run_detail(
         stem = run_id[len("log_"):]
         for ext in (".log", ".txt"):
             p = repo_root / "runs" / f"{stem}{ext}"
-            if p.is_file():
+            if confined(repo_root, p) and p.is_file():
                 lines, _ = _read_tail_lines(p, max_lines=log_tail)
                 return {
                     "run": {"run_id": run_id, "tool": "log", "status": "log_only", "log_path": str(p), "active": False},
@@ -1830,7 +1828,7 @@ def read_run_detail(
         stem = run_id[len("logs_"):]
         for ext in (".log", ".txt"):
             p = repo_root / "logs" / f"{stem}{ext}"
-            if p.is_file():
+            if confined(repo_root, p) and p.is_file():
                 lines, _ = _read_tail_lines(p, max_lines=log_tail)
                 return {
                     "run": {"run_id": run_id, "tool": "log", "status": "log_only", "log_path": str(p), "active": False},
@@ -1847,7 +1845,7 @@ def read_run_log(
     run_id: str,
     tail: int = 200,
 ) -> dict[str, Any] | None:
-    if "/" in run_id or "\\" in run_id or ".." in run_id:
+    if not safe_run(repo_root, run_id):
         return None
     candidates = [
         repo_root / "runs" / run_id / "stdout.log",
@@ -1860,7 +1858,7 @@ def read_run_log(
         candidates.extend([repo_root / "logs" / f"{stem}.log", repo_root / "logs" / f"{stem}.txt"])
 
     for p in candidates:
-        if p.is_file():
+        if confined(repo_root, p) and p.is_file():
             lines, total = _read_tail_lines(p, max_lines=tail)
             return {"run_id": run_id, "lines": lines, "total_lines": total}
     if (repo_root / "runs" / run_id).is_dir():

@@ -26,6 +26,28 @@ Start the local server from the `puretd` root (no Node.js, npm, or extra Python 
 .venv/bin/python tools/training_dashboard.py --host 127.0.0.1 --port 8765 --open
 ```
 
+**Use the link for this launch.** `--open` signs this browser in automatically. Without it, an interactive terminal prints a private link. Keep it out of tickets, screenshots and shared logs. Redirected output contains only the public address and startup information. Opening the plain address in a fresh browser shows a locked page. After a restart, open the new link once before using bookmarks.
+
+The server accepts `127.0.0.1`, `localhost` (mapped to `127.0.0.1`) and `::1`. Use the exact address and port from the launcher. Keep the service on a trusted local machine with a trusted checkout, tools, checkpoints and user account. Other local programs can access loopback traffic or cookies shared across ports. Avoid forwarding the port.
+
+### Local API clients
+
+The browser removes the launch secret from the URL fragment and exchanges it for an HTTP-only session cookie scoped to `/api/`. Browser writes require the dashboard origin. The cookie covers live events and expires on the server when the process exits.
+
+Local scripts can send the current launch secret in the `Authorization` header using the `Bearer` scheme. Keep it out of query strings and command history. Only static files and `GET /api/health` are public. Health reports `ok`, `version` and `busy` so the suite can check for active jobs without seeing their details. Send POST bodies as UTF-8 JSON objects with `Content-Type: application/json` and a content length of at most 2 MiB. Duplicate fields and non-finite numbers are rejected.
+
+### Job files and settings
+
+| Purpose | Location |
+| --- | --- |
+| Read model checkpoints | `.pt` files in `best_models/`, `models/` or `working_models/` |
+| Train, distill or average | `working_models/*.pt` with resume state beside the checkpoint |
+| Collect, label or read position banks | `working_models/*.npz` with partial files beside the bank |
+| Export or read BGNV models | `local-exports/*.bin`. The bearoff database is reserved for input. |
+| Save comparisons | `logs/*.npz` or the server-managed result under `runs/<run_id>/` |
+
+Use ordinary files and directories within the checkout. The dashboard skips symbolic links. For an older run stored elsewhere, resume from the command line or move the complete set of files into the supported locations and update the recipe. A chain can contain up to 64 jobs. The launcher accepts known job options and a limited set of numeric environment settings plus evaluation priority. Configure an alternate GNUbg executable with `GNUBG_CMD` in the trusted terminal before starting the server.
+
 > **Apple Silicon Metal Tip:** Start the dashboard from a normal macOS Terminal window so child jobs launched with `--device mlx` have full Metal GPU access.
 
 The sidebar stays visible on every page. It shows the running job, the connection to the server and the current Git commit. **About PureTD** opens a dialog with the version, the full commit, the copyright and technical details such as the PyTorch, MLX and macOS versions. **Copy details** copies them for a bug report, without the name of your Mac or any folders. The theme follows macOS unless you choose light or dark. Every page and every run has its own address, so you can bookmark it or use the browser's Back button.

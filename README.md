@@ -71,7 +71,8 @@ double match point, where winning the game wins the match.
 .venv/bin/python tools/training_dashboard.py --host 127.0.0.1 --port 8765 --open
 ```
 
-The [local dashboard](docs/dashboard.md) opens in your browser. It shows what
+The [local dashboard](docs/dashboard.md) opens a private session in your browser.
+Use the new launch link after each restart. The dashboard shows what
 is running, what finished and what to do next. You can also compare saved
 checkpoints and set up new runs. Press **Ctrl+C** in the terminal to stop the
 server.

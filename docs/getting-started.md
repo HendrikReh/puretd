@@ -132,6 +132,8 @@ Follow running jobs, compare models, and set up new runs in the browser:
 .venv/bin/python tools/training_dashboard.py --host 127.0.0.1 --port 8765 --open
 ```
 
+Each start creates a private session. Use `--open` or open the private link printed in an interactive terminal. Keep the link local.
+
 See the **[Grandmaster Control Room Guide](dashboard.md)** for a full walkthrough with screenshots.
 
 ---

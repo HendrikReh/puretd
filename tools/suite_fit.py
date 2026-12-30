@@ -91,9 +91,9 @@ def other_work():
     """Check busy engines outside the shared reservation database."""
     dashboard = http.client.HTTPConnection("127.0.0.1", 8765, timeout=3)
     try:
-        dashboard.request("GET", "/api/jobs")
+        dashboard.request("GET", "/api/health")
         response = dashboard.getresponse()
-        if response.status != 200 or json.load(response)["active_jobs"]:
+        if response.status != 200 or json.load(response).get("busy") is not False:
             return True
     except ConnectionRefusedError:
         pass

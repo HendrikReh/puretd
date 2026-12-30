@@ -63,9 +63,19 @@ EXPECTED_PIPELINE_STAGES = [
 ]
 
 
+_AUTH = {}
+
+
+def _base_url(srv):
+    origin = srv.session.origin
+    _AUTH[origin] = f"Bearer {srv.session.secret}"
+    return origin
+
+
 def _http_json(url: str, method: str = "GET", body: dict | None = None) -> tuple[int, dict]:
     data = json.dumps(body).encode("utf-8") if body is not None else None
     headers = {"Content-Type": "application/json"} if data is not None else {}
+    headers["Authorization"] = _AUTH[url.split("/api/")[0]]
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=5) as resp:
@@ -80,7 +90,7 @@ def live_server():
     port = srv.server_address[1]
     t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
     t.start()
-    yield f"http://127.0.0.1:{port}", srv
+    yield _base_url(srv), srv
     srv.shutdown()
     srv.server_close()
     t.join(timeout=3)
@@ -89,6 +99,158 @@ def live_server():
 # ---------------------------------------------------------------------------
 # 1. Live Ephemeral-Port API Integration Tests (Real Repo Data)
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "::", "example.invalid", "127.0.0.1.example"])
+def test_dashboard_only_binds_explicit_loopback(host, tmp_path):
+    with pytest.raises(ValueError, match="local dashboard"):
+        create_server(host=host, port=0, repo_root=tmp_path)
+
+
+def test_session_exchange_and_restart(tmp_path, capsys, monkeypatch):
+    from http.client import HTTPConnection
+
+    srv = create_server(host="localhost", port=0, repo_root=tmp_path)
+    origin = srv.session.origin
+    port = srv.server_address[1]
+    auth = {"Authorization": f"Bearer {srv.session.secret}"}
+
+    def request(path, headers=None, data=None):
+        conn = HTTPConnection("127.0.0.1", port, timeout=4)
+        try:
+            headers = dict(headers or {})
+            if data is not None:
+                headers.setdefault("Content-Type", "application/json")
+            conn.request("GET" if data is None else "POST", path, data, headers)
+            r = conn.getresponse()
+            result = r.read() if r.getheader("Content-Type", "").startswith("application/json") else b""
+            return r.status, r.headers, result
+        finally:
+            conn.close()
+
+    thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05})
+    thread.start()
+    try:
+        assert srv.session.launch_url.startswith(f"{origin}/#session=")
+        assert srv.server_address[0] == "127.0.0.1"
+        assert "frame-ancestors 'none'" in request("/")[1]["Content-Security-Policy"]
+        health = json.loads(request("/api/health")[2])
+        assert set(health) == {"ok", "version", "busy"} and health["busy"] is False
+        monkeypatch.setattr(srv.job_manager, "active_jobs", lambda: [{"run_id": "private"}])
+        assert json.loads(request("/api/health")[2])["busy"] is True
+        for path in ("/api/jobs", "/api/events", "/api/models", "/api/reservation", "/api/session"):
+            assert request(path)[0] == 401
+        assert request("/api/jobs/start", data=b"{}")[0] == 401
+        assert request("/api/session", {"Authorization": "Bearer stale"}, b"{}")[0] == 401
+        for extra in ({"Host": "example.invalid"}, {"Origin": "null"},
+                      {"Origin": "http://localhost:1234"}, {"Sec-Fetch-Site": "cross-site"}):
+            assert request("/api/jobs", {**auth, **extra})[0] == 403
+        status, headers, body = request("/api/session", {**auth, "Origin": origin}, b"{}")
+        assert status == 200 and json.loads(body) == {"ok": True}
+        cookie = headers["Set-Cookie"]
+        assert "HttpOnly" in cookie and "SameSite=Strict" in cookie and "Path=/api/" in cookie
+        assert srv.session.secret not in cookie
+        session = {"Cookie": cookie.split(";")[0]}
+        assert request("/api/jobs", session)[0] == 200
+        assert request("/api/events", session)[0] == 200
+        data = b'{"tool":"train_batch"}'
+        assert request("/api/estimate", session, data)[0] == 403
+        same = {**session, "Origin": origin}
+        assert request("/api/estimate", same, data)[0] == 200
+        assert request("/api/session", same, b"{}")[0] == 401
+        assert request("/api/jobs", {**session, "Origin": "http://example.invalid"})[0] == 403
+        # Rotate on the same origin, as when restarting on the default port.
+        srv.session = type(srv.session)(*srv.server_address[:2])
+        assert request("/api/jobs", session)[0] == 401
+        assert request("/api/jobs", auth)[0] == 401
+        assert not srv.job_manager.snapshot() and not (tmp_path / "runs").exists()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=3)
+    log = capsys.readouterr().err
+    assert auth["Authorization"].split()[1] not in log and session["Cookie"] not in log
+
+
+def test_invalid_request_bodies(live_server):
+    from http.client import HTTPConnection
+
+    _, srv = live_server
+    for data, headers, status in (
+        (b"{}", {"Content-Type": "text/plain"}, 415),
+        (b"{}", {"Content-Length": str(2 * 1024 * 1024 + 1)}, 413),
+        (b"{}", {"Content-Length": "-1"}, 400),
+        (b"{}", {"Transfer-Encoding": "chunked"}, 400),
+        (b"[]", {}, 400), (b"{", {}, 400), (b"\xff", {}, 400),
+        (b'{"workers":NaN}', {}, 400), (b'{"lr":1e400}', {}, 400),
+        (b'{"tool":"variance","tool":"train_batch"}', {}, 400),
+    ):
+        conn = HTTPConnection(*srv.server_address[:2], timeout=3)
+        try:
+            conn.request("POST", "/api/estimate", data, {
+                "Authorization": f"Bearer {srv.session.secret}", "Content-Type": "application/json", **headers,
+            })
+            assert conn.getresponse().status == status
+        finally:
+            conn.close()
+
+
+def test_job_options_and_paths_fail_before_launch(tmp_path, monkeypatch):
+    manager = JobManager(tmp_path, EventBroadcaster())
+    monkeypatch.setattr(manager, "_spawn_job_process", lambda **kw: pytest.fail("unexpected launch"))
+    valid = {"tool": "train_batch", "save_path": "working_models/round 1.pt"}
+    for backend in ("simd", "torch", "neon", "cblas", "ref"):
+        estimate = estimate_job(tmp_path, {**valid, "c_collect_backend": backend})
+        assert estimate["ok"], estimate["errors"]
+    for invalid in (
+        {"run_id": "."}, {"run_id": "nested/name"}, {"save_path": "best_models/release.pt"},
+        {"save_path": "working_models/wrong.bin"}, {"save_path": "tools/train.py"},
+        {"base_ckpt": "working_models/../models/a.pt"}, {"base_ckpt": "gnubg-ext"},
+        {"base_ckpt": "working_models\\a.pt"}, {"resume_state_path": "models/old.pt"},
+        {"tool": "export_bgnv", "save_path": "local-exports/bg_bearoff_c.bin"},
+        {"tool": "variance", "save_path": "runs/old/variance_results.npz"},
+        {"tool": "label_bank", "base_ckpt": "models/teacher.bin"},
+        {"device": "unknown"}, {"allow_concurrent": "false"}, {"lr": "NaN"},
+        {"post_checkpoint_eval": {"reference": "other/checkpoint.pt"}},
+        {"env_overrides": {"GNUBG_CMD": "untrusted"}}, {"env_overrides": {"OMP_NUM_THREADS": "-3"}},
+        {"argv": ["unsupported"]}, {"command": "unsupported"},
+    ):
+        payload = {**valid, **invalid}
+        assert not estimate_job(tmp_path, payload)["ok"], invalid
+        assert manager.start_job(payload)[0] == 400
+    for invalid in ({"depends_on": [1]}, {"depends_on": [False]}, {"device": "unknown"}):
+        assert manager.start_chain([valid, {**valid, **invalid}])[0] == 400
+    assert not manager.snapshot() and not (tmp_path / "runs").exists()
+
+
+def test_confined_dashboard_files(tmp_path):
+    from tools.dashboard.registry import read_run_detail, read_run_log
+
+    root = tmp_path / "checkout"
+    run = root / "runs/example"
+    run.mkdir(parents=True)
+    (root / "working_models").mkdir()
+    external = tmp_path / "outside"
+    external.write_text("external")
+    (run / "stdout.log").symlink_to(external)
+    (root / "logs").symlink_to(tmp_path, target_is_directory=True)
+    (root / "models").symlink_to(tmp_path, target_is_directory=True)
+    (root / "working_models/out.pt.resume.pt").symlink_to(external)
+    (root / "working_models/distilled.pt").symlink_to(tmp_path / "missing")
+    assert not scan_runs(root)["runs"]
+    assert read_run_detail(root, "example") is None
+    assert read_run_log(root, "example") is None
+    assert read_run_log(root, "logs_outside") is None
+    assert not estimate_job(root, {"tool": "distill"})["ok"]
+    assert not estimate_job(root, {"tool": "train_batch", "save_path": "working_models/out.pt"})["ok"]
+    assert not estimate_job(root, {"tool": "train_batch", "base_ckpt": "models/input.pt"})["ok"]
+    (root / "local-exports").mkdir()
+    missing = estimate_job(root, {"tool": "label_bank"})
+    assert missing["ok"] and "--bearoff" not in missing["argv"]
+    (root / "local-exports/bg_bearoff_c.bin").symlink_to(external)
+    assert not estimate_job(root, {"tool": "label_bank"})["ok"]
+    assert estimate_job(root, {"tool": "label_bank", "bearoff": "none"})["ok"]
+    assert external.read_text() == "external"
 
 
 def test_health_and_system_endpoints(live_server):
@@ -230,6 +392,14 @@ def test_advisor_endpoint_real_repo_opportunities(live_server):
 
 def test_power_calculator_endpoint(live_server):
     base, _ = live_server
+    import shlex
+
+    endpoint = f"{base}/api/power"
+    assert _http_json(endpoint, "POST", {"side1": "elsewhere/model.pt"})[0] == 400
+    model = "working_models/round 1.pt"
+    _, comparison = _http_json(endpoint, "POST", {"side1": model})
+    assert model in shlex.split(comparison["command_neon"])
+
     # Given pairs -> CI and MDE
     code, p1 = _http_json(f"{base}/api/power", method="POST", body={"matchup": "cubeful_0p", "pairs": 5000})
     assert code == 200
@@ -338,7 +508,7 @@ def test_sse_events_hello_and_broadcast(live_server):
     received: list[str] = []
 
     def _reader():
-        req = urllib.request.Request(f"{base}/api/events")
+        req = urllib.request.Request(f"{base}/api/events", headers={"Authorization": _AUTH[base]})
         with urllib.request.urlopen(req, timeout=5) as resp:
             for _ in range(10):
                 line = resp.readline().decode("utf-8")
@@ -547,7 +717,7 @@ def test_real_safe_job_execution_in_isolated_repo(tmp_path: Path):
     t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
     t.start()
     try:
-        base = f"http://127.0.0.1:{port}"
+        base = _base_url(srv)
         code, res = _http_json(
             f"{base}/api/jobs/start",
             method="POST",
@@ -784,7 +954,8 @@ def test_resume_external_label_bank_keeps_mining_recipe(tmp_path: Path, suffix):
 def test_label_bank_shard_from_checkpoint_event_without_save_path(tmp_path: Path):
     run_dir = tmp_path / "runs" / "crashed"
     run_dir.mkdir(parents=True)
-    shard = "work.npz.partial.shards"
+    shard = "working_models/work.npz.partial.shards"
+    (tmp_path / "working_models").mkdir()
     (tmp_path / shard).touch()
     events = [
         {"tool": "label_bank", "event": "run_start", "mode": "prob5"},
@@ -794,14 +965,15 @@ def test_label_bank_shard_from_checkpoint_event_without_save_path(tmp_path: Path
     (run_dir / "metrics.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
     run = scan_runs(tmp_path)["runs"][0]
     assert run["resume_state_path"] == shard
-    assert "--out work.npz" in run["resume_command"]
+    assert "--out working_models/work.npz" in run["resume_command"]
 
 
 def test_label_bank_restarted_in_same_metrics_log_is_not_resumable(tmp_path: Path):
     log = tmp_path / "runs/manual/metrics.jsonl"
     log.parent.mkdir(parents=True)
-    (tmp_path / "bank.npz.partial.shards").touch()
-    start = {"tool": "label_bank", "event": "run_start", "save_path": "bank.npz"}
+    (tmp_path / "working_models").mkdir()
+    (tmp_path / "working_models/bank.npz.partial.shards").touch()
+    start = {"tool": "label_bank", "event": "run_start", "save_path": "working_models/bank.npz"}
     events = [start, {"event": "run_end", "status": "interrupted"}, start]
     log.write_text("".join(json.dumps(e) + "\n" for e in events))
     run = scan_runs(tmp_path)["runs"][0]
@@ -814,15 +986,16 @@ def test_label_bank_saved_command_preserves_only_known_options(tmp_path: Path):
 
     log = tmp_path / "runs/old/metrics.jsonl"
     log.parent.mkdir(parents=True)
-    (tmp_path / "bank.npz.partial.shards").touch()
-    start = {"tool": "label_bank", "event": "run_start", "save_path": "bank.npz"}
+    (tmp_path / "working_models").mkdir()
+    (tmp_path / "working_models/bank.npz.partial.shards").touch()
+    start = {"tool": "label_bank", "event": "run_start", "save_path": "working_models/bank.npz"}
     log.write_text(json.dumps(start) + "\n")
     old = {
         "status": "failed", "tool": "label_bank",
         "original_payload": {"base_ckpt": "old.bin", "seed": 1, "include_siblings": False},
         "command": ("some-old-labeler --model 'my teacher.bin' --mode prob5 --seed 44 "
                     "--include-siblings --sibling-top-k 4 --hard-positions 0 "
-                    "--out bank.npz --metrics-log old.jsonl --resume"),
+                    "--out working_models/bank.npz --metrics-log old.jsonl --resume"),
     }
     run = scan_runs(tmp_path, {"old": old})["runs"][0]
     argv = shlex.split(run["resume_command"])
@@ -836,11 +1009,12 @@ def test_label_bank_saved_command_preserves_only_known_options(tmp_path: Path):
 def test_label_bank_cli_defaults_override_stale_dashboard_payload(tmp_path: Path):
     log = tmp_path / "runs/manual/metrics.jsonl"
     log.parent.mkdir(parents=True)
-    (tmp_path / "bank.npz.partial.shards").touch()
+    (tmp_path / "working_models").mkdir()
+    (tmp_path / "working_models/bank.npz.partial.shards").touch()
     start = {
-        "tool": "label_bank", "event": "run_start", "save_path": "bank.npz",
+        "tool": "label_bank", "event": "run_start", "save_path": "working_models/bank.npz",
         "bearoff": None, "mode": "prob5",
-        "argv": ["label_bank", "--model", "wide.bin", "--mode", "prob5", "--out", "bank.npz"],
+        "argv": ["label_bank", "--model", "wide.bin", "--mode", "prob5", "--out", "working_models/bank.npz"],
     }
     log.write_text(json.dumps(start) + "\n")
     job = {
@@ -983,7 +1157,7 @@ for _ in range(200):
     t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
     t.start()
     try:
-        base = f"http://127.0.0.1:{port}"
+        base = _base_url(srv)
         # 1. Start job
         code, start_res = _http_json(
             f"{base}/api/jobs/start",
@@ -1620,7 +1794,7 @@ def test_http_jobs_chain_and_jobs_listing(tmp_path: Path):
     t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
     t.start()
     try:
-        base = f"http://127.0.0.1:{port}"
+        base = _base_url(srv)
         code, res = _http_json(
             f"{base}/api/jobs/chain",
             method="POST",
@@ -1677,7 +1851,7 @@ def reservation_server(tmp_path: Path, monkeypatch):
     srv = create_server(host="127.0.0.1", port=0, repo_root=root, quiet=True)
     t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
     t.start()
-    yield f"http://127.0.0.1:{srv.server_address[1]}", root
+    yield _base_url(srv), root
     srv.shutdown()
     srv.server_close()
     t.join(timeout=3)
@@ -2087,15 +2261,16 @@ def test_dashboard_resume_preserves_saved_dmp_mode(tmp_path, monkeypatch):
     from tools.metrics_log import build_resume_payload, extract_torch_optimizer_state, save_resume_state
 
     net = TDNetwork(hidden_sizes=[8], input_size=196, output_mode="probability")
-    side = tmp_path / "dmp.pt.resume.pt"
+    (tmp_path / "working_models").mkdir()
+    side = tmp_path / "working_models/dmp.pt.resume.pt"
     save_resume_state(side, build_resume_payload(
         tool="train_batch", net=net,
         optimizer_state=extract_torch_optimizer_state(torch.optim.Adam(net.parameters()), net),
         schedule=dict(episodes_done=2, total_episodes=3, round_idx=1, episodes_per_round=2, lr=1e-4),
-        train_params=dict(game_mode="dmp"), paths=dict(save_path="dmp.pt"),
+        train_params=dict(game_mode="dmp"), paths=dict(save_path="working_models/dmp.pt"),
     ))
     estimate = estimate_job(tmp_path, {
-        "tool": "train_batch", "resume_state_path": side.name, "save_path": "dmp.pt",
+        "tool": "train_batch", "resume_state_path": str(side.relative_to(tmp_path)), "save_path": "working_models/dmp.pt",
         "device": "cpu", "workers": 1, "pipeline_collect": False, "caffeinate": False,
     }, strict_inputs=True)
     assert estimate["ok"], estimate["errors"]
@@ -2103,5 +2278,5 @@ def test_dashboard_resume_preserves_saved_dmp_mode(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(sys, "argv", [*estimate["argv"][1:], "--no-c-collect"])
     train_batch.main()
-    checkpoint = torch.load(tmp_path / "dmp.pt", weights_only=True)
+    checkpoint = torch.load(tmp_path / "working_models/dmp.pt", weights_only=True)
     assert checkpoint["train_params"]["game_mode"] == "dmp"
